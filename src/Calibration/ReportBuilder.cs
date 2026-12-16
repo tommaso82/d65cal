@@ -1,0 +1,279 @@
+// D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: GPL-3.0-or-later
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Text;
+using System.Web.Script.Serialization;
+
+namespace D65Cal {
+    public sealed class Report : IDisposable {
+        readonly Setup c;
+        internal static string Archive = "sessioni";
+        readonly StreamWriter log;
+        readonly StreamWriter raw;
+        readonly StreamWriter table;
+        readonly Dictionary<string, List<Reading>> series = new Dictionary<string, List<Reading>>();
+        public readonly string Name;
+        readonly string folder;
+        public Action<string, Reading> Notify;
+        int id;
+
+        // Approximate CIE 1931 2-deg spectral locus horseshoe (380nm..700nm) for offline SVG diagram
+        static readonly double[,] SpectralLocus = {
+            {0.1741,0.0050},{0.1733,0.0048},{0.1714,0.0051},{0.1669,0.0065},{0.1566,0.0177},{0.1440,0.0297},
+            {0.1241,0.0578},{0.0913,0.1327},{0.0454,0.2950},{0.0082,0.5384},{0.0139,0.7502},{0.0743,0.8338},
+            {0.1547,0.8059},{0.2296,0.7543},{0.3016,0.6923},{0.3731,0.6245},{0.4441,0.5547},{0.5125,0.4866},
+            {0.5752,0.4242},{0.6270,0.3725},{0.6658,0.3340},{0.6915,0.3083},{0.7079,0.2920},{0.7219,0.2781},
+            {0.7347,0.2653}
+        };
+
+        public Report(Setup setup, string job) {
+            c = setup;
+            Name = (c.Hardware ? "MISURA-" : "SIM-") + (c.Hdr ? "HDR-" : "SDR-")
+                + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture) + "-"
+                + Guid.NewGuid().ToString("N").Substring(0, 5);
+            folder = Local.Folder(Archive + "\\" + Name);
+            Local.Verified(FileName("condizioni.json"), new JavaScriptSerializer().Serialize(c));
+            log = Writer("registro.txt");
+            table = Writer("risultati.csv");
+            raw = Writer("campioni.csv");
+            raw.WriteLine("id,replica,X,Y,Z");
+            table.WriteLine("id,fase,stimolo,R,G,B,area_pct,sfondo,master_nit,MaxCLL,MaxFALL,Xrif,Yrif,Zrif,X,Y,Z,x,y,sdX,sdY,sdZ,deltaE,rumoreDE,errore_nit,errore_pct,gamma,CCT_K,R_pct,G_pct,B_pct,delta_raggio_uv,stato,consiglio");
+            Log(job + " | " + c.Context + " | " + Name);
+        }
+
+        StreamWriter Writer(string name) {
+            return new StreamWriter(FileName(name), false, Encoding.UTF8) { AutoFlush = true };
+        }
+
+        public string FileName(string s) { return Path.Combine(folder, s); }
+        public string RelativeReportPath { get { return Archive + "\\" + Name + "\\report.html"; } }
+
+        public void Log(string text) {
+            log.WriteLine(DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture) + "  " + text);
+        }
+
+        static string Csv(params object[] fields) {
+            return string.Join(",", fields.Select(f =>
+                f is string
+                    ? "\"" + f.ToString().Replace("\"", "\"\"") + "\""
+                    : Convert.ToString(f, CultureInfo.InvariantCulture)));
+        }
+
+        public void Record(string phase, Reading r) {
+            Patch p = r.P;
+            id++;
+            r.Id = id;
+            r.Phase = phase;
+            for (int i = 0; i < r.Raw.Length; i++) {
+                var v = r.Raw[i];
+                raw.WriteLine(Csv(id, i + 1, v.X, v.Y, v.Z));
+            }
+            table.WriteLine(Csv(
+                id, phase, p.Name, p.Codes.X, p.Codes.Y, p.Codes.Z, p.Area, p.Back,
+                c.Hdr ? p.Master : 0, c.Hdr ? p.CLL : 0, c.Hdr ? c.Fall : 0,
+                p.Target.X, p.Target.Y, p.Target.Z, r.XYZ.X, r.XYZ.Y, r.XYZ.Z, r.xyY.X, r.xyY.Y,
+                r.Deviation.X, r.Sigma, r.Deviation.Z, r.Delta, r.Noise, r.XYZ.Y - p.Target.Y,
+                r.Relative, r.Gamma, r.Temperature, r.Balance.X, r.Balance.Y, r.Balance.Z,
+                r.RadialError, r.Flag, r.Advice));
+
+            if (phase.StartsWith("Prova") || phase == "Base" || phase == "Conferma") return;
+            if (!series.ContainsKey(phase)) series[phase] = new List<Reading>();
+            series[phase].Add(r);
+            if (Notify != null) Notify(phase, r);
+        }
+
+        static string Html(string s) { return WebUtility.HtmlEncode(s ?? ""); }
+
+        public void Complete(string status) {
+            Log(status);
+            var inv = CultureInfo.InvariantCulture;
+            var b = new StringBuilder();
+            b.Append("<!doctype html><html lang='it'><head><meta charset='utf-8'><title>D65Cal · " + Html(Name) + "</title><style>");
+            b.Append("body{font:14px 'Segoe UI',system-ui,sans-serif;background:#0e1218;color:#dce5ef;max-width:1240px;margin:28px auto;padding:0 24px}");
+            b.Append(".card{background:#161c26;border:1px solid #263142;border-radius:10px;padding:18px 20px;margin:16px 0}");
+            b.Append("h1{margin:0 0 6px;font-size:24px;color:#fff}h2{margin:0 0 10px;font-size:17px;color:#38d9c0}h3{margin:12px 0 6px;font-size:14px;color:#9eb3c8}");
+            b.Append(".kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:14px 0}");
+            b.Append(".kpi{background:#10151d;border:1px solid #232d3d;border-radius:8px;padding:12px 14px}");
+            b.Append(".kpi .lbl{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:#7f95ac}.kpi .val{font-size:22px;font-weight:700;margin-top:4px;color:#fff}");
+            b.Append(".good{color:#34d399!important}.warn{color:#f59e0b!important}.bad{color:#f87171!important}");
+            b.Append(".charts{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:14px 0}");
+            b.Append("svg{width:100%;height:auto;background:#10151d;border:1px solid #232d3d;border-radius:8px;display:block}");
+            b.Append("table{border-collapse:collapse;width:100%;font-size:12.5px;margin-top:10px}th,td{padding:6px 8px;text-align:right;border-bottom:1px solid #232d3d}th{color:#8fa4ba;font-weight:600}td:first-child,th:first-child{text-align:left}");
+            b.Append(".badge{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;background:#1e293b;color:#38d9c0}");
+            b.Append("@media print{body{background:#fff;color:#111}svg,.card,.kpi{background:#fff!important;border-color:#ccc!important;color:#111!important}h1,h2,.kpi .val{color:#111!important}.charts{grid-template-columns:1fr 1fr}}");
+            b.Append("</style></head><body>");
+
+            b.Append("<div class='card'><span class='badge'>" + Html(status) + "</span><h1>D65Cal · " + Html(Name) + "</h1>");
+            b.Append("<p style='color:#95aac0;margin:6px 0'>" + Html(c.Context + " · " + (c.Panel == "" ? "Simulatore" : c.Panel) + " · " + c.Meter + (string.IsNullOrWhiteSpace(c.Notes) ? "" : " · " + c.Notes)) + "</p>");
+            string modeSummary = c.Hdr
+                ? string.Format(inv, "BT.2020 PQ (Absolute Y) · ΔE ITP · Bianco diffuso {0:0} nit ({1})", c.HdrDiffuseWhite, Math.Abs(c.HdrDiffuseWhite - 203.0) < 1.0 ? "BT.2408" : "Spyder5")
+                : string.Format(inv, "Rec.709 · ΔE2000 · {0} · {1} (W={2:F1} nit, B={3:F4} nit)",
+                    c.Gamma == 0 ? "BT.1886" : "γ " + c.Gamma,
+                    c.RelativeSdr ? "Relative Y" : "Absolute Y", c.EffectiveWhite, c.EffectiveBlack);
+            b.AppendFormat(inv, "<p style='color:#7d93aa;font-size:12.5px;margin:0'>{0} · {1} · {2} repliche · attesa {3} ms · intervallo prudenziale {4}–{5} cd/m² · CCSS {6}</p>",
+                modeSummary,
+                c.Limited ? (c.LimitedPassthrough ? "Limited (passthrough)" : "Limited (Studio)") : "Full",
+                c.Repeat, c.Delay, c.Floor, c.Ceiling, string.IsNullOrEmpty(c.Correction) ? "assente" : Html(c.Correction));
+            b.Append("</div>");
+
+            // Pre vs Post comparison summary when both Prima and Finale/Dopo exist
+            List<Reading> pre = series.ContainsKey("Prima") ? series["Prima"] : null;
+            List<Reading> post = series.ContainsKey("Finale") ? series["Finale"] : (series.ContainsKey("Dopo") ? series["Dopo"] : null);
+            if (pre != null && post != null && pre.Count > 0 && post.Count > 0) {
+                double preAvg = pre.Average(r => r.Delta), postAvg = post.Average(r => r.Delta);
+                double preMax = pre.Max(r => r.Delta), postMax = post.Max(r => r.Delta);
+                double imp = preAvg > 0 ? 100.0 * (preAvg - postAvg) / preAvg : 0.0;
+                b.Append("<div class='card'><h2>Confronto Pre vs Post Calibrazione</h2><div class='kpis'>");
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Medio Prima</div><div class='val'>{0:F2}</div></div>", preAvg);
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Medio Dopo</div><div class='val {1}'>{0:F2}</div></div>", postAvg, postAvg <= 1.5 ? "good" : postAvg <= 3.0 ? "warn" : "bad");
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Riduzione Errore</div><div class='val {1}'>{0:+0.0;-0.0}%</div></div>", -imp, imp > 0 ? "good" : "warn");
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Massimo</div><div class='val'>{0:F2} → {1:F2}</div></div>", preMax, postMax);
+                b.Append("</div></div>");
+            }
+
+            foreach (var pair in series) {
+                var rows = pair.Value;
+                if (rows.Count == 0) continue;
+                double avg = rows.Average(r => r.Delta);
+                double max = rows.Max(r => r.Delta);
+                b.Append("<div class='card'>");
+                b.AppendFormat(inv, "<h2>{0} · ΔE medio {1:F2} · massimo {2:F2} · {3}/{4} avvisi</h2>",
+                    Html(pair.Key), avg, max, rows.Count(r => r.Flag != ""), rows.Count);
+                b.Append("<div class='charts'>");
+                AppendDeltaSvg(b, rows, inv);
+                AppendCieSvg(b, rows, inv);
+                if (rows.Count(r => r.P.Grey && r.XYZ.Y > 0) >= 2) {
+                    AppendRgbBalanceSvg(b, rows, inv);
+                    AppendLuminanceSvg(b, rows, inv);
+                }
+                b.Append("</div>");
+
+                foreach (var g in rows.Where(r => r.P.PrimarySweep).GroupBy(r => r.P.Name.Split('·').Last())) {
+                    var prim = g.OrderBy(r => r.P.Color).ToArray();
+                    if (prim.Length == 3 && prim.All(r => r.Flag == "")) {
+                        var xyz = prim.Select(r => r.XYZ);
+                        b.AppendFormat(inv, "<p>Copertura gamut CIE 1931 xy ({0}) · Rec.709: <strong>{1:F1}%</strong> · P3-D65: <strong>{2:F1}%</strong> · BT.2020: <strong>{3:F1}%</strong></p>",
+                            Html(g.Key.Trim()), Gamut.Coverage(xyz, Science.R709), Gamut.Coverage(xyz, Science.P3), Gamut.Coverage(xyz, Science.R2020));
+                    }
+                }
+
+                b.Append("<table><tr><th>Stimolo</th><th>Y rif.</th><th>Y nit</th><th>ΔE</th><th>σ Y</th><th>x</th><th>y</th><th>R/G/B %</th><th>CCT K</th><th>Gamma</th><th>Note</th></tr>");
+                foreach (var r in rows) {
+                    string rgbCol = r.P.Grey && r.XYZ.Y > 0
+                        ? string.Format(inv, "{0:F1}/{1:F1}/{2:F1}", r.Balance.X, r.Balance.Y, r.Balance.Z)
+                        : "—";
+                    b.AppendFormat(inv, "<tr><td>{0}</td><td>{1:F3}</td><td>{2:F3}</td><td>{3:F2}</td><td>{4:F4}</td><td>{5:F4}</td><td>{6:F4}</td><td>{7}</td><td>{8}</td><td>{9}</td><td style='text-align:left'>{10}</td></tr>",
+                        Html(r.P.Name), r.P.Target.Y, r.XYZ.Y, r.Delta, r.Sigma, r.xyY.X, r.xyY.Y, rgbCol,
+                        double.IsNaN(r.Temperature) ? "—" : r.Temperature.ToString("F0", inv),
+                        double.IsNaN(r.Gamma) ? "—" : r.Gamma.ToString("F2", inv),
+                        Html((r.Flag == "" ? "" : "[" + r.Flag + "] ") + r.Advice));
+                }
+                b.Append("</table></div>");
+            }
+            b.Append("</body></html>");
+            Local.VerifiedOverwrite(FileName("report.html"), b.ToString());
+        }
+
+        void AppendDeltaSvg(StringBuilder b, List<Reading> rows, CultureInfo inv) {
+            double maxVal = Math.Max(4.0, Math.Ceiling(rows.Max(r => r.Delta)));
+            double w = 520.0 / rows.Count;
+            b.Append("<svg viewBox='0 0 580 240'><text x='14' y='20' fill='#9eb3c8' font-size='12'>Errore ΔE (" + (c.Hdr ? "ITP" : "2000") + ")</text>");
+            double y15 = 210.0 - (1.5 / maxVal) * 170.0;
+            double y30 = 210.0 - (3.0 / maxVal) * 170.0;
+            b.AppendFormat(inv, "<line x1='42' y1='{0:F1}' x2='565' y2='{0:F1}' stroke='#34d399' stroke-dasharray='4 4' opacity='.5'/>", y15);
+            b.AppendFormat(inv, "<line x1='42' y1='{0:F1}' x2='565' y2='{0:F1}' stroke='#f59e0b' stroke-dasharray='4 4' opacity='.5'/>", y30);
+            for (int i = 0; i < rows.Count; i++) {
+                double h = Math.Min(170.0, (rows[i].Delta / maxVal) * 170.0);
+                string col = rows[i].Delta <= 1.5 ? "#34d399" : rows[i].Delta <= 3.0 ? "#f59e0b" : "#f87171";
+                b.AppendFormat(inv, "<rect x='{0:F1}' y='{1:F1}' width='{2:F1}' height='{3:F1}' fill='{4}' rx='2'><title>{5} · ΔE {6:F2}</title></rect>",
+                    44 + i * w, 210 - h, Math.Max(2, w * 0.78), h, col, Html(rows[i].P.Name), rows[i].Delta);
+            }
+            b.AppendFormat(inv, "<text x='36' y='214' fill='#7f95ac' font-size='10' text-anchor='end'>0</text><text x='36' y='46' fill='#7f95ac' font-size='10' text-anchor='end'>{0:F0}</text></svg>", maxVal);
+        }
+
+        void AppendCieSvg(StringBuilder b, List<Reading> rows, CultureInfo inv) {
+            Func<double, double> sx = x => 54.0 + (x / 0.80) * 480.0;
+            Func<double, double> sy = y => 216.0 - (y / 0.90) * 184.0;
+            b.Append("<svg viewBox='0 0 580 240'><text x='14' y='20' fill='#9eb3c8' font-size='12'>Diagramma CIE 1931 xy</text>");
+            // Horseshoe outline
+            var pts = new StringBuilder();
+            for (int i = 0; i < SpectralLocus.GetLength(0); i++) {
+                pts.AppendFormat(inv, "{0:F1},{1:F1} ", sx(SpectralLocus[i, 0]), sy(SpectralLocus[i, 1]));
+            }
+            b.Append("<polygon points='" + pts + "' fill='#182230' stroke='#3d526b' stroke-width='1.2'/>");
+            // Gamut triangles
+            Action<Matrix, string, string> drawTri = (m, color, dash) => {
+                var p = Patterns.Axes.Take(3).Select(v => m.Apply(v).XYy()).ToArray();
+                b.AppendFormat(inv, "<polygon points='{0:F1},{1:F1} {2:F1},{3:F1} {4:F1},{5:F1}' fill='none' stroke='{6}' stroke-width='1.3' stroke-dasharray='{7}'/>",
+                    sx(p[0].X), sy(p[0].Y), sx(p[1].X), sy(p[1].Y), sx(p[2].X), sy(p[2].Y), color, dash);
+            };
+            drawTri(Science.R2020, "#6366f1", "4 3");
+            drawTri(Science.P3, "#38bdf8", "3 2");
+            drawTri(Science.R709, "#34d399", "");
+            // D65 marker
+            b.AppendFormat(inv, "<circle cx='{0:F1}' cy='{1:F1}' r='4' fill='none' stroke='#fff' stroke-width='1.2'/>", sx(0.3127), sy(0.3290));
+            foreach (var r in rows) {
+                if (double.IsNaN(r.xyY.X) || double.IsNaN(r.TargetXyY.X)) continue;
+                b.AppendFormat(inv, "<line x1='{0:F1}' y1='{1:F1}' x2='{2:F1}' y2='{3:F1}' stroke='#64748b' stroke-width='0.9'/>",
+                    sx(r.TargetXyY.X), sy(r.TargetXyY.Y), sx(r.xyY.X), sy(r.xyY.Y));
+                b.AppendFormat(inv, "<rect x='{0:F1}' y='{1:F1}' width='5' height='5' fill='none' stroke='#cbd5e1' stroke-width='1'/>",
+                    sx(r.TargetXyY.X) - 2.5, sy(r.TargetXyY.Y) - 2.5);
+                b.AppendFormat(inv, "<circle cx='{0:F1}' cy='{1:F1}' r='3' fill='{2}'><title>{3} · ΔE {4:F2}</title></circle>",
+                    sx(r.xyY.X), sy(r.xyY.Y), r.Delta <= 1.5 ? "#34d399" : r.Delta <= 3.0 ? "#f59e0b" : "#f87171", Html(r.P.Name), r.Delta);
+            }
+            b.Append("</svg>");
+        }
+
+        void AppendRgbBalanceSvg(StringBuilder b, List<Reading> rows, CultureInfo inv) {
+            var greys = rows.Where(r => r.P.Grey && r.XYZ.Y > 0.05).OrderBy(r => r.P.Target.Y).ToList();
+            b.Append("<svg viewBox='0 0 580 240'><text x='14' y='20' fill='#9eb3c8' font-size='12'>Bilanciamento RGB % (target 100% ±3%)</text>");
+            // Band 97..103% around 100% (range 85..115%)
+            Func<double, double> sy = pct => 210.0 - (Science.Clamp(pct, 85.0, 115.0) - 85.0) / 30.0 * 165.0;
+            b.AppendFormat(inv, "<rect x='44' y='{0:F1}' width='520' height='{1:F1}' fill='#34d399' opacity='.09'/>", sy(103), sy(97) - sy(103));
+            b.AppendFormat(inv, "<line x1='44' y1='{0:F1}' x2='564' y2='{0:F1}' stroke='#64748b' stroke-dasharray='4 4'/>", sy(100));
+            if (greys.Count >= 2) {
+                string[] cols = { "#f87171", "#34d399", "#60a5fa" };
+                for (int ch = 0; ch < 3; ch++) {
+                    var pts = new StringBuilder();
+                    for (int i = 0; i < greys.Count; i++) {
+                        double x = 44.0 + 520.0 * i / (greys.Count - 1);
+                        double val = ch == 0 ? greys[i].Balance.X : ch == 1 ? greys[i].Balance.Y : greys[i].Balance.Z;
+                        pts.AppendFormat(inv, "{0:F1},{1:F1} ", x, sy(val));
+                    }
+                    b.Append("<polyline fill='none' stroke='" + cols[ch] + "' stroke-width='2' points='" + pts + "'/>");
+                }
+            }
+            b.AppendFormat(inv, "<text x='38' y='{0:F1}' fill='#7f95ac' font-size='10' text-anchor='end'>115%</text><text x='38' y='{1:F1}' fill='#7f95ac' font-size='10' text-anchor='end'>100%</text><text x='38' y='{2:F1}' fill='#7f95ac' font-size='10' text-anchor='end'>85%</text></svg>", sy(115), sy(100), sy(85));
+        }
+
+        void AppendLuminanceSvg(StringBuilder b, List<Reading> rows, CultureInfo inv) {
+            var points = rows.Where(r => r.P.Grey && r.P.Target.Y > 0 && r.XYZ.Y > 0).ToList();
+            b.Append("<svg viewBox='0 0 580 240'><text x='14' y='20' fill='#9eb3c8' font-size='12'>Curva Luminanza / EOTF (log cd/m²)</text>");
+            if (points.Count >= 2) {
+                double min = Math.Floor(Math.Log10(points.Min(r => Math.Min(r.P.Target.Y, r.XYZ.Y))));
+                double max = Math.Ceiling(Math.Log10(points.Max(r => Math.Max(r.P.Target.Y, r.XYZ.Y))));
+                if (max > min) {
+                    Func<double, double> unit = n => (Math.Log10(n) - min) / (max - min);
+                    b.Append("<line x1='52' y1='210' x2='556' y2='38' stroke='#64748b' stroke-dasharray='5 4'/>");
+                    foreach (var r in points) {
+                        double cx = 52.0 + 504.0 * unit(r.P.Target.Y);
+                        double cy = 210.0 - 172.0 * unit(r.XYZ.Y);
+                        b.AppendFormat(inv, "<circle cx='{0:F1}' cy='{1:F1}' r='4' fill='{2}'><title>{3} · {4:F3} nit</title></circle>",
+                            cx, cy, r.Flag != "" ? "#f59e0b" : "#38d9c0", Html(r.P.Name), r.XYZ.Y);
+                    }
+                }
+            }
+            b.Append("</svg>");
+        }
+
+        public void Dispose() {
+            log.Dispose();
+            raw.Dispose();
+            table.Dispose();
+        }
+    }
+}

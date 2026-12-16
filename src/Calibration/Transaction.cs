@@ -1,0 +1,93 @@
+// D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: GPL-3.0-or-later
+using System;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Web.Script.Serialization;
+
+namespace D65Cal {
+    public class Backup {
+        public string Context;
+        public int[] Values;
+        public string Digest;
+
+        public static string Fingerprint(string context, int[] v) {
+            return Local.Hash(Encoding.UTF8.GetBytes(context + "|" + string.Join(",", v)));
+        }
+
+        public static Backup Load(string path) {
+            var b = new JavaScriptSerializer().Deserialize<Backup>(File.ReadAllText(path));
+            if (b == null || b.Values == null || b.Digest != Fingerprint(b.Context, b.Values)) {
+                throw new InvalidDataException("Impronta SHA-256 del backup non valida");
+            }
+            return b;
+        }
+    }
+
+    public sealed class Transaction {
+        readonly IControls tv;
+        readonly string context;
+        readonly Action<string> log;
+        public readonly int[] Original;
+        int[] last;
+
+        public Transaction(IControls t, string expected, string file, Action<string> logger) {
+            tv = t;
+            context = expected;
+            log = logger;
+            Check();
+            var v = tv.Snapshot();
+            var b = new Backup {
+                Context = context,
+                Values = v,
+                Digest = Backup.Fingerprint(context, v)
+            };
+            Local.Verified(file, new JavaScriptSerializer().Serialize(b));
+            Original = Backup.Load(file).Values;
+            last = (int[])Original.Clone();
+            Check();
+        }
+
+        void Check() {
+            if (!string.Equals(tv.Context, context, StringComparison.OrdinalIgnoreCase)) {
+                throw new IOException("Sorgente, modo o segnale cambiato (" + context + " → " + tv.Context + ")");
+            }
+            if (last != null && !last.SequenceEqual(tv.Snapshot())) {
+                throw new IOException("Stato TV divergente, verifica manuale necessaria");
+            }
+        }
+
+        public void Set(int i, int v) {
+            Check();
+            if (v < tv.MinBound(i) || v > tv.MaxBound(i)) {
+                throw new ArgumentOutOfRangeException("v", "Valore fuori limiti per " + VirtualTv.Label(i));
+            }
+            if (last[i] == v) return;
+            if (log != null) {
+                log((tv.IsRealHardware ? "TV · " : "SIM · ") + VirtualTv.Label(i) + " " + last[i] + " → " + v);
+            }
+            tv.Change(i, v);
+            last[i] = v;
+            Check();
+        }
+
+        public void Restore(int[] values) {
+            Check();
+            if (values.Length != last.Length ||
+                values.Where((v, i) => v < tv.MinBound(i) || v > tv.MaxBound(i)).Any()) {
+                throw new InvalidDataException("Backup incompatibile con i controlli attivi");
+            }
+            for (int i = 0; i < values.Length; i++) Set(i, values[i]);
+            Check();
+        }
+
+        // Safe restore for catch blocks: logs restore errors without masking the original root exception.
+        public void TryRestoreSafe(int[] values) {
+            try {
+                Restore(values);
+            } catch (Exception ex) {
+                if (log != null) log("ATTENZIONE · ripristino automatico fallito: " + ex.Message);
+            }
+        }
+    }
+}

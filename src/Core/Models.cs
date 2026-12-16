@@ -1,0 +1,343 @@
+// D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: GPL-3.0-or-later
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace D65Cal {
+    public class Setup {
+        public bool Hdr;
+        public bool Limited;
+        public bool LimitedPassthrough;
+        public bool Hardware;
+        public bool PatternOnly;
+        public bool PersistentMeter;
+        public bool Constant;
+        public bool Multipoint;
+        public bool RelativeSdr;
+        public bool CmsStimulus75;
+
+        public int Area;
+        public int Delay;
+        public int Repeat;
+        public int Master;
+        public int Fall;
+        public int CLL;
+        public int Limit;
+        public int MeterPort;
+
+        public double White;
+        public double Black;
+        public double MeasuredWhite;
+        public double MeasuredBlack;
+        public double HdrDiffuseWhite;
+        public double Gamma;
+        public double Background;
+        public double Apl;
+        public double Floor;
+        public double Ceiling;
+
+        public string Panel;
+        public string Notes;
+        public string Correction;
+        public string Meter;
+        public string Mode;
+        public string Input;
+        public string WorkflowId;
+
+        public V Manual;
+
+        public Setup() {
+            PersistentMeter = true;
+            LimitedPassthrough = true;
+            RelativeSdr = true; // HCFR-style Relative Y default in SDR (PQ HDR10 is always Absolute Y)
+            CmsStimulus75 = true; // 75% stimulus CMS sweeps avoid QLED/LCD 100% luminance clipping
+            Area = 10;
+            Delay = 1200;
+            Repeat = 3;
+            Master = 1000;
+            Fall = 400;
+            CLL = 1000;
+            Limit = 180;
+            MeterPort = 0;
+            White = 100.0;
+            Black = 0.01;
+            MeasuredWhite = double.NaN;
+            MeasuredBlack = double.NaN;
+            HdrDiffuseWhite = 100.0; // 100 nit (50.8% PQ Spyder5 conservative) or 203 nit (58% PQ ITU-R BT.2408)
+            Gamma = 0.0; // BT.1886 default for modern TV calibration
+            Background = 0.0;
+            Apl = 20.0;
+            Floor = 0.1;
+            Ceiling = 200.0;
+            Panel = "";
+            Notes = "";
+            Correction = "";
+            Meter = "";
+            Mode = "Film";
+            Input = "HDMI1";
+            WorkflowId = "sdr-rec709";
+            Manual = V.Grey(128);
+        }
+
+        public Setup Clone() {
+            return (Setup)MemberwiseClone();
+        }
+
+        public string Context {
+            get { return (Hdr ? "HDR10" : "SDR") + "|" + Input + "|" + Mode; }
+        }
+
+        public Matrix RGB {
+            get { return Hdr ? Science.R2020 : Science.R709; }
+        }
+
+        public Matrix Inverse {
+            get { return Hdr ? Science.From2020 : Science.From709; }
+        }
+
+        public bool HasSdrAnchor {
+            get { return !Hdr && RelativeSdr && !double.IsNaN(MeasuredWhite) && MeasuredWhite > 1.0; }
+        }
+
+        public double EffectiveWhite {
+            get { return HasSdrAnchor ? MeasuredWhite : White; }
+        }
+
+        public double EffectiveBlack {
+            get {
+                if (!Hdr && RelativeSdr && !double.IsNaN(MeasuredBlack) && MeasuredBlack >= 0.0 && MeasuredBlack < EffectiveWhite * 0.25) {
+                    return MeasuredBlack;
+                }
+                return Black;
+            }
+        }
+
+        public double ColorReferenceLevel {
+            get { return Hdr ? HdrDiffuseWhite : EffectiveWhite; }
+        }
+
+        public double CmsSweepLevel {
+            get {
+                if (Hdr) return CmsStimulus75 ? HdrDiffuseWhite * 0.75 : HdrDiffuseWhite;
+                return CmsStimulus75 ? Decode(0.75) : EffectiveWhite;
+            }
+        }
+
+        public void ClearSdrAnchor() {
+            MeasuredWhite = double.NaN;
+            MeasuredBlack = double.NaN;
+        }
+
+        public double Decode(double v) {
+            v = Science.Clamp(v, 0.0, 1.0);
+            if (Hdr) return Science.Nits(v);
+            double w = EffectiveWhite;
+            double bl = EffectiveBlack;
+            return Gamma == 0.0 ? Science.BT1886(v, w, bl) : w * Math.Pow(v, Gamma);
+        }
+
+        public double Encode(double n) {
+            if (Hdr) return Science.PQ(n);
+            double w = EffectiveWhite;
+            if (Gamma != 0.0) return Math.Pow(Math.Max(0.0, n) / w, 1.0 / Gamma);
+            double b = Math.Pow(Math.Max(0.0, EffectiveBlack), 1.0 / 2.4);
+            double wp = Math.Pow(Math.Max(0.0, w), 1.0 / 2.4);
+            return (wp > b) ? (Math.Pow(Math.Max(0.0, n), 1.0 / 2.4) - b) / (wp - b) : 0.0;
+        }
+
+        public double Code(double v) { return Science.Code(v, Hdr, Limited); }
+        public double Signal(double c) { return Science.Signal(c, Hdr, Limited); }
+
+        public double Delta(V a, V b) {
+            double w = EffectiveWhite;
+            return Hdr ? Science.ITP(a, b) : Science.DE00(Science.Lab(a, w), Science.Lab(b, w));
+        }
+    }
+
+    public class Patch {
+        public string Name;
+        public V Codes;
+        public V Target;
+        public V Linear;
+        public double Area;
+        public double Back;
+        public double Ire;
+        public int Master;
+        public int CLL;
+        public int Color;
+        public bool PrimarySweep;
+        public bool Grey;
+
+        public Patch(Setup cfg, string name, V codes, bool grey = false, int color = -1, int area = 0, int master = 0, double ire = double.NaN) {
+            double maxCode = cfg.Hdr ? 1023.0 : 255.0;
+            if (codes.Min < 0 || codes.Max > maxCode || (codes.Map(Math.Round) - codes).Norm != 0) {
+                throw new ArgumentException("Codice RGB fuori scala");
+            }
+            Name = name;
+            Codes = codes;
+            Grey = grey;
+            Color = color;
+            Area = area > 0 ? area : cfg.Area;
+            Master = master > 0 ? master : cfg.Master;
+            CLL = master > 0 ? master : cfg.CLL;
+            V signal = codes.Map(cfg.Signal);
+            Linear = signal.Map(cfg.Decode);
+            Target = cfg.RGB.Apply(Linear);
+            Ire = double.IsNaN(ire) ? (grey ? Science.Clamp(signal.Y, 0.0, 1.0) * 100.0 : double.NaN) : ire;
+            Back = cfg.Code(cfg.Background / 100.0);
+            if (cfg.Constant) {
+                double y = cfg.RGB.Apply(signal).Y;
+                if (Area >= 100.0) throw new ArgumentException("APL fisso incompatibile con campo pieno.");
+                double e = (cfg.Apl - y * Area) / (100.0 - Area);
+                if (e < -1e-8 || e > 1.00000001) throw new ArgumentException("APL irrealizzabile per " + Name);
+                Back = cfg.Code(e);
+            }
+        }
+
+        public bool Hot(Setup c) {
+            return c.Hdr && Math.Max(Linear.Max, c.Decode(c.Signal(Back))) > 250.0;
+        }
+    }
+
+    public class Reading {
+        public int Id;
+        public string Phase;
+        public Patch P;
+        public V XYZ;
+        public V xyY;
+        public V UV;
+        public V TargetXyY;
+        public V TargetUV;
+        public V Balance;
+        public V Deviation;
+        public double RadialError;
+        public double Delta;
+        public double Noise;
+        public double Sigma;
+        public double Relative;
+        public double Gamma;
+        public double Temperature;
+        public string Flag;
+        public string Advice;
+        public V[] Raw;
+
+        public Reading(Setup c, Patch p, V[] raw, string phase = "") {
+            P = p;
+            Raw = raw;
+            Phase = phase;
+            RadialError = double.NaN;
+            Gamma = double.NaN;
+            Temperature = double.NaN;
+            Flag = "";
+            Advice = "";
+
+            XYZ = raw.Aggregate(new V(), (a, b) => a + b) * (1.0 / raw.Length);
+            xyY = XYZ.XYy();
+            UV = Science.UV(XYZ);
+            TargetXyY = p.Target.XYy();
+            TargetUV = Science.UV(p.Target);
+            Delta = c.Delta(XYZ, p.Target);
+
+            var ss = new V();
+            foreach (V v in raw) {
+                ss += (v - XYZ).Map(x => x * x);
+                Noise = Math.Max(Noise, c.Delta(v, XYZ));
+            }
+            Deviation = ss.Map(x => Math.Sqrt(x / Math.Max(1, raw.Length - 1)));
+            Sigma = Deviation.Y;
+            Relative = p.Target.Y > 0.0 ? 100.0 * (XYZ.Y / p.Target.Y - 1.0) : double.NaN;
+
+            if (c.Hdr && p.Linear.Max > p.CLL * 1.01) Flag = "Stimolo oltre MaxCLL";
+            if (raw.Any(v => v.Min < 0.0 || v.Y < c.Floor)) Flag = "Bassa luce / XYZ incerto";
+            else if (raw.Any(v => v.Y >= c.Ceiling)) Flag = "Oltre soglia · saturazione possibile";
+            else if (raw.Length < 2) Flag = "Lettura singola";
+            else if (Sigma > 0.02 * XYZ.Y || Noise > (c.Hdr ? 2.0 : 1.0)) Flag = "Instabile";
+
+            if (!p.Grey && XYZ.Y > 0.0) {
+                V center = Science.UV(Science.D65);
+                RadialError = (UV - center).Norm - (TargetUV - center).Norm;
+            }
+
+            if (p.Grey && XYZ.Y > 0.0) {
+                Balance = c.Inverse.Apply(XYZ) * (100.0 / XYZ.Y);
+                if (!double.IsNaN(xyY.X) && Math.Abs(xyY.X - 0.3127) < 0.05 && Math.Abs(xyY.Y - 0.3290) < 0.05) {
+                    Temperature = Science.CCT(xyY);
+                }
+                double s = c.Signal(p.Codes.Y);
+                if (!c.Hdr && s > 0.0 && s < 1.0 && XYZ.Y > 0.0) {
+                    Gamma = Math.Log(XYZ.Y / c.EffectiveWhite) / Math.Log(s);
+                }
+            }
+
+            Advice = BuildAdvice(c, p);
+        }
+
+        string BuildAdvice(Setup c, Patch p) {
+            if (Flag != "") return "Ripetere e verificare sonda/intervallo";
+            if (c.Hdr && p.Linear.Max > 200.0) return "Solo analisi · verificare roll-off tone mapping";
+            if (Delta <= Math.Max(c.Hdr ? 1.0 : 0.5, 2.0 * Noise)) return "Ottimo · entro soglia";
+            if (!p.Grey) {
+                string dir = !double.IsNaN(RadialError) && Math.Abs(RadialError) > 0.004
+                    ? (RadialError > 0 ? "sovrasaturo" : "sottosaturo")
+                    : "tinta/luminanza fuori target";
+                return "CMS " + (p.Color >= 0 && p.Color < 6 ? Patterns.Six[p.Color] : "") + " · " + dir;
+            }
+            if (Balance.Max - Balance.Min > 2.0) {
+                string dom = Balance.X == Balance.Max ? "Rosso" : Balance.Y == Balance.Max ? "Verde" : "Blu";
+                string zone = c.Signal(p.Codes.Y) < 0.38 ? "Offset (ombre)" : "Gain (alte luci)";
+                return "Riduci " + dom + " " + zone + " (eccesso " + (Balance.Max - 100.0).ToString("+0.0;-0.0", System.Globalization.CultureInfo.InvariantCulture) + "%)";
+            }
+            return "Luminanza " + (Relative > 0 ? "alta" : "bassa") + (c.Hdr ? " · verifica ST.2084" : " · verifica gamma/backlight");
+        }
+
+        static object Clean(double v) {
+            return double.IsNaN(v) || double.IsInfinity(v) ? (object)null : Math.Round(v, 5);
+        }
+
+        public Dictionary<string, object> ToDto() {
+            return new Dictionary<string, object> {
+                { "id", Id },
+                { "phase", Phase },
+                { "name", P.Name },
+                { "grey", P.Grey },
+                { "color", P.Color },
+                { "primarySweep", P.PrimarySweep },
+                { "ire", Clean(P.Ire) },
+                { "area", P.Area },
+                { "master", P.Master },
+                { "codes", new[] { P.Codes.X, P.Codes.Y, P.Codes.Z } },
+                { "targetY", Clean(P.Target.Y) },
+                { "targetX", Clean(TargetXyY.X) },
+                { "targetY_xy", Clean(TargetXyY.Y) },
+                { "targetU", Clean(TargetUV.X) },
+                { "targetV", Clean(TargetUV.Y) },
+                { "X", Clean(XYZ.X) },
+                { "Y", Clean(XYZ.Y) },
+                { "Z", Clean(XYZ.Z) },
+                { "cx", Clean(xyY.X) },
+                { "cy", Clean(xyY.Y) },
+                { "cu", Clean(UV.X) },
+                { "cv", Clean(UV.Y) },
+                { "rPct", P.Grey ? Clean(Balance.X) : null },
+                { "gPct", P.Grey ? Clean(Balance.Y) : null },
+                { "bPct", P.Grey ? Clean(Balance.Z) : null },
+                { "delta", Clean(Delta) },
+                { "noise", Clean(Noise) },
+                { "sigma", Clean(Sigma) },
+                { "relPct", Clean(Relative) },
+                { "gamma", Clean(Gamma) },
+                { "cct", Clean(Temperature) },
+                { "radialUv", Clean(RadialError) },
+                { "flag", Flag },
+                { "advice", Advice }
+            };
+        }
+    }
+
+    public class TvAuditItem {
+        public string Field;
+        public string Value;
+        public string Severity; // "ok", "warn", "info"
+        public string Message;
+    }
+}

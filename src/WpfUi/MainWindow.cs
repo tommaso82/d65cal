@@ -1,0 +1,1918 @@
+// D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: GPL-3.0-or-later
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using Microsoft.Win32;
+
+namespace D65Cal {
+    public class ReadingRow {
+        public string Stimolo { get; set; }
+        public string Fase { get; set; }
+        public string YRif { get; set; }
+        public string YNit { get; set; }
+        public string DeltaE { get; set; }
+        public string Gamma { get; set; }
+        public string RPct { get; set; }
+        public string GPct { get; set; }
+        public string BPct { get; set; }
+        public string Cct { get; set; }
+        public string Cx { get; set; }
+        public string Cy { get; set; }
+        public string Esito { get; set; }
+
+        public static ReadingRow From(Reading r) {
+            var inv = CultureInfo.InvariantCulture;
+            return new ReadingRow {
+                Stimolo = r.P.Name,
+                Fase = r.Phase,
+                YRif = r.P.Target.Y.ToString("F2", inv),
+                YNit = r.XYZ.Y.ToString("F3", inv),
+                DeltaE = r.Delta.ToString("F2", inv),
+                Gamma = double.IsNaN(r.Gamma) ? "—" : r.Gamma.ToString("F2", inv),
+                RPct = r.P.Grey && r.XYZ.Y > 0 ? r.Balance.X.ToString("F1", inv) : "—",
+                GPct = r.P.Grey && r.XYZ.Y > 0 ? r.Balance.Y.ToString("F1", inv) : "—",
+                BPct = r.P.Grey && r.XYZ.Y > 0 ? r.Balance.Z.ToString("F1", inv) : "—",
+                Cct = double.IsNaN(r.Temperature) ? "—" : r.Temperature.ToString("F0", inv),
+                Cx = double.IsNaN(r.xyY.X) ? "—" : r.xyY.X.ToString("F4", inv),
+                Cy = double.IsNaN(r.xyY.Y) ? "—" : r.xyY.Y.ToString("F4", inv),
+                Esito = (r.Flag != "" ? "[" + r.Flag + "] " : "") + r.Advice
+            };
+        }
+    }
+
+    public class GridTripleRow {
+        public string Slot { get; set; }
+        public string R { get; set; }
+        public string G { get; set; }
+        public string B { get; set; }
+    }
+
+    public class KeyValRow {
+        public string Campo { get; set; }
+        public string Valore { get; set; }
+    }
+
+    public sealed class MainWindow : Window {
+        readonly ResourceDictionary theme;
+        readonly Setup setup = new Setup();
+        VirtualTv sim;
+        SamsungClient tvClient;
+        string lastTvBackupPath = "";
+        string lastReportPath = "";
+
+        readonly List<Reading> preReadings = new List<Reading>();
+        readonly List<Reading> postReadings = new List<Reading>();
+        readonly List<Reading> liveReadings = new List<Reading>();
+        readonly List<Reading> ccReadings = new List<Reading>();
+        readonly ObservableCollection<ReadingRow> allRows = new ObservableCollection<ReadingRow>();
+        readonly ObservableCollection<ReadingRow> greyRows = new ObservableCollection<ReadingRow>();
+        readonly ObservableCollection<ReadingRow> colorRows = new ObservableCollection<ReadingRow>();
+        readonly ObservableCollection<GridTripleRow> wb20Rows = new ObservableCollection<GridTripleRow>();
+        readonly ObservableCollection<GridTripleRow> cmsGridRows = new ObservableCollection<GridTripleRow>();
+        readonly ObservableCollection<KeyValRow> baseTvRows = new ObservableCollection<KeyValRow>();
+        readonly List<string> logs = new List<string>();
+
+        CancellationTokenSource running;
+        PatternWindow surface;
+        volatile bool continuousActive;
+        Patch activePatch;
+        int currentPage = 1; // Default landing: Pre-Calibration
+
+        // 4-Zone Shell Controls
+        ComboBox cbWorkflow;
+        TextBlock txtPageTitle, txtLivePatch, txtLiveMetrics, txtLiveDelta, txtLiveAdvice;
+        Border patchSwatch, liveDeltaBadge, sidebarContainer;
+        RgbBalanceBar liveBarR, liveBarG, liveBarB;
+        RightDrawer drawer;
+        Button btnMeter, btnSource, btnDisplay, btnDdc, btnTargets, btnTheme;
+        Border ledMeter, ledSource, ledDisplay;
+        Button btnReadSingle, btnReadCont, btnReadSeries, btnBottomAuto, btnStop;
+
+        readonly Border[] navIndicators = new Border[10];
+        readonly Button[] navButtons = new Button[10];
+        readonly UIElement[] pages = new UIElement[10];
+
+        // Page 0: Q90T Backup & 20pt Grid
+        TextBlock txtQ90Status, txtQ90Progress;
+        ProgressBar pbQ90;
+        TextBox tbSessionLog;
+
+        // Page 1: Pre-Cal
+        TextBlock kpiPreAvg, kpiPreMax, kpiPrePeak, kpiPreGamut;
+        CieChart preCie; RgbBalanceChart preRgb; GammaChart preGamma; DeltaChart preDe;
+
+        // Page 2 & 3: Toolkit Dynamic Range / FALD
+        TextBlock kpiDynBlack, kpiDynWhite, kpiDynContrast;
+        GammaChart dynGamma; DeltaChart dynDe;
+        GammaChart faldEotf; DeltaChart faldDe;
+
+        // Page 4: Luminance & Black
+        TextBlock kpiLumY, kpiLumTarget, kpiLumErr, kpiLumGamma;
+        GammaChart lumGamma; RgbBalanceChart lumRgb;
+
+        // Page 5: Grayscale (2pt & 20pt) — 4-up metrology layout
+        RgbBalanceChart gsRgb; GammaChart gsGamma; DeltaChart gsDe;
+
+        // Page 6: Color Gamut & CMS
+        CieChart cmsCie; SaturationErrorChart cmsSat;
+        CheckBox chkCmsStim75, chkCmsUv, chkCmsZoom;
+
+        // Page 7: Staged Automatic Calibration
+        CheckBox chkStageEotf, chkStageWb2, chkStageWb20, chkStageCms, chkAutoRealTv;
+        TextBlock txtAutoStage, txtAutoStats;
+        ProgressBar pbAuto;
+        CieChart autoCie; RgbBalanceChart autoRgb; GammaChart autoGamma; DeltaChart autoDe;
+
+        // Page 8: ColorChecker 24
+        ColorCheckerChart ccGrid; DeltaChart ccDe; CieChart ccCie;
+
+        // Page 9: Post-Cal & Report
+        TextBlock kpiPostAvg, kpiPostMax, kpiPostImp, kpiPostGamut;
+        CheckBox chkPostOverlay, chkPostUv, chkPostZoom;
+        CieChart postCie; RgbBalanceChart postRgb; GammaChart postGamma; DeltaChart postDe;
+
+        static readonly string[] PageNames = {
+            "Q90T · Backup & 20pt",
+            "Pre-Calibration",
+            "Dynamic Range & Clipping",
+            "FALD & Stability Toolkit",
+            "Luminance & Black Level",
+            "Grayscale (2pt & 20pt)",
+            "Color Gamut & CMS",
+            "Calibrazione Automatica",
+            "ColorChecker 24",
+            "Post-Cal & Report"
+        };
+
+        public MainWindow() {
+            theme = StudioTheme.BuildStyles();
+            Resources.MergedDictionaries.Add(theme);
+            SetResourceReference(Window.BackgroundProperty, "BgApp");
+            SetResourceReference(Window.ForegroundProperty, "TextPrimary");
+            FontFamily = StudioTheme.UiFontFamily;
+            FontSize = 12.2;
+            UseLayoutRounding = true;
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
+            TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
+
+            sim = new VirtualTv(setup);
+            activePatch = Patterns.Gray(setup, 80);
+
+            Title = "D65Cal 0.4";
+            Width = 1420;
+            Height = 880;
+            MinWidth = 1080;
+            MinHeight = 680;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+
+            BuildShell();
+            WireDrawer();
+            RefreshDisplays();
+            RefreshCcssList();
+            RefreshOemStatus();
+            UpdateHardwareLeds();
+            SelectPage(1);
+
+            PreviewKeyDown += OnKeyShortcut;
+            Closing += (s, e) => { if (running != null) CancelRun(); };
+        }
+
+        void AddLog(string msg) {
+            string line = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + " · " + msg;
+            lock (logs) {
+                logs.Add(line);
+                if (logs.Count > 400) logs.RemoveAt(0);
+            }
+            Dispatcher.BeginInvoke(new Action(() => {
+                if (tbSessionLog != null) {
+                    tbSessionLog.AppendText(line + Environment.NewLine);
+                    tbSessionLog.ScrollToEnd();
+                }
+            }));
+        }
+
+        void OnKeyShortcut(object sender, KeyEventArgs e) {
+            if (e.Key == Key.Escape && running != null) { CancelRun(); e.Handled = true; return; }
+            if (Keyboard.FocusedElement is TextBox) return;
+            if (e.Key == Key.Space && running == null) { e.Handled = true; RunSinglePatchAsync(activePatch); }
+            else if (e.Key == Key.C) { e.Handled = true; ToggleContinuous(); }
+        }
+
+        // ═══════════════════════════════════════════════════════════════
+        // 4-ZONE INDUSTRIAL METROLOGY SHELL
+        // ═══════════════════════════════════════════════════════════════
+        void BuildShell() {
+            var root = new DockPanel();
+            root.SetResourceReference(Panel.BackgroundProperty, "BgApp");
+
+            // 1) TOP COMPACT HARDWARE & WORKFLOW BAR (38px)
+            var topBar = new Border { Height = 38, BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(8, 0, 10, 0) };
+            topBar.SetResourceReference(Border.BackgroundProperty, "BgSurface");
+            topBar.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
+            var topDock = new DockPanel();
+
+            // Left: Sidebar toggle + Workflow selector + active page title
+            var topLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var btnToggleSide = new Button { Content = "☰", Style = (Style)Resources["ToolButton"], Padding = new Thickness(7, 3, 7, 3), Margin = new Thickness(0, 0, 6, 0), ToolTip = "Mostra/Nascondi sidebar workflow" };
+            btnToggleSide.Click += (s, e) => { sidebarContainer.Visibility = sidebarContainer.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible; };
+            cbWorkflow = new ComboBox { Width = 200, MinHeight = 25, Margin = new Thickness(0, 0, 10, 0) };
+            cbWorkflow.Items.Add("SDR · Rec.709 / BT.1886");
+            cbWorkflow.Items.Add("HDR10 · ST.2084 / BT.2020");
+            cbWorkflow.Items.Add("Toolkit Avanzato");
+            cbWorkflow.SelectedIndex = 0;
+            cbWorkflow.SelectionChanged += (s, e) => OnWorkflowChanged();
+
+            txtPageTitle = new TextBlock { Text = "Pre-Calibration", FontWeight = FontWeights.SemiBold, FontSize = 13, VerticalAlignment = VerticalAlignment.Center };
+            topLeft.Children.Add(btnToggleSide);
+            topLeft.Children.Add(cbWorkflow);
+            topLeft.Children.Add(txtPageTitle);
+            DockPanel.SetDock(topLeft, Dock.Left);
+            topDock.Children.Add(topLeft);
+
+            // Right: Hardware Status Drawer buttons (Meter · Source · Display · DDC · Targets)
+            var topRight = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
+            btnMeter = MakeHwButton("Meter", out ledMeter, DrawerTab.Meter);
+            btnSource = MakeHwButton("Source", out ledSource, DrawerTab.Source);
+            btnDisplay = MakeHwButton("Display", out ledDisplay, DrawerTab.Display);
+            btnDdc = new Button { Content = "⊞ DDC", Style = (Style)Resources["ToolButton"], Margin = new Thickness(2, 0, 2, 0) };
+            btnDdc.Click += (s, e) => ToggleDrawer(DrawerTab.Ddc);
+            btnTargets = new Button { Content = "⚙ Targets", Style = (Style)Resources["ToolButton"], Margin = new Thickness(2, 0, 6, 0) };
+            btnTargets.Click += (s, e) => ToggleDrawer(DrawerTab.Targets);
+
+            var sep = new Border { Width = 1, Height = 18, Margin = new Thickness(4, 0, 6, 0) };
+            sep.SetResourceReference(Border.BackgroundProperty, "BorderBrush");
+            var btnGuide = new Button { Content = "Guida", Style = (Style)Resources["ToolButton"], Margin = new Thickness(0, 0, 2, 0) };
+            btnGuide.Click += (s, e) => new GuideWindow(this, theme).ShowDialog();
+            btnTheme = new Button { Content = "Chiaro", Style = (Style)Resources["ToolButton"] };
+            btnTheme.Click += (s, e) => ToggleTheme();
+
+            topRight.Children.Add(btnMeter);
+            topRight.Children.Add(btnSource);
+            topRight.Children.Add(btnDisplay);
+            topRight.Children.Add(btnDdc);
+            topRight.Children.Add(btnTargets);
+            topRight.Children.Add(sep);
+            topRight.Children.Add(btnGuide);
+            topRight.Children.Add(btnTheme);
+            DockPanel.SetDock(topRight, Dock.Right);
+            topDock.Children.Add(topRight);
+
+            topBar.Child = topDock;
+            DockPanel.SetDock(topBar, Dock.Top);
+            root.Children.Add(topBar);
+
+            // 2) BOTTOM PERSISTENT MEASUREMENT & TELEMETRY STRIP (52px)
+            var botBar = BuildBottomStrip();
+            DockPanel.SetDock(botBar, Dock.Bottom);
+            root.Children.Add(botBar);
+
+            // 3) LEFT COLLAPSIBLE WORKFLOW SIDEBAR (208px)
+            sidebarContainer = BuildLeftSidebar();
+            DockPanel.SetDock(sidebarContainer, Dock.Left);
+            root.Children.Add(sidebarContainer);
+
+            // 4) RIGHT DOCKED COLLAPSIBLE HARDWARE / DDC DRAWER (316px)
+            drawer = new RightDrawer(setup, theme);
+            DockPanel.SetDock(drawer, Dock.Right);
+            root.Children.Add(drawer);
+
+            // 5) CENTER METROLOGY CANVAS
+            var center = new Grid { Margin = new Thickness(8) };
+            pages[0] = BuildPage0Q90Backup();
+            pages[1] = BuildPage1PreCal();
+            pages[2] = BuildPage2DynamicRange();
+            pages[3] = BuildPage3FaldToolkit();
+            pages[4] = BuildPage4Luminance();
+            pages[5] = BuildPage5Grayscale();
+            pages[6] = BuildPage6ColorCms();
+            pages[7] = BuildPage7StagedCal();
+            pages[8] = BuildPage8ColorChecker();
+            pages[9] = BuildPage9PostReport();
+            foreach (var p in pages) center.Children.Add(p);
+            root.Children.Add(center);
+
+            Content = root;
+        }
+
+        Button MakeHwButton(string label, out Border led, DrawerTab tab) {
+            var sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            led = new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(4), Margin = new Thickness(0, 0, 6, 0), Background = StudioTheme.TextMuted };
+            sp.Children.Add(led);
+            sp.Children.Add(new TextBlock { Text = label, FontSize = 12 });
+            var b = new Button { Content = sp, Style = (Style)Resources["ToolButton"], Margin = new Thickness(2, 0, 2, 0) };
+            b.Click += (s, e) => ToggleDrawer(tab);
+            return b;
+        }
+
+        void ToggleDrawer(DrawerTab tab) {
+            if (drawer.ActiveTab == tab) drawer.ShowTab(DrawerTab.None);
+            else drawer.ShowTab(tab);
+            UpdateDrawerButtons();
+        }
+
+        void UpdateDrawerButtons() {
+            var act = drawer.ActiveTab;
+            btnMeter.Style = (Style)Resources[act == DrawerTab.Meter ? "ToolButtonActive" : "ToolButton"];
+            btnSource.Style = (Style)Resources[act == DrawerTab.Source ? "ToolButtonActive" : "ToolButton"];
+            btnDisplay.Style = (Style)Resources[act == DrawerTab.Display ? "ToolButtonActive" : "ToolButton"];
+            btnDdc.Style = (Style)Resources[act == DrawerTab.Ddc ? "ToolButtonActive" : "ToolButton"];
+            btnTargets.Style = (Style)Resources[act == DrawerTab.Targets ? "ToolButtonActive" : "ToolButton"];
+        }
+
+        Border BuildLeftSidebar() {
+            var outer = new Border { Width = 206, BorderThickness = new Thickness(0, 0, 1, 0) };
+            outer.SetResourceReference(Border.BackgroundProperty, "BgSurface");
+            outer.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
+
+            var sp = new StackPanel { Margin = new Thickness(0, 6, 0, 6) };
+            Action<string> addGroup = title => {
+                var g = new TextBlock { Text = title, FontSize = 10, FontWeight = FontWeights.Bold, Margin = new Thickness(12, 10, 8, 4) };
+                g.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+                sp.Children.Add(g);
+            };
+            Action<int> addItem = idx => {
+                var row = new Grid();
+                var ind = new Border { Width = 3, HorizontalAlignment = HorizontalAlignment.Left, Background = Brushes.Transparent };
+                var b = new Button {
+                    Content = PageNames[idx],
+                    HorizontalContentAlignment = HorizontalAlignment.Left,
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    Padding = new Thickness(14, 6, 8, 6),
+                    FontSize = 12,
+                    Cursor = Cursors.Hand
+                };
+                b.Template = BuildSideNavTemplate();
+                b.Click += (s, e) => SelectPage(idx);
+                row.Children.Add(b);
+                row.Children.Add(ind);
+                navIndicators[idx] = ind;
+                navButtons[idx] = b;
+                sp.Children.Add(row);
+            };
+
+            addGroup("SETUP");
+            addItem(0);
+            addGroup("VALUTAZIONE");
+            addItem(1); addItem(2); addItem(3);
+            addGroup("CALIBRAZIONE");
+            addItem(4); addItem(5); addItem(6); addItem(7);
+            addGroup("VERIFICA & REPORT");
+            addItem(8); addItem(9);
+
+            outer.Child = new ScrollViewer { Content = sp, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            return outer;
+        }
+
+        ControlTemplate BuildSideNavTemplate() {
+            const string x = @"
+<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+                 xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='Button'>
+  <Border x:Name='bd' Background='{TemplateBinding Background}' Padding='{TemplateBinding Padding}'>
+    <ContentPresenter HorizontalAlignment='Left' VerticalAlignment='Center'/>
+  </Border>
+  <ControlTemplate.Triggers>
+    <Trigger Property='IsMouseOver' Value='True'>
+      <Setter TargetName='bd' Property='Background' Value='{DynamicResource BgHover}'/>
+    </Trigger>
+  </ControlTemplate.Triggers>
+</ControlTemplate>";
+            return (ControlTemplate)System.Windows.Markup.XamlReader.Parse(x);
+        }
+
+        Border BuildBottomStrip() {
+            var bar = new Border { Height = 52, BorderThickness = new Thickness(0, 1, 0, 0), Padding = new Thickness(10, 6, 10, 6) };
+            bar.SetResourceReference(Border.BackgroundProperty, "BgSurface");
+            bar.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
+            var dock = new DockPanel();
+
+            // Right: Measurement action strip
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            btnReadSingle = new Button { Content = "▶ Singola", Margin = new Thickness(0, 0, 5, 0), Padding = new Thickness(10, 6, 10, 6), ToolTip = "Lettura singola patch attivo (Spazio)" };
+            btnReadSingle.Click += (s, e) => RunSinglePatchAsync(activePatch);
+            btnReadCont = new Button { Content = "⟳ Continua", Margin = new Thickness(0, 0, 5, 0), Padding = new Thickness(10, 6, 10, 6), ToolTip = "Lettura Continua in tempo reale (C)" };
+            btnReadCont.Click += (s, e) => ToggleContinuous();
+            btnReadSeries = new Button { Content = "▦ Leggi Serie", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 0, 5, 0), Padding = new Thickness(12, 6, 12, 6), ToolTip = "Esegue la serie di misura della pagina corrente" };
+            btnReadSeries.Click += (s, e) => RunActivePageSeries();
+            btnBottomAuto = new Button { Content = "⚡ Auto-Calibra", Margin = new Thickness(0, 0, 5, 0), Padding = new Thickness(10, 6, 10, 6) };
+            btnBottomAuto.Click += (s, e) => { SelectPage(7); RunStagedCalAsync(false); };
+            btnStop = new Button { Content = "■ Stop", Style = (Style)Resources["DangerButton"], IsEnabled = false, Margin = new Thickness(0, 0, 8, 0), Padding = new Thickness(10, 6, 10, 6), ToolTip = "Interrompi subito (Esc)" };
+            btnStop.Click += (s, e) => CancelRun();
+
+            var bPrev = new Button { Content = "◀", Padding = new Thickness(8, 6, 8, 6), Margin = new Thickness(0, 0, 3, 0), ToolTip = "Pagina precedente" };
+            bPrev.Click += (s, e) => { if (currentPage > 0) SelectPage(currentPage - 1); };
+            var bNext = new Button { Content = "▶", Padding = new Thickness(8, 6, 8, 6), ToolTip = "Pagina successiva" };
+            bNext.Click += (s, e) => { if (currentPage < pages.Length - 1) SelectPage(currentPage + 1); };
+
+            actions.Children.Add(btnReadSingle); actions.Children.Add(btnReadCont); actions.Children.Add(btnReadSeries);
+            actions.Children.Add(btnBottomAuto); actions.Children.Add(btnStop); actions.Children.Add(bPrev); actions.Children.Add(bNext);
+            DockPanel.SetDock(actions, Dock.Right);
+            dock.Children.Add(actions);
+
+            // Left: Live Telemetry Swatch + Numeric Readout + Compact R/G/B Bars
+            var tele = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            patchSwatch = new Border { Width = 30, Height = 30, BorderThickness = new Thickness(1), Margin = new Thickness(0, 0, 9, 0), Background = StudioTheme.B("#808080") };
+            patchSwatch.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
+            tele.Children.Add(patchSwatch);
+
+            var numStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
+            txtLivePatch = new TextBlock { Text = "Patch: 80%", FontWeight = FontWeights.SemiBold, FontSize = 11.5 };
+            txtLiveMetrics = new TextBlock { Text = "Y: — nit  ·  CCT: — K  ·  xy: —", FontFamily = StudioTheme.MonoFontFamily, FontSize = 11 };
+            txtLiveMetrics.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+            numStack.Children.Add(txtLivePatch);
+            numStack.Children.Add(txtLiveMetrics);
+            tele.Children.Add(numStack);
+
+            liveDeltaBadge = new Border { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(2), Padding = new Thickness(8, 3, 8, 3), Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center };
+            liveDeltaBadge.SetResourceReference(Border.BackgroundProperty, "BgInput");
+            liveDeltaBadge.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
+            txtLiveDelta = new TextBlock { Text = "ΔE —", FontFamily = StudioTheme.MonoFontFamily, FontWeight = FontWeights.Bold, FontSize = 12.5 };
+            liveDeltaBadge.Child = txtLiveDelta;
+            tele.Children.Add(liveDeltaBadge);
+
+            // Compact live RGB balance bars right in the bottom bar!
+            var rgbMini = new StackPanel { Width = 118, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
+            liveBarR = new RgbBalanceBar(StudioTheme.B("#EF5350")) { Height = 9, Margin = new Thickness(0, 0, 0, 2) };
+            liveBarG = new RgbBalanceBar(StudioTheme.B("#2ECC71")) { Height = 9, Margin = new Thickness(0, 0, 0, 2) };
+            liveBarB = new RgbBalanceBar(StudioTheme.B("#42A5F5")) { Height = 9 };
+            rgbMini.Children.Add(liveBarR); rgbMini.Children.Add(liveBarG); rgbMini.Children.Add(liveBarB);
+            tele.Children.Add(rgbMini);
+            DockPanel.SetDock(tele, Dock.Left);
+            dock.Children.Add(tele);
+
+            txtLiveAdvice = new TextBlock { Text = "Pronto · premi Serie o Continua", FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 0, 12, 0) };
+            txtLiveAdvice.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+            dock.Children.Add(txtLiveAdvice);
+
+            bar.Child = dock;
+            return bar;
+        }
+
+        // ═══════════════════════════════════════════════════════════════
+        // PAGES (10 METROLOGY & CALIBRATION VIEWS)
+        // ═══════════════════════════════════════════════════════════════
+        static Border StripBox(UIElement child) {
+            var b = new Border { BorderThickness = new Thickness(1), Padding = new Thickness(10, 6, 10, 6), Margin = new Thickness(0, 0, 0, 6), Child = child };
+            b.SetResourceReference(Border.BackgroundProperty, "BgCard");
+            b.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
+            return b;
+        }
+
+        static Grid KpiStrip(params Tuple<string, Action<TextBlock>>[] items) {
+            var g = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+            for (int i = 0; i < items.Length; i++) {
+                if (i > 0) g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                var sp = new StackPanel();
+                var l = new TextBlock { Text = items[i].Item1.ToUpperInvariant(), FontSize = 10, FontWeight = FontWeights.SemiBold };
+                l.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+                var v = new TextBlock { Text = "—", FontFamily = StudioTheme.MonoFontFamily, FontSize = 17, FontWeight = FontWeights.Bold, Margin = new Thickness(0, 2, 0, 0) };
+                items[i].Item2(v);
+                sp.Children.Add(l); sp.Children.Add(v);
+                var b = new Border { BorderThickness = new Thickness(1), Padding = new Thickness(10, 6, 10, 6), Child = sp };
+                b.SetResourceReference(Border.BackgroundProperty, "BgCard");
+                b.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
+                Grid.SetColumn(b, i * 2);
+                g.Children.Add(b);
+            }
+            return g;
+        }
+
+        static Grid Grid2x2(UIElement a, UIElement b, UIElement c, UIElement d) {
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(6) });
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            Grid.SetRow(a, 0); Grid.SetColumn(a, 0);
+            Grid.SetRow(b, 0); Grid.SetColumn(b, 2);
+            Grid.SetRow(c, 2); Grid.SetColumn(c, 0);
+            Grid.SetRow(d, 2); Grid.SetColumn(d, 2);
+            g.Children.Add(a); g.Children.Add(b); g.Children.Add(c); g.Children.Add(d);
+            return g;
+        }
+
+        static DataGrid MakeReadingGrid(ObservableCollection<ReadingRow> src, bool compactGrey) {
+            var dg = new DataGrid { ItemsSource = src };
+            Action<string, string, double> col = (h, b, w) => dg.Columns.Add(new DataGridTextColumn { Header = h, Binding = new Binding(b), Width = new DataGridLength(w) });
+            col("Stimolo", "Stimolo", compactGrey ? 60 : 146);
+            if (!compactGrey) col("Fase", "Fase", 56);
+            col("Y rif", "YRif", 58);
+            col("Y nit", "YNit", 64);
+            col("ΔE", "DeltaE", 48);
+            if (compactGrey) {
+                col("γ", "Gamma", 46);
+                col("R%", "RPct", 54);
+                col("G%", "GPct", 54);
+                col("B%", "BPct", 54);
+                col("CCT", "Cct", 54);
+            } else {
+                col("x", "Cx", 62);
+                col("y", "Cy", 62);
+                col("Esito", "Esito", 230);
+            }
+            return dg;
+        }
+
+        // PAGE 0: Q90T Full 20-Point WB (60 values), CMS (18 values) & Verified Backup
+        UIElement BuildPage0Q90Backup() {
+            var dock = new DockPanel();
+            // Top strip: row 1 = status text (never clipped), row 2 = action buttons
+            var topBarStack = new StackPanel();
+            txtQ90Status = new TextBlock { Text = "Samsung TV non associato · apri Display in alto per inserire l'IP LAN e associare.", FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
+            txtQ90Progress = new TextBlock { Text = "Il Backup Completo legge tutti i 20 punti WB (60 valori) e 6 assi CMS (18 valori) sfogliando solo il cursore menu senza alterare alcun valore RGB.", FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 6) };
+            txtQ90Progress.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+            var btns = new WrapPanel();
+            var bOpenDisp = new Button { Content = "Connetti Q90T…", Margin = new Thickness(0, 0, 6, 2) };
+            bOpenDisp.Click += (s, e) => { drawer.ShowTab(DrawerTab.Display); UpdateDrawerButtons(); };
+            var bReadAll = new Button { Content = "Leggi Tutti i 20 Punti & CMS", Margin = new Thickness(0, 0, 6, 2) };
+            bReadAll.Click += (s, e) => TvReadFullGridsAsync();
+            var bBackup = new Button { Content = "Backup Completo (SHA-256)", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 0, 6, 2) };
+            bBackup.Click += (s, e) => TvBackupAsync();
+            var bRestoreFile = new Button { Content = "Ripristina da File Backup…", Style = (Style)Resources["DangerButton"], Margin = new Thickness(0, 0, 0, 2) };
+            bRestoreFile.Click += (s, e) => TvRestoreFromFileAsync();
+            btns.Children.Add(bOpenDisp); btns.Children.Add(bReadAll); btns.Children.Add(bBackup); btns.Children.Add(bRestoreFile);
+            topBarStack.Children.Add(txtQ90Status);
+            topBarStack.Children.Add(txtQ90Progress);
+            topBarStack.Children.Add(btns);
+
+            var topStack = new StackPanel();
+            topStack.Children.Add(StripBox(topBarStack));
+            pbQ90 = new ProgressBar { Height = 4, Margin = new Thickness(0, 0, 0, 6), Minimum = 0, Maximum = 100, Value = 0 };
+            topStack.Children.Add(pbQ90);
+            DockPanel.SetDock(topStack, Dock.Top);
+            dock.Children.Add(topStack);
+
+            var split = new Grid();
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.05, GridUnitType.Star) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.1, GridUnitType.Star) });
+
+            // Col 0: Full 20-Point WB Grid (5%..100%)
+            var dgWb20 = new DataGrid { ItemsSource = wb20Rows };
+            dgWb20.Columns.Add(new DataGridTextColumn { Header = "WB 20pt", Binding = new Binding("Slot"), Width = 72 });
+            dgWb20.Columns.Add(new DataGridTextColumn { Header = "Rosso", Binding = new Binding("R"), Width = 64 });
+            dgWb20.Columns.Add(new DataGridTextColumn { Header = "Verde", Binding = new Binding("G"), Width = 64 });
+            dgWb20.Columns.Add(new DataGridTextColumn { Header = "Blu", Binding = new Binding("B"), Width = 64 });
+            Grid.SetColumn(dgWb20, 0);
+            split.Children.Add(dgWb20);
+
+            // Col 2: Base Picture Settings + CMS 6-Axis Grid
+            var mid = new Grid();
+            mid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1.4, GridUnitType.Star) });
+            mid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(6) });
+            mid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            var dgBase = new DataGrid { ItemsSource = baseTvRows };
+            dgBase.Columns.Add(new DataGridTextColumn { Header = "Parametro Q90T", Binding = new Binding("Campo"), Width = 148 });
+            dgBase.Columns.Add(new DataGridTextColumn { Header = "Valore", Binding = new Binding("Valore"), Width = 96 });
+            var dgCms = new DataGrid { ItemsSource = cmsGridRows };
+            dgCms.Columns.Add(new DataGridTextColumn { Header = "CMS Asse", Binding = new Binding("Slot"), Width = 80 });
+            dgCms.Columns.Add(new DataGridTextColumn { Header = "R", Binding = new Binding("R"), Width = 54 });
+            dgCms.Columns.Add(new DataGridTextColumn { Header = "G", Binding = new Binding("G"), Width = 54 });
+            dgCms.Columns.Add(new DataGridTextColumn { Header = "B", Binding = new Binding("B"), Width = 54 });
+            Grid.SetRow(dgBase, 0); Grid.SetRow(dgCms, 2);
+            mid.Children.Add(dgBase); mid.Children.Add(dgCms);
+            Grid.SetColumn(mid, 2);
+            split.Children.Add(mid);
+
+            // Col 4: Live Event & Protocol Log
+            var logDock = new DockPanel();
+            var logHdr = new Border { BorderThickness = new Thickness(1, 1, 1, 0), Padding = new Thickness(8, 4, 8, 4) };
+            logHdr.SetResourceReference(Border.BackgroundProperty, "BgSurface");
+            logHdr.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
+            logHdr.Child = new TextBlock { Text = "Registro Sessione & Protocollo", FontWeight = FontWeights.SemiBold, FontSize = 11.5 };
+            DockPanel.SetDock(logHdr, Dock.Top);
+            logDock.Children.Add(logHdr);
+            tbSessionLog = new TextBox {
+                IsReadOnly = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                VerticalContentAlignment = VerticalAlignment.Top, FontFamily = StudioTheme.MonoFontFamily, FontSize = 10.8
+            };
+            logDock.Children.Add(tbSessionLog);
+            Grid.SetColumn(logDock, 4);
+            split.Children.Add(logDock);
+
+            dock.Children.Add(split);
+            return dock;
+        }
+
+        // PAGE 1: Pre-Calibration (4-up)
+        UIElement BuildPage1PreCal() {
+            var dock = new DockPanel();
+            var kpis = KpiStrip(
+                Tuple.Create<string, Action<TextBlock>>("Pre-Cal ΔE Medio", v => kpiPreAvg = v),
+                Tuple.Create<string, Action<TextBlock>>("Pre-Cal ΔE Max", v => kpiPreMax = v),
+                Tuple.Create<string, Action<TextBlock>>("Luminanza Picco (nit)", v => kpiPrePeak = v),
+                Tuple.Create<string, Action<TextBlock>>("Copertura Gamut (CIE xy)", v => kpiPreGamut = v)
+            );
+            DockPanel.SetDock(kpis, Dock.Top);
+            dock.Children.Add(kpis);
+            preCie = new CieChart(); preRgb = new RgbBalanceChart(); preGamma = new GammaChart(); preDe = new DeltaChart();
+            dock.Children.Add(Grid2x2(preCie, preRgb, preGamma, preDe));
+            return dock;
+        }
+
+        // PAGE 2: Toolkit · Dynamic Range & Clipping
+        UIElement BuildPage2DynamicRange() {
+            var dock = new DockPanel();
+            var bar = new StackPanel { Orientation = Orientation.Horizontal };
+            var bClip = new Button { Content = "Serie Clipping Nero/Bianco", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 0, 6, 0) };
+            bClip.Click += (s, e) => RunSeriesAsync(5, "Clipping");
+            var bGray = new Button { Content = "Scala Grigi 0–100%", Margin = new Thickness(0, 0, 6, 0) };
+            bGray.Click += (s, e) => RunSeriesAsync(1, "DynamicRange");
+            bar.Children.Add(bClip); bar.Children.Add(bGray);
+            var top = new StackPanel();
+            top.Children.Add(StripBox(bar));
+            top.Children.Add(KpiStrip(
+                Tuple.Create<string, Action<TextBlock>>("Nero Misurato (nit)", v => kpiDynBlack = v),
+                Tuple.Create<string, Action<TextBlock>>("Bianco Picco (nit)", v => kpiDynWhite = v),
+                Tuple.Create<string, Action<TextBlock>>("Contrasto Nativo / FALD", v => kpiDynContrast = v)
+            ));
+            DockPanel.SetDock(top, Dock.Top);
+            dock.Children.Add(top);
+
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            dynGamma = new GammaChart(); dynDe = new DeltaChart { GreyOnly = true };
+            Grid.SetColumn(dynGamma, 0); Grid.SetColumn(dynDe, 2);
+            g.Children.Add(dynGamma); g.Children.Add(dynDe);
+            dock.Children.Add(g);
+            return dock;
+        }
+
+        // PAGE 3: Toolkit · FALD Windows, Mastering 1000/4000 & Sensor Stability
+        UIElement BuildPage3FaldToolkit() {
+            var dock = new DockPanel();
+            var bar = new StackPanel { Orientation = Orientation.Horizontal };
+            var bFald = new Button { Content = "Finestre FALD (1–100%)", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 0, 6, 0) };
+            bFald.Click += (s, e) => RunSeriesAsync(6, "FALD");
+            var bRep = new Button { Content = "Ripetibilità / Stabilità Sonda", Margin = new Thickness(0, 0, 6, 0) };
+            bRep.Click += (s, e) => RunSeriesAsync(9, "Stabilità");
+            var bMast = new Button { Content = "Mastering HDR 1000 / 4000", Margin = new Thickness(0, 0, 6, 0) };
+            bMast.Click += (s, e) => RunSeriesAsync(7, "Mastering");
+            var bPrec = new Button { Content = "Precondizionamento" };
+            bPrec.Click += (s, e) => RunSeriesAsync(10, "Precondizionamento");
+            bar.Children.Add(bFald); bar.Children.Add(bRep); bar.Children.Add(bMast); bar.Children.Add(bPrec);
+            var top = StripBox(bar);
+            DockPanel.SetDock(top, Dock.Top);
+            dock.Children.Add(top);
+
+            var g = new Grid();
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1.1, GridUnitType.Star) });
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(6) });
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            faldEotf = new GammaChart(); faldDe = new DeltaChart();
+            Grid.SetRow(faldEotf, 0); Grid.SetRow(faldDe, 2);
+            g.Children.Add(faldEotf); g.Children.Add(faldDe);
+            dock.Children.Add(g);
+            return dock;
+        }
+
+        // PAGE 4: Luminance & Black Level
+        UIElement BuildPage4Luminance() {
+            var dock = new DockPanel();
+            var bar = new DockPanel();
+            var pBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            foreach (int ire in new[] { 100, 75, 50, 10, 5, 0 }) {
+                int v = ire;
+                var b = new Button { Content = v == 100 ? "Bianco 100%" : v == 0 ? "Nero 0%" : v + "% IRE", Margin = new Thickness(0, 0, 5, 0) };
+                b.Click += (s, e) => SelectPatch(setup.Hdr ? Patterns.GrayIre(setup, v) : Patterns.Gray(setup, v));
+                pBtns.Children.Add(b);
+            }
+            var bDdc = new Button { Content = "Apri Controlli DDC (Backlight / Ombre) →", Style = (Style)Resources["PrimaryButton"] };
+            bDdc.Click += (s, e) => { drawer.ShowTab(DrawerTab.Ddc); UpdateDrawerButtons(); };
+            DockPanel.SetDock(bDdc, Dock.Right);
+            bar.Children.Add(bDdc); bar.Children.Add(pBtns);
+
+            var top = new StackPanel();
+            top.Children.Add(StripBox(bar));
+            top.Children.Add(KpiStrip(
+                Tuple.Create<string, Action<TextBlock>>("Luminanza Misurata", v => kpiLumY = v),
+                Tuple.Create<string, Action<TextBlock>>("Target Luminanza", v => kpiLumTarget = v),
+                Tuple.Create<string, Action<TextBlock>>("Scostamento %", v => kpiLumErr = v),
+                Tuple.Create<string, Action<TextBlock>>("Gamma Puntuale", v => kpiLumGamma = v)
+            ));
+            DockPanel.SetDock(top, Dock.Top);
+            dock.Children.Add(top);
+
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            lumGamma = new GammaChart(); lumRgb = new RgbBalanceChart();
+            Grid.SetColumn(lumGamma, 0); Grid.SetColumn(lumRgb, 2);
+            g.Children.Add(lumGamma); g.Children.Add(lumRgb);
+            dock.Children.Add(g);
+            return dock;
+        }
+
+        // PAGE 5: Grayscale 2pt & 20pt (4-up)
+        UIElement BuildPage5Grayscale() {
+            var dock = new DockPanel();
+            var strip = new DockPanel();
+            var leftBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            var b80 = new Button { Content = "80% Gain", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 0, 4, 0) };
+            b80.Click += (s, e) => SelectPatch(setup.Hdr ? Patterns.Gray(setup, 100) : Patterns.Gray(setup, 80));
+            var b25 = new Button { Content = "25% Offset", Margin = new Thickness(0, 0, 8, 0) };
+            b25.Click += (s, e) => SelectPatch(setup.Hdr ? Patterns.Gray(setup, 10) : Patterns.Gray(setup, 25));
+            leftBtns.Children.Add(b80); leftBtns.Children.Add(b25);
+            for (int ire = 10; ire <= 100; ire += 10) {
+                int v = ire;
+                var b = new Button { Content = v + "%", Padding = new Thickness(6, 4, 6, 4), Margin = new Thickness(0, 0, 3, 0), FontSize = 11 };
+                b.Click += (s, e) => SelectPatch(setup.Hdr ? Patterns.GrayIre(setup, v) : Patterns.Gray(setup, v));
+                leftBtns.Children.Add(b);
+            }
+            var bDdc = new Button { Content = "⊞ Controlli WB 2pt", Margin = new Thickness(8, 0, 0, 0) };
+            bDdc.Click += (s, e) => { drawer.ShowTab(DrawerTab.Ddc); UpdateDrawerButtons(); };
+            DockPanel.SetDock(bDdc, Dock.Right);
+            strip.Children.Add(bDdc); strip.Children.Add(leftBtns);
+            var top = StripBox(strip);
+            DockPanel.SetDock(top, Dock.Top);
+            dock.Children.Add(top);
+
+            gsRgb = new RgbBalanceChart();
+            gsGamma = new GammaChart();
+            gsDe = new DeltaChart { GreyOnly = true };
+            var dgGrey = MakeReadingGrid(greyRows, true);
+            dock.Children.Add(Grid2x2(gsRgb, gsGamma, gsDe, dgGrey));
+            return dock;
+        }
+
+        // PAGE 6: Color Gamut & CMS (75% stimulus default + 100% option)
+        UIElement BuildPage6ColorCms() {
+            var dock = new DockPanel();
+            var strip = new DockPanel();
+            var left = new StackPanel { Orientation = Orientation.Horizontal };
+            string[] axLbl = { "Red", "Green", "Blue", "Cyan", "Magenta", "Yellow" };
+            for (int i = 0; i < 6; i++) {
+                int ax = i;
+                var b = new Button { Content = axLbl[i] + " 75%", Margin = new Thickness(0, 0, 5, 0) };
+                b.Click += (s, e) => SelectPatch(setup.CmsStimulus75
+                    ? Patterns.Colour75(setup, ax, 0.75)
+                    : Patterns.Colour(setup, ax, 0.75, setup.ColorReferenceLevel));
+                left.Children.Add(b);
+            }
+            var right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            chkCmsStim75 = new CheckBox { Content = "Stimolo 75% (CMS)", IsChecked = true, Margin = new Thickness(0, 0, 10, 0), ToolTip = "Sweep 25/50/75/100% saturazione al 75% di stimolo (codice 191 Full / 180 Limited) per evitare clipping su QLED/LCD." };
+            chkCmsStim75.Checked += (s, e) => { setup.CmsStimulus75 = true; };
+            chkCmsStim75.Unchecked += (s, e) => { setup.CmsStimulus75 = false; };
+            chkCmsUv = new CheckBox { Content = "CIE 1976 u'v'", Margin = new Thickness(0, 0, 10, 0) };
+            chkCmsZoom = new CheckBox { Content = "Zoom D65", Margin = new Thickness(0, 0, 10, 0) };
+            RoutedEventHandler chg = (s, e) => RefreshAllCharts();
+            chkCmsUv.Checked += chg; chkCmsUv.Unchecked += chg;
+            chkCmsZoom.Checked += chg; chkCmsZoom.Unchecked += chg;
+            var bDdc = new Button { Content = "⊞ Controlli CMS" };
+            bDdc.Click += (s, e) => { drawer.ShowTab(DrawerTab.Ddc); UpdateDrawerButtons(); };
+            right.Children.Add(chkCmsStim75); right.Children.Add(chkCmsUv); right.Children.Add(chkCmsZoom); right.Children.Add(bDdc);
+            DockPanel.SetDock(right, Dock.Right);
+            strip.Children.Add(right); strip.Children.Add(left);
+            var top = StripBox(strip);
+            DockPanel.SetDock(top, Dock.Top);
+            dock.Children.Add(top);
+
+            var split = new Grid();
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            cmsCie = new CieChart();
+            Grid.SetColumn(cmsCie, 0);
+            split.Children.Add(cmsCie);
+
+            var rightGrid = new Grid();
+            rightGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            rightGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(6) });
+            rightGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            cmsSat = new SaturationErrorChart();
+            var dgCol = MakeReadingGrid(colorRows, false);
+            Grid.SetRow(cmsSat, 0); Grid.SetRow(dgCol, 2);
+            rightGrid.Children.Add(cmsSat); rightGrid.Children.Add(dgCol);
+            Grid.SetColumn(rightGrid, 2);
+            split.Children.Add(rightGrid);
+
+            dock.Children.Add(split);
+            return dock;
+        }
+
+        // PAGE 7: Staged Automatic Calibration
+        UIElement BuildPage7StagedCal() {
+            var dock = new DockPanel();
+            var ctrl = new DockPanel();
+            var checks = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            chkStageEotf = new CheckBox { Content = "1 · EOTF/Ombre", IsChecked = true, Margin = new Thickness(0, 0, 12, 0) };
+            chkStageWb2 = new CheckBox { Content = "2 · WB 2pt", IsChecked = true, Margin = new Thickness(0, 0, 12, 0) };
+            chkStageWb20 = new CheckBox { Content = "3 · WB 20pt", IsChecked = false, Margin = new Thickness(0, 0, 12, 0) };
+            chkStageCms = new CheckBox { Content = "4 · CMS 6 Assi", IsChecked = true, Margin = new Thickness(0, 0, 14, 0) };
+            chkAutoRealTv = new CheckBox { Content = "Samsung TV Reale", IsEnabled = false };
+            checks.Children.Add(chkStageEotf); checks.Children.Add(chkStageWb2); checks.Children.Add(chkStageWb20);
+            checks.Children.Add(chkStageCms); checks.Children.Add(chkAutoRealTv);
+
+            var btns = new StackPanel { Orientation = Orientation.Horizontal };
+            var bDry = new Button { Content = "Dry-Run (ripristina)", Margin = new Thickness(0, 0, 6, 0) };
+            bDry.Click += (s, e) => RunStagedCalAsync(true);
+            var bRun = new Button { Content = "⚡ Avvia Calibrazione a Stadi", Style = (Style)Resources["PrimaryButton"] };
+            bRun.Click += (s, e) => RunStagedCalAsync(false);
+            btns.Children.Add(bDry); btns.Children.Add(bRun);
+            DockPanel.SetDock(btns, Dock.Right);
+            ctrl.Children.Add(btns); ctrl.Children.Add(checks);
+
+            var topStack = new StackPanel();
+            topStack.Children.Add(StripBox(ctrl));
+
+            var progBox = new DockPanel();
+            txtAutoStage = new TextBlock { Text = "Pronto · Backup SHA-256 automatico prima della prima modifica.", FontWeight = FontWeights.SemiBold, FontSize = 12 };
+            txtAutoStats = new TextBlock { Text = "", FontFamily = StudioTheme.MonoFontFamily, FontSize = 11 };
+            txtAutoStats.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+            DockPanel.SetDock(txtAutoStats, Dock.Right);
+            progBox.Children.Add(txtAutoStats); progBox.Children.Add(txtAutoStage);
+            var progWrap = new StackPanel();
+            progWrap.Children.Add(progBox);
+            pbAuto = new ProgressBar { Height = 5, Margin = new Thickness(0, 5, 0, 0), Minimum = 0, Maximum = 100 };
+            progWrap.Children.Add(pbAuto);
+            topStack.Children.Add(StripBox(progWrap));
+            DockPanel.SetDock(topStack, Dock.Top);
+            dock.Children.Add(topStack);
+
+            autoCie = new CieChart(); autoRgb = new RgbBalanceChart(); autoGamma = new GammaChart(); autoDe = new DeltaChart();
+            dock.Children.Add(Grid2x2(autoCie, autoRgb, autoGamma, autoDe));
+            return dock;
+        }
+
+        // PAGE 8: 24-Patch ColorChecker Validation
+        UIElement BuildPage8ColorChecker() {
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.35, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            ccGrid = new ColorCheckerChart();
+            Grid.SetColumn(ccGrid, 0);
+            g.Children.Add(ccGrid);
+
+            var right = new Grid();
+            right.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            right.RowDefinitions.Add(new RowDefinition { Height = new GridLength(6) });
+            right.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            ccCie = new CieChart();
+            ccDe = new DeltaChart();
+            Grid.SetRow(ccCie, 0); Grid.SetRow(ccDe, 2);
+            right.Children.Add(ccCie); right.Children.Add(ccDe);
+            Grid.SetColumn(right, 2);
+            g.Children.Add(right);
+            return g;
+        }
+
+        // PAGE 9: Post-Calibration & Pre/Post Report
+        UIElement BuildPage9PostReport() {
+            var dock = new DockPanel();
+            var bar = new DockPanel();
+            var opts = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            chkPostOverlay = new CheckBox { Content = "Sovrapponi Prima/Dopo", IsChecked = true, Margin = new Thickness(0, 0, 12, 0) };
+            chkPostUv = new CheckBox { Content = "CIE 1976 u'v'", Margin = new Thickness(0, 0, 12, 0) };
+            chkPostZoom = new CheckBox { Content = "Zoom D65" };
+            RoutedEventHandler chg = (s, e) => RefreshAllCharts();
+            chkPostOverlay.Checked += chg; chkPostOverlay.Unchecked += chg;
+            chkPostUv.Checked += chg; chkPostUv.Unchecked += chg;
+            chkPostZoom.Checked += chg; chkPostZoom.Unchecked += chg;
+            opts.Children.Add(chkPostOverlay); opts.Children.Add(chkPostUv); opts.Children.Add(chkPostZoom);
+
+            var btns = new StackPanel { Orientation = Orientation.Horizontal };
+            var bPost = new Button { Content = "Acquisisci Post-Cal (Dopo)", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 0, 6, 0) };
+            bPost.Click += (s, e) => RunSeriesAsync(11, "Dopo");
+            var bRep = new Button { Content = "Esporta Report HTML / PDF" };
+            bRep.Click += (s, e) => ExportPrePostReport();
+            btns.Children.Add(bPost); btns.Children.Add(bRep);
+            DockPanel.SetDock(btns, Dock.Right);
+            bar.Children.Add(btns); bar.Children.Add(opts);
+
+            var top = new StackPanel();
+            top.Children.Add(StripBox(bar));
+            top.Children.Add(KpiStrip(
+                Tuple.Create<string, Action<TextBlock>>("ΔE Medio (Prima → Dopo)", v => kpiPostAvg = v),
+                Tuple.Create<string, Action<TextBlock>>("ΔE Max (Prima → Dopo)", v => kpiPostMax = v),
+                Tuple.Create<string, Action<TextBlock>>("Riduzione Errore", v => kpiPostImp = v),
+                Tuple.Create<string, Action<TextBlock>>("Copertura Gamut", v => kpiPostGamut = v)
+            ));
+            DockPanel.SetDock(top, Dock.Top);
+            dock.Children.Add(top);
+
+            var tabs = new TabControl { Background = Brushes.Transparent, BorderThickness = new Thickness(0) };
+            postCie = new CieChart(); postRgb = new RgbBalanceChart(); postGamma = new GammaChart(); postDe = new DeltaChart();
+            tabs.Items.Add(new TabItem { Header = "Confronto Grafico (4-Up)", Content = Grid2x2(postCie, postRgb, postGamma, postDe) });
+            tabs.Items.Add(new TabItem { Header = "Tabella Completa", Content = MakeReadingGrid(allRows, false) });
+            dock.Children.Add(tabs);
+            return dock;
+        }
+
+        // ═══════════════════════════════════════════════════════════════
+        // WIRING, NAVIGATION & HARDWARE ACTIONS
+        // ═══════════════════════════════════════════════════════════════
+        void WireDrawer() {
+            drawer.OnCloseRequested = UpdateDrawerButtons;
+            drawer.OnSetupChanged = () => {
+                if (sim.C.Hdr != setup.Hdr || sim.C.Multipoint != setup.Multipoint) {
+                    sim = new VirtualTv(setup);
+                    preReadings.Clear(); postReadings.Clear(); liveReadings.Clear(); ccReadings.Clear();
+                }
+                UpdateHardwareLeds();
+                RefreshAllCharts();
+            };
+            drawer.OnProbeMeter = ProbeMetersAsync;
+            drawer.OnBrowseCcss = BrowseCcssFile;
+            drawer.OnConvertCsv = ConvertQ90tCsv;
+            drawer.OnRefreshDisplays = RefreshDisplays;
+            drawer.OnManualRgb = rgb => RunSinglePatchAsync(new Patch(setup, "RGB " + rgb.X + "/" + rgb.Y + "/" + rgb.Z, rgb, rgb.Min == rgb.Max));
+            drawer.OnResetSim = ResetSimulator;
+            drawer.OnTvVerify = TvVerifyAsync;
+            drawer.OnTvPair = TvPairAndReadAsync;
+            drawer.OnTvRead = TvReadAsync;
+            drawer.OnTvReadFullGrids = TvReadFullGridsAsync;
+            drawer.OnTvBackup = TvBackupAsync;
+            drawer.OnTvToggleUnlock = TvToggleUnlock;
+            drawer.OnTvTestWrite = TvTestWriteAsync;
+            drawer.OnTvRestore = TvRestoreLastAsync;
+            drawer.OnMeasureSdrAnchor = MeasureSdrAnchorAsync;
+            drawer.OnDdcTvWrite = (k, v) => {
+                string ctx = tvClient.LastSnapshot != null ? tvClient.LastSnapshot.Context : null;
+                tvClient.WriteVerified(k, v, ctx, CancellationToken.None);
+                AddLog("DDC TV · " + k + " = " + v);
+            };
+            drawer.OnDdcSimWrite = (idx, v) => sim.Change(idx, v);
+            drawer.GetSimValues = () => sim.Snapshot();
+            drawer.GetTvClient = () => tvClient;
+        }
+
+        void OnWorkflowChanged() {
+            int i = cbWorkflow.SelectedIndex;
+            if (i == 0) { setup.Hdr = false; setup.Gamma = 0.0; }
+            else if (i == 1) { setup.Hdr = true; }
+            else if (i == 2) { SelectPage(2); return; }
+            sim = new VirtualTv(setup);
+            preReadings.Clear(); postReadings.Clear(); liveReadings.Clear(); ccReadings.Clear();
+            activePatch = setup.Hdr ? Patterns.Gray(setup, 100) : Patterns.Gray(setup, 80);
+            drawer.SyncFromSetup();
+            UpdateHardwareLeds();
+            RefreshAllCharts();
+        }
+
+        public void SelectPage(int idx) {
+            currentPage = Math.Max(0, Math.Min(pages.Length - 1, idx));
+            txtPageTitle.Text = PageNames[currentPage];
+            for (int i = 0; i < pages.Length; i++) {
+                bool on = i == currentPage;
+                pages[i].Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+                navIndicators[i].Background = on ? StudioTheme.Accent : Brushes.Transparent;
+                navButtons[i].Background = on ? StudioTheme.AccentSubtle : Brushes.Transparent;
+                navButtons[i].FontWeight = on ? FontWeights.SemiBold : FontWeights.Normal;
+            }
+            RefreshAllCharts();
+        }
+
+        public void ToggleTheme() {
+            StudioTheme.Apply(theme, !StudioTheme.IsDark);
+            btnTheme.Content = StudioTheme.IsDark ? "Chiaro" : "Scuro";
+            SelectPage(currentPage);
+            UpdateHardwareLeds();
+            RefreshAllCharts();
+        }
+
+        void UpdateHardwareLeds() {
+            ledMeter.Background = !setup.Hardware ? StudioTheme.Accent : (setup.PatternOnly ? StudioTheme.TextMuted : StudioTheme.Good);
+            ledSource.Background = !setup.Hardware ? StudioTheme.Accent : StudioTheme.Good;
+            bool paired = tvClient != null && tvClient.IsPaired;
+            bool unlocked = paired && tvClient.WriteUnlocked;
+            ledDisplay.Background = !paired ? StudioTheme.TextMuted : (unlocked ? StudioTheme.Warn : StudioTheme.Good);
+
+            bool hasBkp = !string.IsNullOrEmpty(lastTvBackupPath) && File.Exists(lastTvBackupPath);
+            drawer.BtnTvRead.IsEnabled = paired && running == null;
+            drawer.BtnTvFullGrids.IsEnabled = paired && running == null;
+            drawer.BtnTvBackup.IsEnabled = paired && running == null;
+            drawer.BtnTvUnlock.IsEnabled = paired && running == null;
+            drawer.BtnTvTestWrite.IsEnabled = unlocked && running == null;
+            drawer.BtnTvRestore.IsEnabled = unlocked && hasBkp && running == null;
+            drawer.BtnTvUnlock.Content = unlocked ? "Blocca Scrittura" : "Sblocca Scrittura";
+
+            bool canRealAuto = setup.Hardware && !setup.PatternOnly && unlocked;
+            chkAutoRealTv.IsEnabled = canRealAuto;
+            if (!canRealAuto) chkAutoRealTv.IsChecked = false;
+        }
+
+        void SelectPatch(Patch p) {
+            activePatch = p;
+            txtLivePatch.Text = "Patch: " + p.Name;
+            UpdatePatchSwatch(p);
+            if (!continuousActive && running == null) RunSinglePatchAsync(p);
+        }
+
+        void UpdatePatchSwatch(Patch p) {
+            double maxC = setup.Hdr ? 1023.0 : 255.0;
+            byte r = (byte)Science.Clamp(p.Codes.X / maxC * 255.0, 0, 255);
+            byte g = (byte)Science.Clamp(p.Codes.Y / maxC * 255.0, 0, 255);
+            byte b = (byte)Science.Clamp(p.Codes.Z / maxC * 255.0, 0, 255);
+            patchSwatch.Background = new SolidColorBrush(Color.FromRgb(r, g, b));
+        }
+
+        void RunActivePageSeries() {
+            switch (currentPage) {
+                case 1: RunSeriesAsync(11, "Prima"); break;
+                case 2: RunSeriesAsync(5, "Clipping"); break;
+                case 3: RunSeriesAsync(6, "FALD"); break;
+                case 4:
+                case 5: RunSeriesAsync(1, "Grayscale"); break;
+                case 6: RunSeriesAsync(setup.CmsStimulus75 ? 12 : 3, "CMS"); break;
+                case 7: RunStagedCalAsync(false); break;
+                case 8: RunSeriesAsync(4, "ColorChecker"); break;
+                case 9: RunSeriesAsync(11, "Dopo"); break;
+                default: RunSeriesAsync(11, "Misura"); break;
+            }
+        }
+
+        void RefreshDisplays() {
+            drawer.CbDisplay.Items.Clear();
+            var list = DisplayInfo.Enumerate();
+            int sel = 0;
+            for (int i = 0; i < list.Count; i++) {
+                drawer.CbDisplay.Items.Add(new ComboBoxItem { Content = list[i].Label, Tag = list[i].DeviceName });
+                if (!list[i].Primary) sel = i;
+            }
+            if (drawer.CbDisplay.Items.Count > 0) drawer.CbDisplay.SelectedIndex = sel;
+        }
+
+        void RefreshCcssList() {
+            drawer.CbCcss.Items.Clear();
+            drawer.CbCcss.Items.Add(new ComboBoxItem { Content = "Nessuna CCSS", Tag = "" });
+            int sel = 0;
+            foreach (string f in Spectrum.DiscoverCcssFiles()) {
+                drawer.CbCcss.Items.Add(new ComboBoxItem { Content = Path.GetFileName(f), Tag = f, ToolTip = f });
+                if (Path.GetFileName(f).IndexOf("Q90T", StringComparison.OrdinalIgnoreCase) >= 0) sel = drawer.CbCcss.Items.Count - 1;
+            }
+            drawer.CbCcss.SelectedIndex = sel;
+        }
+
+        void RefreshOemStatus() {
+            var oem = Argyll.CheckOemData();
+            drawer.TxtOem.Text = (oem.Found ? "✓ " : "⚠ ") + oem.Note;
+            drawer.TxtOem.Foreground = oem.Found ? StudioTheme.Good : StudioTheme.Warn;
+        }
+
+        void BrowseCcssFile() {
+            var dlg = new OpenFileDialog { Filter = "ArgyllCMS CCSS (*.ccss)|*.ccss|Tutti (*.*)|*.*", Title = "Seleziona correzione spettrale CCSS" };
+            if (dlg.ShowDialog(this) != true) return;
+            try {
+                Spectrum.ValidateAnyCcss(File.ReadAllText(dlg.FileName));
+                setup.Correction = dlg.FileName;
+                var item = new ComboBoxItem { Content = Path.GetFileName(dlg.FileName), Tag = dlg.FileName, ToolTip = dlg.FileName };
+                drawer.CbCcss.Items.Add(item);
+                drawer.CbCcss.SelectedItem = item;
+                AddLog("CCSS verificato: " + dlg.FileName);
+            } catch (Exception ex) { MessageBox.Show(this, ex.Message, "CCSS"); }
+        }
+
+        void ConvertQ90tCsv() {
+            try {
+                string input = Local.PathOf("Q90T.csv");
+                if (!File.Exists(input)) {
+                    var dlg = new OpenFileDialog { Filter = "CSV 401 bande (*.csv)|*.csv", Title = "Seleziona CSV spettrale Q90T" };
+                    if (dlg.ShowDialog(this) != true) return;
+                    input = dlg.FileName;
+                }
+                string output = Local.PathOf("Q90T.ccss");
+                Local.VerifiedOverwrite(output, Spectrum.ConvertCsv(File.ReadAllText(input)));
+                int n = Spectrum.Validate(File.ReadAllText(output)).Length;
+                setup.Correction = output;
+                RefreshCcssList();
+                AddLog("Q90T.ccss creato (" + n + " campioni).");
+            } catch (Exception ex) { MessageBox.Show(this, ex.Message, "Conversione CSV"); }
+        }
+
+        void ResetSimulator() {
+            sim = new VirtualTv(setup);
+            preReadings.Clear(); postReadings.Clear(); liveReadings.Clear(); ccReadings.Clear();
+            allRows.Clear(); greyRows.Clear(); colorRows.Clear();
+            RefreshAllCharts();
+            AddLog("Simulatore ripristinato allo stato iniziale.");
+        }
+
+        // ── Argyll Meter Probe ──
+        async void ProbeMetersAsync() {
+            if (running != null) return;
+            SetBusy(true, "Ricerca sonde ArgyllCMS…");
+            try {
+                var devices = await Task.Run(() => Argyll.ProbeDevices(CancellationToken.None));
+                drawer.CbMeter.Items.Clear();
+                drawer.CbMeter.Items.Add("Auto (prima sonda)");
+                foreach (var d in devices) drawer.CbMeter.Items.Add("Porta " + d.Port + " · " + d.Name);
+                drawer.CbMeter.SelectedIndex = devices.Count > 0 ? 1 : 0;
+                if (devices.Count > 0) {
+                    setup.MeterPort = devices[0].Port;
+                    setup.HdrDiffuseWhite = devices[0].IsSpyder5 ? 100.0 : 203.0;
+                    drawer.SyncFromSetup();
+                }
+                RefreshOemStatus();
+                AddLog("Sonde Argyll rilevate: " + devices.Count + (devices.Count > 0 ? " · HDR diffuso = " + setup.HdrDiffuseWhite + " nit" : ""));
+            } catch (Exception ex) { MessageBox.Show(this, ex.GetBaseException().Message, "Meter"); }
+            finally { SetBusy(false); }
+        }
+
+        // ── Samsung Q90T Direct TLS + Full 20pt/CMS Grids + Verified Backup ──
+        async void TvVerifyAsync() {
+            if (running != null) return;
+            string ip = drawer.TbTvIp.Text.Trim();
+            SetBusy(true, "Verifica Samsung " + ip + "…");
+            try {
+                var client = new SamsungClient(ip);
+                new LocalPrefs { TvIp = ip }.Save();
+                var res = await Task.Run(() => client.Verify(CancellationToken.None));
+                drawer.TxtTvStatus.Text = Convert.ToString(res["message"]);
+                AddLog("Verifica Samsung " + ip + ": " + res["model"]);
+            } catch (Exception ex) { drawer.TxtTvStatus.Text = SamsungClient.ConnectionError(ex); }
+            finally { SetBusy(false); }
+        }
+
+        async void TvPairAndReadAsync() {
+            if (running != null) return;
+            string ip = drawer.TbTvIp.Text.Trim();
+            SetBusy(true, "Associazione Samsung " + ip + " · conferma sul TV…");
+            try {
+                var client = new SamsungClient(ip);
+                new LocalPrefs { TvIp = ip }.Save();
+                // Exact direct 0.1.3 TLS pairing handshake
+                await Task.Run(() => client.Pair(hash => (bool)Dispatcher.Invoke(new Func<bool>(() =>
+                    MessageBox.Show(this,
+                        "Verificare l'impronta SHA-256 del certificato TV:\n\n" + hash +
+                        "\n\nAutorizzare l'associazione per questa sessione? (Poi accetta il popup sul TV)",
+                        "Samsung IP Remote (1516)", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes)),
+                    CancellationToken.None));
+                tvClient = client;
+                var snap = await Task.Run(() => tvClient.CaptureStructured(false, CancellationToken.None, m => Dispatcher.BeginInvoke(new Action(() => txtLiveAdvice.Text = "TV · " + m))));
+                SaveTvExtract(snap, "base");
+                ApplyTvSnapshot(snap);
+                AddLog("Samsung Q90T associato (" + snap.Context + " · " + snap.Values.Count + " parametri).");
+            } catch (Exception ex) {
+                string err = SamsungClient.ConnectionError(ex);
+                drawer.TxtTvStatus.Text = err;
+                AddLog("Errore Samsung: " + err);
+            } finally { SetBusy(false); }
+        }
+
+        async void TvReadAsync() {
+            if (running != null || tvClient == null || !tvClient.IsPaired) return;
+            SetBusy(true, "Rilettura Samsung Q90T…");
+            try {
+                var snap = await Task.Run(() => tvClient.CaptureStructured(false, CancellationToken.None, null));
+                SaveTvExtract(snap, "base");
+                ApplyTvSnapshot(snap);
+                AddLog("Lettura base Q90T aggiornata.");
+            } catch (Exception ex) { MessageBox.Show(this, SamsungClient.ConnectionError(ex), "Samsung"); }
+            finally { SetBusy(false); }
+        }
+
+        async void TvReadFullGridsAsync() {
+            if (running != null || tvClient == null || !tvClient.IsPaired) return;
+            running = new CancellationTokenSource();
+            var ct = running.Token;
+            SelectPage(0);
+            SetBusy(true, "Lettura completa 20 punti WB & 6 assi CMS…");
+            pbQ90.IsIndeterminate = true;
+            try {
+                var snap = await Task.Run(() => tvClient.CaptureFullWithGrids(false, ct, m => Dispatcher.BeginInvoke(new Action(() => {
+                    txtQ90Progress.Text = m;
+                    txtLiveAdvice.Text = m;
+                }))));
+                SaveTvExtract(snap, "completo-20pt");
+                ApplyTvSnapshot(snap);
+                AddLog(string.Format("Griglia completa letta: {0} nodi WB 20pt ({1} valori), {2} assi CMS.", snap.Wb20Grid.Count, snap.Wb20Grid.Count * 3, snap.CmsGrid.Count));
+                txtQ90Progress.Text = "Lettura completa riuscita · selettore originale ripristinato.";
+            } catch (Exception ex) {
+                if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Lettura Griglia 20pt");
+            } finally {
+                pbQ90.IsIndeterminate = false;
+                pbQ90.Value = 100;
+                running.Dispose(); running = null;
+                SetBusy(false);
+            }
+        }
+
+        async void TvBackupAsync() {
+            if (running != null || tvClient == null || !tvClient.IsPaired) return;
+            running = new CancellationTokenSource();
+            var ct = running.Token;
+            SelectPage(0);
+            SetBusy(true, "Creazione Backup Completo Verificato (SHA-256)…");
+            pbQ90.IsIndeterminate = true;
+            try {
+                string dir = Local.Folder(@"sessioni\TV-BACKUP-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture));
+                string path = Path.Combine(dir, "tv-backup-full.json");
+                var b = await Task.Run(() => tvClient.SaveBackup(path, ct, m => Dispatcher.BeginInvoke(new Action(() => txtQ90Progress.Text = m))));
+                lastTvBackupPath = path;
+                if (tvClient.LastSnapshot != null) ApplyTvSnapshot(tvClient.LastSnapshot);
+                string summary = string.Format("Backup completo verificato: {0} parametri base + {1} punti WB 20pt ({2} valori) + {3} assi CMS · SHA-256 {4}…",
+                    b.Values.Count, b.Wb20Grid.Count, b.Wb20Grid.Count * 3, b.CmsGrid.Count, b.Digest.Substring(0, 12));
+                AddLog(summary + " → " + path);
+                txtQ90Progress.Text = summary;
+                MessageBox.Show(this, summary + "\n\nFile: " + path, "Backup Completo Verificato", MessageBoxButton.OK, MessageBoxImage.Information);
+            } catch (Exception ex) {
+                if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Backup TV");
+            } finally {
+                pbQ90.IsIndeterminate = false;
+                pbQ90.Value = 100;
+                running.Dispose(); running = null;
+                SetBusy(false);
+            }
+        }
+
+        void TvToggleUnlock() {
+            if (tvClient == null || !tvClient.IsPaired) return;
+            if (!tvClient.WriteUnlocked) {
+                if (MessageBox.Show(this,
+                    "Sbloccare la scrittura dei parametri immagine sul Samsung Q90T per questa sessione?\n\n" +
+                    "• Consigliato fare prima 'Backup Completo (SHA-256)' e poi 'Test ±1 Backlight'.\n" +
+                    "• Ogni scrittura verifica contesto e rilettura immediata.",
+                    "Sblocco Scrittura Samsung TV", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+                tvClient.SetWriteUnlocked(true);
+                AddLog("Scrittura Samsung TV sbloccata per la sessione.");
+            } else {
+                tvClient.SetWriteUnlocked(false);
+                AddLog("Scrittura Samsung TV bloccata (sola lettura).");
+            }
+            drawer.TxtTvSafety.Text = tvClient.WriteUnlocked ? "SCRITTURA SBLOCCATA · contesto e readback verificati." : "Sola lettura.";
+            UpdateHardwareLeds();
+            if (drawer.ActiveTab == DrawerTab.Ddc) drawer.RebuildDdcControls();
+        }
+
+        async void TvTestWriteAsync() {
+            if (running != null || tvClient == null) return;
+            SetBusy(true, "Test reversibile backlight (±1 → rilettura → ripristino)…");
+            try {
+                var res = await Task.Run(() => tvClient.TestReversibleWrite(CancellationToken.None));
+                AddLog(Convert.ToString(res["message"]));
+                MessageBox.Show(this, Convert.ToString(res["message"]), "Test Scrittura OK", MessageBoxButton.OK, MessageBoxImage.Information);
+            } catch (Exception ex) { MessageBox.Show(this, ex.GetBaseException().Message, "Test Scrittura"); }
+            finally { SetBusy(false); }
+        }
+
+        void TvRestoreLastAsync() {
+            if (string.IsNullOrEmpty(lastTvBackupPath) || !File.Exists(lastTvBackupPath)) { TvRestoreFromFileAsync(); return; }
+            ExecuteRestoreAsync(lastTvBackupPath);
+        }
+
+        void TvRestoreFromFileAsync() {
+            var dlg = new OpenFileDialog {
+                InitialDirectory = Local.Folder("sessioni"),
+                Filter = "Backup TV JSON (*.json)|*.json",
+                Title = "Seleziona file tv-backup-full.json da ripristinare"
+            };
+            if (dlg.ShowDialog(this) == true) ExecuteRestoreAsync(dlg.FileName);
+        }
+
+        async void ExecuteRestoreAsync(string path) {
+            if (running != null || tvClient == null || !tvClient.IsPaired) {
+                MessageBox.Show(this, "Associare prima il Samsung Q90T e sbloccare la scrittura.", "Ripristino");
+                return;
+            }
+            if (!tvClient.WriteUnlocked) {
+                MessageBox.Show(this, "Sbloccare prima la modalità Scrittura dal pannello Display.", "Ripristino");
+                return;
+            }
+            if (MessageBox.Show(this, "Ripristinare integralmente tutti i parametri immagine, WB 2pt, WB 20pt e CMS da:\n" + path + "?",
+                "Conferma Ripristino TV", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+
+            running = new CancellationTokenSource();
+            var ct = running.Token;
+            SetBusy(true, "Ripristino integrale backup Q90T…");
+            pbQ90.IsIndeterminate = true;
+            try {
+                int count = await Task.Run(() => tvClient.RestoreBackup(path, ct, AddLog, m => Dispatcher.BeginInvoke(new Action(() => txtQ90Progress.Text = m))));
+                var snap = await Task.Run(() => tvClient.CaptureFullWithGrids(false, ct, null));
+                ApplyTvSnapshot(snap);
+                AddLog("Ripristino integrale completato (" + count + " controlli riscritti e verificati).");
+                MessageBox.Show(this, "Ripristino completato: " + count + " valori riportati allo stato originale e verificati.", "Ripristino Riuscito", MessageBoxButton.OK, MessageBoxImage.Information);
+            } catch (Exception ex) {
+                MessageBox.Show(this, ex.GetBaseException().Message, "Ripristino Fallito");
+            } finally {
+                pbQ90.IsIndeterminate = false; pbQ90.Value = 100;
+                running.Dispose(); running = null;
+                SetBusy(false);
+            }
+        }
+
+        void SaveTvExtract(SamsungSnapshot snap, string tag) {
+            Local.Folder("letture");
+            string file = @"letture\" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture) + "-" + tag + ".txt";
+            Local.Verified(Local.PathOf(file), "Contesto · " + setup.Context + "\r\n" + snap.ReportText.Replace("\r", "").Replace("\n", "\r\n"));
+        }
+
+        void ApplyTvSnapshot(SamsungSnapshot snap) {
+            if (!string.IsNullOrEmpty(snap.InputSource)) setup.Input = snap.InputSource;
+            if (!string.IsNullOrEmpty(snap.PictureMode)) setup.Mode = snap.PictureMode;
+            string hdr = string.Format("✓ Q90T ({0}) · {1} · {2} · {3} parametri · WB20: {4}/20 · CMS: {5}/6",
+                tvClient.Ip, snap.InputSource ?? "?", snap.PictureMode ?? "?", snap.Values.Count, snap.Wb20Grid.Count, snap.CmsGrid.Count);
+            drawer.TxtTvStatus.Text = hdr;
+            drawer.TxtTvStatus.Foreground = StudioTheme.Good;
+            txtQ90Status.Text = hdr;
+
+            // Populate tables on Page 0
+            wb20Rows.Clear();
+            foreach (var kv in snap.Wb20Grid.OrderBy(x => int.Parse(x.Key.TrimEnd('%'), CultureInfo.InvariantCulture))) {
+                wb20Rows.Add(new GridTripleRow { Slot = kv.Key, R = kv.Value[0].ToString(), G = kv.Value[1].ToString(), B = kv.Value[2].ToString() });
+            }
+            if (wb20Rows.Count == 0 && snap.Values.ContainsKey("WB20P.Interval")) {
+                string iv, r, g, b;
+                snap.Values.TryGetValue("WB20P.Interval", out iv);
+                snap.Values.TryGetValue("WB20P.Red", out r); snap.Values.TryGetValue("WB20P.Green", out g); snap.Values.TryGetValue("WB20P.Blue", out b);
+                wb20Rows.Add(new GridTripleRow { Slot = iv + " (attivo)", R = r ?? "—", G = g ?? "—", B = b ?? "—" });
+            }
+
+            cmsGridRows.Clear();
+            foreach (var kv in snap.CmsGrid) {
+                cmsGridRows.Add(new GridTripleRow { Slot = kv.Key, R = kv.Value[0].ToString(), G = kv.Value[1].ToString(), B = kv.Value[2].ToString() });
+            }
+
+            baseTvRows.Clear();
+            foreach (var kv in snap.Values.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase)) {
+                baseTvRows.Add(new KeyValRow { Campo = kv.Key, Valore = kv.Value });
+            }
+
+            drawer.SpTvAudit.Children.Clear();
+            foreach (var a in snap.Audit) {
+                var tb = new TextBlock {
+                    Text = (a.Severity == "warn" ? "⚠ " : a.Severity == "ok" ? "✓ " : "· ") + a.Field + "=" + a.Value + ": " + a.Message,
+                    TextWrapping = TextWrapping.Wrap, FontSize = 11, Margin = new Thickness(0, 2, 0, 3),
+                    Foreground = a.Severity == "warn" ? StudioTheme.Warn : a.Severity == "ok" ? StudioTheme.Good : StudioTheme.TextMuted
+                };
+                drawer.SpTvAudit.Children.Add(tb);
+            }
+            UpdateHardwareLeds();
+        }
+
+        // ── Measurements, Continuous Read & Staged Calibration ──
+        async void MeasureSdrAnchorAsync() {
+            if (running != null) return;
+            if (setup.Hdr) {
+                MessageBox.Show(this, "In HDR10 (ST.2084 PQ) la luminanza è sempre in modalità assoluta (Absolute Y).", "Ancoraggio SDR");
+                return;
+            }
+            var cfg = setup.Clone(); cfg.RelativeSdr = true; cfg.Repeat = 1;
+            if (!ConfirmHardware(cfg)) return;
+            running = new CancellationTokenSource();
+            var ct = running.Token;
+            SetBusy(true, "Misura Bianco 100% e Nero 0% (Relative Y)…");
+            IMeter meter = null; bool owns = false;
+            try {
+                await Task.Run(() => {
+                    Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+                    meter = AcquireMeter(cfg, ct, out owns);
+                    OpenSurface(cfg, running);
+                    if (meter != null) {
+                        var eng = new Engine { C = cfg, Meter = meter, Stop = ct, Log = AddLog };
+                        if (cfg.Hardware) {
+                            eng.Display = p => {
+                                Dispatcher.Invoke(() => surface.PaintPatch(p));
+                                if (ct.WaitHandle.WaitOne(cfg.Delay)) ct.ThrowIfCancellationRequested();
+                            };
+                        }
+                        eng.AnchorSdr(true);
+                    }
+                });
+                setup.MeasuredWhite = cfg.MeasuredWhite;
+                setup.MeasuredBlack = cfg.MeasuredBlack;
+                drawer.UpdateAnchorLabel();
+                RefreshAllCharts();
+            } catch (Exception ex) {
+                if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Misura W/B");
+            } finally {
+                if (owns && meter != null) try { meter.Dispose(); } catch { }
+                CloseSurface(); running.Dispose(); running = null;
+                SetBusy(false, "Ancoraggio SDR aggiornato.");
+            }
+        }
+        void SetBusy(bool isBusy, string status = null) {
+            btnStop.IsEnabled = isBusy;
+            btnReadSingle.IsEnabled = !isBusy;
+            btnReadSeries.IsEnabled = !isBusy;
+            btnBottomAuto.IsEnabled = !isBusy;
+            drawer.BtnTvVerify.IsEnabled = !isBusy;
+            drawer.BtnTvPair.IsEnabled = !isBusy;
+            UpdateHardwareLeds();
+            if (status != null) txtLiveAdvice.Text = status;
+        }
+
+        void CancelRun() {
+            continuousActive = false;
+            if (running != null) try { running.Cancel(); } catch { }
+            if (surface != null) try { surface.Abort(); } catch { }
+        }
+
+        bool ConfirmHardware(Setup cfg) {
+            if (!cfg.Hardware) return true;
+            return MessageBox.Show(this,
+                "Uscita " + (string.IsNullOrEmpty(cfg.Panel) ? "Display esterno" : cfg.Panel) + " · " + cfg.Context +
+                "\nVerificare modalità SDR/HDR Windows e posizione sonda. ESC interrompe.\n\nAvviare i pattern?",
+                "Conferma Pattern HDMI", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
+        }
+
+        IMeter AcquireMeter(Setup cfg, CancellationToken ct, out bool owns) {
+            if (!cfg.Hardware) { cfg.Meter = "VirtualTv"; owns = false; return sim; }
+            if (cfg.PatternOnly) { cfg.Meter = "Solo Pattern"; owns = false; return null; }
+            owns = true;
+            return new Argyll(cfg, ct);
+        }
+
+        void OpenSurface(Setup cfg, CancellationTokenSource cts) {
+            if (!cfg.Hardware) return;
+            var scr = DisplayInfo.FindScreen(cfg.Panel);
+            cfg.Panel = scr.DeviceName;
+            Dispatcher.Invoke(() => { surface = new PatternWindow(cfg, scr, cts); surface.Open(); });
+        }
+
+        void CloseSurface() {
+            var s = surface; surface = null;
+            if (s != null) Dispatcher.Invoke(() => { try { s.Finish(); } catch { } });
+        }
+
+        async void RunSinglePatchAsync(Patch p) {
+            if (running != null) return;
+            var cfg = setup.Clone(); cfg.Repeat = 1;
+            if (!ConfirmHardware(cfg)) return;
+            running = new CancellationTokenSource();
+            var ct = running.Token;
+            SetBusy(true, "Lettura singola · " + p.Name);
+            IMeter meter = null; bool owns = false;
+            try {
+                await Task.Run(() => {
+                    Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+                    meter = AcquireMeter(cfg, ct, out owns);
+                    OpenSurface(cfg, running);
+                    if (cfg.Hardware && surface != null) {
+                        Dispatcher.Invoke(() => surface.PaintPatch(p));
+                        if (ct.WaitHandle.WaitOne(cfg.Delay)) ct.ThrowIfCancellationRequested();
+                    }
+                    if (meter != null) {
+                        V xyz = meter.Read(p, ct);
+                        var r = new Reading(cfg, p, new[] { xyz, xyz }, "Singola");
+                        r.Raw = new[] { xyz };
+                        Dispatcher.Invoke(() => UpdateLiveTelemetry(r));
+                    }
+                });
+            } catch (Exception ex) {
+                if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Lettura Singola");
+            } finally {
+                if (owns && meter != null) try { meter.Dispose(); } catch { }
+                CloseSurface(); running.Dispose(); running = null; SetBusy(false);
+            }
+        }
+
+        async void ToggleContinuous() {
+            if (continuousActive) { CancelRun(); return; }
+            if (running != null) return;
+            var cfg = setup.Clone(); cfg.Repeat = 1;
+            if (!ConfirmHardware(cfg)) return;
+            running = new CancellationTokenSource();
+            var ct = running.Token;
+            continuousActive = true;
+            btnReadCont.Content = "■ Ferma Continua";
+            btnReadCont.Style = (Style)Resources["DangerButton"];
+            SetBusy(true, "Lettura Continua attiva…");
+            IMeter meter = null; bool owns = false;
+            try {
+                await Task.Run(() => {
+                    Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+                    meter = AcquireMeter(cfg, ct, out owns);
+                    OpenSurface(cfg, running);
+                    Patch last = null;
+                    while (!ct.IsCancellationRequested && continuousActive) {
+                        Patch cur = activePatch;
+                        if (cfg.Hardware && surface != null && cur != last) {
+                            Dispatcher.Invoke(() => surface.PaintPatch(cur));
+                            last = cur;
+                            if (ct.WaitHandle.WaitOne(Math.Min(cfg.Delay, 800))) break;
+                        }
+                        if (meter == null) { if (ct.WaitHandle.WaitOne(250)) break; continue; }
+                        V xyz = meter.Read(cur, ct);
+                        var r = new Reading(cfg, cur, new[] { xyz, xyz }, "Continua");
+                        r.Raw = new[] { xyz };
+                        Dispatcher.Invoke(() => UpdateLiveTelemetry(r));
+                        if (!cfg.Hardware && ct.WaitHandle.WaitOne(280)) break;
+                    }
+                });
+            } catch (Exception ex) {
+                if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Lettura Continua");
+            } finally {
+                if (owns && meter != null) try { meter.Dispose(); } catch { }
+                CloseSurface();
+                continuousActive = false;
+                btnReadCont.Content = "⟳ Continua";
+                btnReadCont.Style = (Style)Resources["BaseButton"];
+                running.Dispose(); running = null;
+                SetBusy(false, "Lettura Continua terminata.");
+            }
+        }
+
+        async void RunSeriesAsync(int kind, string phase) {
+            if (running != null) return;
+            var cfg = setup.Clone();
+            if (!ConfirmHardware(cfg)) return;
+            var preSeq = Patterns.Series(cfg, kind);
+            if (cfg.Hdr) foreach (var p in preSeq) Metadata.Make(p.Master, p.CLL, cfg.Fall);
+
+            running = new CancellationTokenSource();
+            var ct = running.Token;
+            if (phase == "Prima") preReadings.Clear();
+            else if (phase == "Dopo") postReadings.Clear();
+            else if (kind == 4) ccReadings.Clear();
+            liveReadings.Clear(); allRows.Clear(); greyRows.Clear(); colorRows.Clear();
+            SetBusy(true, phase + " · " + Patterns.Names[kind] + "…");
+            IMeter meter = null; bool owns = false;
+            int totalPatches = preSeq.Count;
+            try {
+                await Task.Run(() => {
+                    Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+                    meter = AcquireMeter(cfg, ct, out owns);
+                    OpenSurface(cfg, running);
+                    using (var report = new Report(cfg, phase + " · " + Patterns.Names[kind])) {
+                        var engine = BuildEngine(cfg, meter, report, ct);
+                        if (!cfg.Hdr && cfg.RelativeSdr && !cfg.PatternOnly && (kind == 1 || kind == 11 || !cfg.HasSdrAnchor)) {
+                            engine.AnchorSdr(true);
+                            Dispatcher.Invoke(() => {
+                                setup.MeasuredWhite = cfg.MeasuredWhite;
+                                setup.MeasuredBlack = cfg.MeasuredBlack;
+                                drawer.UpdateAnchorLabel();
+                            });
+                        }
+                        var seq = Patterns.Series(cfg, kind);
+                        totalPatches = seq.Count;
+                        int n = 0;
+                        report.Notify = (ph, r) => {
+                            n++;
+                            Dispatcher.Invoke(() => {
+                                liveReadings.Add(r);
+                                if (phase == "Prima") preReadings.Add(r);
+                                else if (phase == "Dopo") postReadings.Add(r);
+                                if (r.P.Name.StartsWith("CC ", StringComparison.OrdinalIgnoreCase)) ccReadings.Add(r);
+                                var row = ReadingRow.From(r);
+                                allRows.Add(row);
+                                if (r.P.Grey) greyRows.Add(row); else colorRows.Add(row);
+                                UpdateLiveTelemetry(r);
+                                RefreshAllCharts();
+                                txtLiveAdvice.Text = string.Format("{0} {1}/{2} · {3}", phase, n, seq.Count, r.P.Name);
+                            });
+                        };
+                        try {
+                            foreach (var p in seq) {
+                                ct.ThrowIfCancellationRequested();
+                                if (cfg.Hardware && cfg.PatternOnly) engine.Display(p);
+                                else engine.Sample(p, phase);
+                                if (cfg.Hardware && p.Hot(cfg)) engine.CoolDown();
+                            }
+                            report.Complete("Completata");
+                            lastReportPath = report.FileName("report.html");
+                        } catch (Exception ex) {
+                            report.Complete(ct.IsCancellationRequested ? "Interrotta" : "Errore · " + ex.GetBaseException().Message);
+                            throw;
+                        }
+                    }
+                });
+                AddLog("Serie completata: " + phase + " (" + totalPatches + " patch) → " + lastReportPath);
+            } catch (Exception ex) {
+                if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Misura");
+            } finally {
+                if (owns && meter != null) try { meter.Dispose(); } catch { }
+                CloseSurface(); running.Dispose(); running = null;
+                SetBusy(false, "Completata · " + phase);
+                RefreshAllCharts();
+            }
+        }
+
+        async void RunStagedCalAsync(bool dryRun) {
+            if (running != null) return;
+            var cfg = setup.Clone();
+            bool realTv = chkAutoRealTv.IsChecked == true;
+            if (!realTv) cfg.Hardware = false;
+            var opts = new CalibrationOptions {
+                RunEotf = chkStageEotf.IsChecked == true,
+                RunWb2 = chkStageWb2.IsChecked == true,
+                RunWb20 = chkStageWb20.IsChecked == true,
+                RunCms = chkStageCms.IsChecked == true,
+                DryRun = dryRun
+            };
+            if (opts.RunWb20) {
+                cfg.Multipoint = true;
+                if (!realTv && sim.Snapshot().Length <= 26) sim = new VirtualTv(cfg);
+            }
+            if (realTv && !ConfirmHardware(cfg)) return;
+
+            running = new CancellationTokenSource();
+            var ct = running.Token;
+            preReadings.Clear(); postReadings.Clear(); liveReadings.Clear(); allRows.Clear(); greyRows.Clear(); colorRows.Clear();
+            pbAuto.Value = 0;
+            SetBusy(true, (dryRun ? "Dry-Run Calibrazione" : "Calibrazione a Stadi") + "…");
+            IMeter meter = null; bool owns = false;
+            try {
+                await Task.Run(() => {
+                    Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+                    IControls controls;
+                    if (realTv) {
+                        meter = AcquireMeter(cfg, ct, out owns);
+                        OpenSurface(cfg, running);
+                        controls = new SamsungTvControls(tvClient, cfg, ct);
+                    } else {
+                        cfg.Meter = "VirtualTv";
+                        meter = sim; controls = sim;
+                    }
+                    using (var report = new Report(cfg, dryRun ? "Dry-Run Calibrazione" : "Calibrazione a Stadi")) {
+                        report.Notify = (ph, r) => Dispatcher.Invoke(() => {
+                            if (ph == "Prima") preReadings.Add(r);
+                            else if (ph == "Finale") postReadings.Add(r);
+                            liveReadings.Add(r);
+                            var row = ReadingRow.From(r);
+                            allRows.Add(row);
+                            if (r.P.Grey) greyRows.Add(row); else colorRows.Add(row);
+                            UpdateLiveTelemetry(r);
+                            RefreshAllCharts();
+                        });
+                        var engine = BuildEngine(cfg, meter, report, ct);
+                        engine.Progress = prog => Dispatcher.BeginInvoke(new Action(() => {
+                            txtAutoStage.Text = prog.Stage + " · " + prog.Detail;
+                            txtAutoStats.Text = string.Format(CultureInfo.InvariantCulture, "Fase {0}/{1} · {2} prove ({3} patch) · RMS {4:F3} → {5:F3}",
+                                prog.StageIndex, prog.StageCount, prog.Trials, prog.PatchReads, prog.BeforeRms, prog.CurrentRms);
+                            pbAuto.Value = prog.StageCount > 0 ? Math.Min(100, 100.0 * prog.StageIndex / prog.StageCount) : 0;
+                        }));
+                        try {
+                            engine.Auto(controls, report.FileName("backup.json"), opts);
+                            report.Complete(engine.Accepted ? "Completata · accettata" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato"));
+                            lastReportPath = report.FileName("report.html");
+                            Dispatcher.Invoke(() => {
+                                setup.MeasuredWhite = cfg.MeasuredWhite;
+                                setup.MeasuredBlack = cfg.MeasuredBlack;
+                                drawer.UpdateAnchorLabel();
+                                txtAutoStage.Text = engine.Accepted ? "Calibrazione completata e accettata" : (dryRun ? "Dry-run completato · ripristinato" : "Ripristinato · miglioramento insufficiente");
+                                txtAutoStats.Text = string.Format(CultureInfo.InvariantCulture, "RMS {0:F4} → {1:F4} · {2} prove ({3} patch)", engine.Before, engine.After, engine.Trials, engine.PatchReads);
+                                pbAuto.Value = 100;
+                            });
+                        } catch (Exception ex) {
+                            report.Complete(ct.IsCancellationRequested ? "Interrotta" : "Errore · " + ex.GetBaseException().Message);
+                            throw;
+                        }
+                    }
+                });
+            } catch (Exception ex) {
+                if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Calibrazione");
+            } finally {
+                if (owns && meter != null) try { meter.Dispose(); } catch { }
+                CloseSurface(); running.Dispose(); running = null;
+                SetBusy(false, "Calibrazione conclusa.");
+                RefreshAllCharts();
+            }
+        }
+
+        Engine BuildEngine(Setup cfg, IMeter meter, Report report, CancellationToken ct) {
+            var engine = new Engine { C = cfg, Meter = meter, Record = report.Record, Log = m => { report.Log(m); AddLog(m); }, Stop = ct };
+            if (cfg.Hardware) {
+                engine.Display = p => {
+                    Dispatcher.Invoke(() => surface.PaintPatch(p));
+                    report.Log("DXGI " + p.Name + " · RGB " + p.Codes);
+                    if (ct.WaitHandle.WaitOne(cfg.Delay)) ct.ThrowIfCancellationRequested();
+                };
+                engine.CoolDown = () => {
+                    var black = new Setup { Hdr = true, Limited = cfg.Limited, Area = 100, Master = cfg.Master, CLL = cfg.CLL };
+                    Dispatcher.Invoke(() => surface.PaintPatch(new Patch(black, "Pausa", V.Grey(cfg.Code(0)))));
+                    if (ct.WaitHandle.WaitOne(1200)) ct.ThrowIfCancellationRequested();
+                };
+            }
+            return engine;
+        }
+
+        void ExportPrePostReport() {
+            if (preReadings.Count == 0 && postReadings.Count == 0) {
+                MessageBox.Show(this, "Eseguire almeno una misura Pre-Cal o Post-Cal prima di esportare il report.", "Report");
+                return;
+            }
+            using (var rep = new Report(setup.Clone(), "Report Comparativo Pre / Post")) {
+                foreach (var r in preReadings) rep.Record("Prima", r);
+                foreach (var r in postReadings) rep.Record("Dopo", r);
+                rep.Complete("Report Comparativo Completo");
+                lastReportPath = rep.FileName("report.html");
+            }
+            Process.Start(new ProcessStartInfo(lastReportPath) { UseShellExecute = true });
+        }
+
+        // ── Live Telemetry & Chart Updates ──
+        void UpdateLiveTelemetry(Reading r) {
+            var inv = CultureInfo.InvariantCulture;
+            UpdatePatchSwatch(r.P);
+            txtLivePatch.Text = r.P.Name;
+            txtLiveMetrics.Text = string.Format(inv, "Y: {0:F2} nit ({1:F2})  ·  CCT: {2}  ·  xy: {3}",
+                r.XYZ.Y, r.P.Target.Y,
+                double.IsNaN(r.Temperature) ? "—" : r.Temperature.ToString("F0", inv) + " K",
+                double.IsNaN(r.xyY.X) ? "—" : r.xyY.X.ToString("F4", inv) + "/" + r.xyY.Y.ToString("F4", inv));
+            txtLiveDelta.Text = "ΔE " + r.Delta.ToString("F2", inv);
+            var dBrush = r.Delta <= (setup.Hdr ? 2.0 : 1.5) ? StudioTheme.Good : r.Delta <= (setup.Hdr ? 4.0 : 3.0) ? StudioTheme.Warn : StudioTheme.Bad;
+            txtLiveDelta.Foreground = dBrush;
+            liveDeltaBadge.BorderBrush = dBrush;
+            txtLiveAdvice.Text = (r.Flag != "" ? "[" + r.Flag + "] " : "") + r.Advice;
+
+            if (r.P.Grey && r.XYZ.Y > 0.02) {
+                liveBarR.SetPercent(r.Balance.X);
+                liveBarG.SetPercent(r.Balance.Y);
+                liveBarB.SetPercent(r.Balance.Z);
+            } else {
+                liveBarR.SetPercent(null); liveBarG.SetPercent(null); liveBarB.SetPercent(null);
+            }
+
+            // Update Page 4 Luminance KPIs
+            kpiLumY.Text = r.XYZ.Y.ToString("F2", inv) + " nit";
+            kpiLumTarget.Text = r.P.Target.Y.ToString("F2", inv) + " nit";
+            kpiLumErr.Text = double.IsNaN(r.Relative) ? "—" : r.Relative.ToString("+0.0;-0.0", inv) + "%";
+            kpiLumGamma.Text = double.IsNaN(r.Gamma) ? "—" : r.Gamma.ToString("F2", inv);
+
+            if (continuousActive) {
+                cmsCie.SetData(new[] { r }, null, setup);
+                gsRgb.SetData(new[] { r }, null, setup);
+            }
+        }
+
+        void RefreshAllCharts() {
+            var inv = CultureInfo.InvariantCulture;
+            var active = liveReadings.Count > 0 ? liveReadings : (postReadings.Count > 0 ? postReadings : preReadings);
+
+            // Page 1: Pre-Cal
+            preCie.SetData(preReadings, null, setup);
+            preRgb.SetData(preReadings, null, setup);
+            preGamma.SetData(preReadings, null, setup);
+            preDe.SetData(preReadings, null, setup);
+            if (preReadings.Count > 0) {
+                kpiPreAvg.Text = preReadings.Average(r => r.Delta).ToString("F2", inv);
+                kpiPreMax.Text = preReadings.Max(r => r.Delta).ToString("F2", inv);
+                kpiPrePeak.Text = preReadings.Max(r => r.XYZ.Y).ToString("F1", inv);
+                kpiPreGamut.Text = FormatGamut(preReadings);
+            }
+
+            // Page 2 & 3: Dynamic Range & FALD
+            dynGamma.SetData(active, null, setup);
+            dynDe.SetData(active, null, setup);
+            var greys = active.Where(r => r.P.Grey && r.XYZ.Y > 0).ToList();
+            if (greys.Count >= 2) {
+                double minY = greys.Min(r => r.XYZ.Y), maxY = greys.Max(r => r.XYZ.Y);
+                kpiDynBlack.Text = minY.ToString("F4", inv);
+                kpiDynWhite.Text = maxY.ToString("F1", inv);
+                kpiDynContrast.Text = minY > 1e-5 ? string.Format(inv, "{0:N0} : 1", maxY / minY) : "∞ : 1";
+            }
+            faldEotf.SetData(active, null, setup);
+            faldDe.SetData(active, null, setup);
+
+            // Page 4 & 5: Luminance & Grayscale
+            lumGamma.SetData(active, null, setup);
+            lumRgb.SetData(active, null, setup);
+            gsRgb.SetData(active, null, setup);
+            gsGamma.SetData(active, null, setup);
+            gsDe.SetData(active, null, setup);
+
+            // Page 6: Color & CMS
+            cmsCie.UseUv = chkCmsUv.IsChecked == true;
+            cmsCie.ZoomD65 = chkCmsZoom.IsChecked == true;
+            cmsCie.SetData(active, null, setup);
+            cmsSat.SetData(active, null, setup);
+
+            // Page 7: Staged Calibration
+            var autoMain = postReadings.Count > 0 ? postReadings : active;
+            var autoPre = preReadings.Count > 0 && autoMain != preReadings ? preReadings : null;
+            autoCie.SetData(autoMain, autoPre, setup);
+            autoRgb.SetData(autoMain, autoPre, setup);
+            autoGamma.SetData(autoMain, autoPre, setup);
+            autoDe.SetData(autoMain, autoPre, setup);
+
+            // Page 8: ColorChecker 24
+            var ccSrc = ccReadings.Count > 0 ? ccReadings : active.Where(r => r.P.Name.StartsWith("CC ", StringComparison.OrdinalIgnoreCase)).ToList();
+            ccGrid.SetData(ccSrc, null, setup);
+            ccCie.SetData(ccSrc, null, setup);
+            ccDe.SetData(ccSrc, null, setup);
+
+            // Page 9: Post-Cal & Pre/Post Report
+            var resData = postReadings.Count > 0 ? postReadings : active;
+            var overlay = chkPostOverlay.IsChecked == true && preReadings.Count > 0 && resData != preReadings ? preReadings : null;
+            postCie.UseUv = chkPostUv.IsChecked == true;
+            postCie.ZoomD65 = chkPostZoom.IsChecked == true;
+            postCie.SetData(resData, overlay, setup);
+            postRgb.SetData(resData, overlay, setup);
+            postGamma.SetData(resData, overlay, setup);
+            postDe.SetData(resData, overlay, setup);
+
+            if (postReadings.Count > 0) {
+                double pAvg = postReadings.Average(r => r.Delta), pMax = postReadings.Max(r => r.Delta);
+                if (preReadings.Count > 0) {
+                    double bAvg = preReadings.Average(r => r.Delta), bMax = preReadings.Max(r => r.Delta);
+                    double imp = bAvg > 0 ? 100.0 * (bAvg - pAvg) / bAvg : 0;
+                    kpiPostAvg.Text = string.Format(inv, "{0:F2} → {1:F2}", bAvg, pAvg);
+                    kpiPostMax.Text = string.Format(inv, "{0:F2} → {1:F2}", bMax, pMax);
+                    kpiPostImp.Text = string.Format(inv, "{0:+0.0;-0.0}%", -imp);
+                    kpiPostImp.Foreground = imp > 0 ? StudioTheme.Good : StudioTheme.Warn;
+                } else {
+                    kpiPostAvg.Text = pAvg.ToString("F2", inv);
+                    kpiPostMax.Text = pMax.ToString("F2", inv);
+                    kpiPostImp.Text = "—";
+                }
+                kpiPostGamut.Text = FormatGamut(postReadings);
+            }
+        }
+
+        static string FormatGamut(List<Reading> list) {
+            var g = list.Where(r => r.P.PrimarySweep && r.Flag == "").GroupBy(r => r.P.Name.Split('·').Last()).FirstOrDefault();
+            if (g == null) return "—";
+            var prim = g.OrderBy(r => r.P.Color).ToArray();
+            if (prim.Length != 3) return "—";
+            var xyz = prim.Select(r => r.XYZ).ToArray();
+            return string.Format(CultureInfo.InvariantCulture, "709 {0:F0}% · P3 {1:F0}%",
+                Gamut.Coverage(xyz, Science.R709), Gamut.Coverage(xyz, Science.P3));
+        }
+
+        // Visual regression preview generator for Test.exe --render
+        internal void RenderPreviews(string outDir) {
+            Directory.CreateDirectory(outDir);
+            // Populate realistic Pre-Cal, Grayscale 21pt, ColorChecker 24 & sample 20pt Q90T grid
+            foreach (var p in Patterns.Series(setup, 11)) {
+                var r = new Reading(setup, p, new[] { sim.Read(p, CancellationToken.None), sim.Read(p, CancellationToken.None) }, "Prima");
+                preReadings.Add(r); liveReadings.Add(r);
+                var row = ReadingRow.From(r); allRows.Add(row);
+                if (r.P.Grey) greyRows.Add(row); else colorRows.Add(row);
+            }
+            foreach (var p in Patterns.Series(setup, 4)) {
+                ccReadings.Add(new Reading(setup, p, new[] { sim.Read(p, CancellationToken.None), sim.Read(p, CancellationToken.None) }, "CC"));
+            }
+            for (int step = 5; step <= 100; step += 5) {
+                wb20Rows.Add(new GridTripleRow { Slot = step + "%", R = step == 5 ? "45" : "0", G = "0", B = step == 5 ? "-3" : "0" });
+            }
+            foreach (string ax in new[] { "Red", "Green", "Blue", "Cyan", "Magenta", "Yellow" }) {
+                cmsGridRows.Add(new GridTripleRow { Slot = ax, R = "50", G = "50", B = "50" });
+            }
+            baseTvRows.Add(new KeyValRow { Campo = "inputSource", Valore = "HDMI1" });
+            baseTvRows.Add(new KeyValRow { Campo = "pictureMode", Valore = "Movie" });
+            baseTvRows.Add(new KeyValRow { Campo = "backlight", Valore = "13" });
+            baseTvRows.Add(new KeyValRow { Campo = "WB20PointMode", Valore = "On" });
+
+            UpdateLiveTelemetry(preReadings[8]);
+            RefreshAllCharts();
+
+            Action<string, int, DrawerTab> snap = (name, pageIdx, dTab) => {
+                SelectPage(pageIdx);
+                drawer.ShowTab(dTab);
+                UpdateDrawerButtons();
+                Measure(new Size(1420, 880));
+                Arrange(new Rect(0, 0, 1420, 880));
+                UpdateLayout();
+                var rtb = new RenderTargetBitmap(1420, 880, 96, 96, PixelFormats.Pbgra32);
+                rtb.Render(this);
+                var enc = new PngBitmapEncoder();
+                enc.Frames.Add(BitmapFrame.Create(rtb));
+                using (var fs = File.Create(Path.Combine(outDir, name + ".png"))) enc.Save(fs);
+            };
+
+            Show();
+            snap("d65-dark-grayscale-ddc", 5, DrawerTab.Ddc);
+            snap("d65-dark-cms-cie", 6, DrawerTab.None);
+            snap("d65-dark-targets", 5, DrawerTab.Targets);
+            snap("d65-dark-colorchecker", 8, DrawerTab.None);
+            snap("d65-dark-q90t-backup", 0, DrawerTab.Display);
+            ToggleTheme();
+            snap("d65-light-grayscale", 5, DrawerTab.None);
+            Hide();
+        }
+    }
+
+    public static class AppMain {
+        [DllImport("user32.dll")]
+        static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+
+        [STAThread]
+        public static void Main() {
+            try {
+                try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+                Directory.SetCurrentDirectory(Local.Root);
+                Environment.SetEnvironmentVariable("TEMP", Local.Folder(".temp"));
+                Environment.SetEnvironmentVariable("TMP", Local.Folder(".temp"));
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                new Application().Run(new MainWindow());
+            } catch (Exception ex) {
+                MessageBox.Show(ex.Message, "D65Cal", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+    }
+}

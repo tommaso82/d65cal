@@ -1,0 +1,572 @@
+// D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: GPL-3.0-or-later
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+
+namespace D65Cal {
+    public enum DrawerTab { None, Meter, Source, Display, Ddc, Targets }
+
+    // Docked collapsible right-hand inspector drawer (Meter · Source · Display · DDC · Targets).
+    // Never blocks the central charts with modal dialogs!
+    public sealed class RightDrawer : Border {
+        readonly TextBlock txtTitle;
+        readonly UIElement[] panels = new UIElement[5];
+        public DrawerTab ActiveTab { get; private set; }
+
+        // Callbacks into MainWindow
+        public Action OnCloseRequested;
+        public Action OnSetupChanged;
+        public Action OnProbeMeter;
+        public Action OnBrowseCcss;
+        public Action OnConvertCsv;
+        public Action OnRefreshDisplays;
+        public Action<V> OnManualRgb;
+        public Action OnResetSim;
+        public Action OnTvVerify;
+        public Action OnTvPair;
+        public Action OnTvRead;
+        public Action OnTvReadFullGrids;
+        public Action OnTvBackup;
+        public Action OnTvToggleUnlock;
+        public Action OnTvTestWrite;
+        public Action OnTvRestore;
+        public Action OnMeasureSdrAnchor;
+        public Action<string, int> OnDdcTvWrite;
+        public Action<int, int> OnDdcSimWrite;
+        public Func<int[]> GetSimValues;
+        public Func<SamsungClient> GetTvClient;
+
+        // Bound controls
+        public RadioButton RbSim, RbHw, RbPattern;
+        public ComboBox CbMeter, CbCcss, CbSignal, CbDisplay, CbRange, CbGamma, CbHdrDiffuse;
+        public ComboBox CbDdcWb20Interval, CbDdcCmsAxis;
+        public CheckBox ChkPersistent, ChkConstApl, ChkRelativeSdr;
+        public TextBlock TxtOem, TxtTvStatus, TxtTvSafety, TxtDdcMode, TxtSdrAnchor;
+        public TextBox TbTvIp, TbArea, TbDelay, TbRepeat, TbWhite, TbBlack, TbMaster, TbCll, TbFall;
+        public TextBox TbFloor, TbCeiling, TbBg, TbApl, TbLimit, TbInput, TbMode, TbNotes;
+        public TextBox TbManR, TbManG, TbManB;
+        public Button BtnTvVerify, BtnTvPair, BtnTvRead, BtnTvFullGrids, BtnTvBackup, BtnTvUnlock, BtnTvTestWrite, BtnTvRestore;
+        public StackPanel SpTvAudit, SpDdcBody;
+
+        readonly Setup cfg;
+        bool suppressingEvents;
+
+        public RightDrawer(Setup setup, ResourceDictionary res) {
+            cfg = setup;
+            Resources.MergedDictionaries.Add(res);
+            Width = 316;
+            BorderThickness = new Thickness(1, 0, 0, 0);
+            SetResourceReference(Border.BackgroundProperty, "BgSurface");
+            SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
+            Visibility = Visibility.Collapsed;
+
+            var dock = new DockPanel();
+            // Drawer Header
+            var hdr = new Border { BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(12, 7, 8, 7) };
+            hdr.SetResourceReference(Border.BackgroundProperty, "BgCard");
+            hdr.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
+            var hDock = new DockPanel();
+            var btnX = new Button { Content = "✕", Style = (Style)Resources["ToolButton"], Padding = new Thickness(7, 2, 7, 2) };
+            btnX.Click += (s, e) => { ShowTab(DrawerTab.None); if (OnCloseRequested != null) OnCloseRequested(); };
+            DockPanel.SetDock(btnX, Dock.Right);
+            hDock.Children.Add(btnX);
+            txtTitle = new TextBlock { Text = "Inspector", FontWeight = FontWeights.SemiBold, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
+            hDock.Children.Add(txtTitle);
+            hdr.Child = hDock;
+            DockPanel.SetDock(hdr, Dock.Top);
+            dock.Children.Add(hdr);
+
+            var host = new Grid();
+            panels[0] = WrapScroll(BuildMeterPanel());
+            panels[1] = WrapScroll(BuildSourcePanel());
+            panels[2] = WrapScroll(BuildDisplayPanel());
+            panels[3] = WrapScroll(BuildDdcPanel());
+            panels[4] = WrapScroll(BuildTargetsPanel());
+            foreach (var p in panels) host.Children.Add(p);
+            dock.Children.Add(host);
+            Child = dock;
+        }
+
+        static ScrollViewer WrapScroll(UIElement inner) {
+            return new ScrollViewer {
+                Content = inner,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Padding = new Thickness(12, 10, 12, 14),
+                Visibility = Visibility.Collapsed
+            };
+        }
+
+        public void ShowTab(DrawerTab tab) {
+            ActiveTab = tab;
+            if (tab == DrawerTab.None) {
+                Visibility = Visibility.Collapsed;
+                return;
+            }
+            Visibility = Visibility.Visible;
+            string[] titles = { "", "Meter · Sonda & Spettro", "Source · Generatore & HDMI", "Display · Samsung Q90T (1516)", "DDC · Controlli Diretti Live", "Targets · Riferimenti & Soglie" };
+            txtTitle.Text = titles[(int)tab];
+            for (int i = 0; i < panels.Length; i++) {
+                panels[i].Visibility = (i == (int)tab - 1) ? Visibility.Visible : Visibility.Collapsed;
+            }
+            if (tab == DrawerTab.Ddc) RebuildDdcControls();
+            if (tab == DrawerTab.Targets || tab == DrawerTab.Source) SyncFromSetup();
+        }
+
+        static TextBlock Sec(string text) {
+            var tb = new TextBlock { Text = text.ToUpperInvariant(), FontSize = 10.5, FontWeight = FontWeights.Bold, Margin = new Thickness(0, 10, 0, 5) };
+            tb.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+            return tb;
+        }
+
+        static TextBlock Lbl(string text) {
+            var tb = new TextBlock { Text = text, FontSize = 11.5, Margin = new Thickness(0, 5, 0, 2) };
+            tb.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+            return tb;
+        }
+
+        UIElement BuildMeterPanel() {
+            var sp = new StackPanel();
+            sp.Children.Add(Sec("Modalità Sonda"));
+            RbSim = new RadioButton { Content = "Simulatore offline (VirtualTv)", IsChecked = true, GroupName = "meterMode" };
+            RbHw = new RadioButton { Content = "Sonda ArgyllCMS + Pattern HDMI", GroupName = "meterMode" };
+            RbPattern = new RadioButton { Content = "Solo Pattern HDMI (senza sonda)", GroupName = "meterMode" };
+            RoutedEventHandler chg = (s, e) => {
+                if (suppressingEvents) return;
+                cfg.Hardware = RbSim.IsChecked != true;
+                cfg.PatternOnly = RbPattern.IsChecked == true;
+                if (OnSetupChanged != null) OnSetupChanged();
+            };
+            RbSim.Checked += chg; RbHw.Checked += chg; RbPattern.Checked += chg;
+            sp.Children.Add(RbSim); sp.Children.Add(RbHw); sp.Children.Add(RbPattern);
+
+            sp.Children.Add(Sec("Dispositivo ArgyllCMS"));
+            var row = new DockPanel();
+            var bProbe = new Button { Content = "Find Meter", Margin = new Thickness(6, 0, 0, 0) };
+            bProbe.Click += (s, e) => { if (OnProbeMeter != null) OnProbeMeter(); };
+            DockPanel.SetDock(bProbe, Dock.Right);
+            row.Children.Add(bProbe);
+            CbMeter = new ComboBox();
+            CbMeter.Items.Add("Auto (prima sonda)");
+            CbMeter.SelectedIndex = 0;
+            row.Children.Add(CbMeter);
+            sp.Children.Add(row);
+
+            ChkPersistent = new CheckBox { Content = "spotread persistente (veloce / Lettura Continua)", IsChecked = true, Margin = new Thickness(0, 8, 0, 4) };
+            ChkPersistent.Checked += (s, e) => { cfg.PersistentMeter = true; };
+            ChkPersistent.Unchecked += (s, e) => { cfg.PersistentMeter = false; };
+            sp.Children.Add(ChkPersistent);
+
+            sp.Children.Add(Sec("Correzione Spettrale (CCSS)"));
+            CbCcss = new ComboBox();
+            CbCcss.SelectionChanged += (s, e) => {
+                if (suppressingEvents) return;
+                var it = CbCcss.SelectedItem as ComboBoxItem;
+                cfg.Correction = it != null && it.Tag is string ? (string)it.Tag : "";
+                if (OnSetupChanged != null) OnSetupChanged();
+            };
+            sp.Children.Add(CbCcss);
+
+            var cBtns = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
+            var bBr = new Button { Content = "Sfoglia .ccss…", Margin = new Thickness(0, 0, 6, 0) };
+            bBr.Click += (s, e) => { if (OnBrowseCcss != null) OnBrowseCcss(); };
+            var bCsv = new Button { Content = "Converti Q90T.csv" };
+            bCsv.Click += (s, e) => { if (OnConvertCsv != null) OnConvertCsv(); };
+            cBtns.Children.Add(bBr); cBtns.Children.Add(bCsv);
+            sp.Children.Add(cBtns);
+
+            sp.Children.Add(Sec("Dati OEM Spyder4/5"));
+            TxtOem = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 11.5 };
+            sp.Children.Add(TxtOem);
+
+            var bReset = new Button { Content = "Reset Simulatore (fabbrica)", Margin = new Thickness(0, 14, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
+            bReset.Click += (s, e) => { if (OnResetSim != null) OnResetSim(); };
+            sp.Children.Add(bReset);
+            return sp;
+        }
+
+        UIElement BuildSourcePanel() {
+            var sp = new StackPanel();
+            sp.Children.Add(Sec("Standard Segnale"));
+            CbSignal = new ComboBox();
+            CbSignal.Items.Add("SDR · Rec.709 (8 bit)");
+            CbSignal.Items.Add("HDR10 · PQ ST.2084 / BT.2020 (10 bit)");
+            CbSignal.SelectedIndex = 0;
+            CbSignal.SelectionChanged += (s, e) => {
+                if (suppressingEvents) return;
+                bool hdr = CbSignal.SelectedIndex == 1;
+                if (cfg.Hdr != hdr) { cfg.Hdr = hdr; if (OnSetupChanged != null) OnSetupChanged(); }
+            };
+            sp.Children.Add(CbSignal);
+
+            sp.Children.Add(Sec("Uscita HDMI (DirectX 11)"));
+            var dRow = new DockPanel();
+            var bRef = new Button { Content = "↻", Margin = new Thickness(6, 0, 0, 0), ToolTip = "Aggiorna schermi" };
+            bRef.Click += (s, e) => { if (OnRefreshDisplays != null) OnRefreshDisplays(); };
+            DockPanel.SetDock(bRef, Dock.Right);
+            dRow.Children.Add(bRef);
+            CbDisplay = new ComboBox();
+            CbDisplay.SelectionChanged += (s, e) => {
+                if (suppressingEvents) return;
+                var it = CbDisplay.SelectedItem as ComboBoxItem;
+                if (it != null && it.Tag is string) cfg.Panel = (string)it.Tag;
+            };
+            dRow.Children.Add(CbDisplay);
+            sp.Children.Add(dRow);
+
+            sp.Children.Add(Lbl("Range Livelli Buffer"));
+            CbRange = new ComboBox();
+            CbRange.Items.Add("RGB Full (0–255 / 0–1023)");
+            CbRange.Items.Add("RGB Limited Passthrough (16–235 / 64–940)");
+            CbRange.Items.Add("RGB Limited DXGI Studio");
+            CbRange.SelectedIndex = 0;
+            CbRange.SelectionChanged += (s, e) => {
+                if (suppressingEvents) return;
+                cfg.Limited = CbRange.SelectedIndex != 0;
+                cfg.LimitedPassthrough = CbRange.SelectedIndex == 1;
+                if (OnSetupChanged != null) OnSetupChanged();
+            };
+            sp.Children.Add(CbRange);
+
+            var g = TwoCol();
+            TbArea = AddNum(g, 0, 0, "Finestra (%)", "10");
+            TbBg = AddNum(g, 0, 1, "Sfondo (%)", "0");
+            TbApl = AddNum(g, 1, 0, "APL (%)", "20");
+            sp.Children.Add(g);
+            ChkConstApl = new CheckBox { Content = "APL di segnale costante" };
+            sp.Children.Add(ChkConstApl);
+            var bApplySrc = new Button { Content = "Applica Sorgente", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 8, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
+            bApplySrc.Click += (s, e) => ApplyNumericFields();
+            sp.Children.Add(bApplySrc);
+
+            sp.Children.Add(Sec("Generatore Manuale RGB"));
+            var mRow = new StackPanel { Orientation = Orientation.Horizontal };
+            TbManR = new TextBox { Text = "128", Width = 54, Margin = new Thickness(0, 0, 5, 0) };
+            TbManG = new TextBox { Text = "128", Width = 54, Margin = new Thickness(0, 0, 5, 0) };
+            TbManB = new TextBox { Text = "128", Width = 54, Margin = new Thickness(0, 0, 6, 0) };
+            var bMan = new Button { Content = "Misura" };
+            bMan.Click += (s, e) => {
+                int r, gv, b;
+                if (int.TryParse(TbManR.Text, out r) && int.TryParse(TbManG.Text, out gv) && int.TryParse(TbManB.Text, out b)) {
+                    if (OnManualRgb != null) OnManualRgb(new V(r, gv, b));
+                }
+            };
+            mRow.Children.Add(TbManR); mRow.Children.Add(TbManG); mRow.Children.Add(TbManB); mRow.Children.Add(bMan);
+            sp.Children.Add(mRow);
+            return sp;
+        }
+
+        UIElement BuildDisplayPanel() {
+            var sp = new StackPanel();
+            sp.Children.Add(Sec("Samsung IP Remote (Porta 1516)"));
+            sp.Children.Add(Lbl("Indirizzo IPv4 LAN del TV"));
+            TbTvIp = new TextBox { Text = LocalPrefs.Load().TvIp, FontFamily = StudioTheme.MonoFontFamily, FontSize = 12.5 };
+            sp.Children.Add(TbTvIp);
+
+            var r1 = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 4) };
+            BtnTvVerify = new Button { Content = "Verifica", Margin = new Thickness(0, 0, 6, 0) };
+            BtnTvVerify.Click += (s, e) => { if (OnTvVerify != null) OnTvVerify(); };
+            BtnTvPair = new Button { Content = "Associa e Leggi", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 0, 6, 0) };
+            BtnTvPair.Click += (s, e) => { if (OnTvPair != null) OnTvPair(); };
+            BtnTvRead = new Button { Content = "Rileggi", IsEnabled = false };
+            BtnTvRead.Click += (s, e) => { if (OnTvRead != null) OnTvRead(); };
+            r1.Children.Add(BtnTvVerify); r1.Children.Add(BtnTvPair); r1.Children.Add(BtnTvRead);
+            sp.Children.Add(r1);
+
+            TxtTvStatus = new TextBlock { Text = "Non associato.", TextWrapping = TextWrapping.Wrap, FontSize = 12, Margin = new Thickness(0, 6, 0, 6) };
+            TxtTvStatus.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+            sp.Children.Add(TxtTvStatus);
+
+            sp.Children.Add(Sec("Griglia 20pt / CMS & Backup Integrale"));
+            BtnTvFullGrids = new Button { Content = "Leggi tutti i 20 punti WB & CMS", IsEnabled = false, Margin = new Thickness(0, 0, 0, 6), HorizontalAlignment = HorizontalAlignment.Stretch };
+            BtnTvFullGrids.Click += (s, e) => { if (OnTvReadFullGrids != null) OnTvReadFullGrids(); };
+            BtnTvBackup = new Button { Content = "Crea Backup Completo (SHA-256)", Style = (Style)Resources["PrimaryButton"], IsEnabled = false, Margin = new Thickness(0, 0, 0, 6), HorizontalAlignment = HorizontalAlignment.Stretch };
+            BtnTvBackup.Click += (s, e) => { if (OnTvBackup != null) OnTvBackup(); };
+            sp.Children.Add(BtnTvFullGrids);
+            sp.Children.Add(BtnTvBackup);
+
+            sp.Children.Add(Sec("Scrittura Verificata & Ripristino"));
+            var r2 = new WrapPanel();
+            BtnTvUnlock = new Button { Content = "Sblocca Scrittura", Style = (Style)Resources["WarnButton"], IsEnabled = false, Margin = new Thickness(0, 0, 6, 6) };
+            BtnTvUnlock.Click += (s, e) => { if (OnTvToggleUnlock != null) OnTvToggleUnlock(); };
+            BtnTvTestWrite = new Button { Content = "Test ±1 Backlight", IsEnabled = false, Margin = new Thickness(0, 0, 6, 6) };
+            BtnTvTestWrite.Click += (s, e) => { if (OnTvTestWrite != null) OnTvTestWrite(); };
+            BtnTvRestore = new Button { Content = "Ripristina Backup", Style = (Style)Resources["DangerButton"], IsEnabled = false, Margin = new Thickness(0, 0, 6, 6) };
+            BtnTvRestore.Click += (s, e) => { if (OnTvRestore != null) OnTvRestore(); };
+            r2.Children.Add(BtnTvUnlock); r2.Children.Add(BtnTvTestWrite); r2.Children.Add(BtnTvRestore);
+            sp.Children.Add(r2);
+
+            TxtTvSafety = new TextBlock { Text = "Sola lettura. Nessun valore immagine modificato durante lettura o backup.", TextWrapping = TextWrapping.Wrap, FontSize = 11.5 };
+            TxtTvSafety.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+            sp.Children.Add(TxtTvSafety);
+
+            sp.Children.Add(Sec("Audit Impostazioni Q90T"));
+            SpTvAudit = new StackPanel();
+            sp.Children.Add(SpTvAudit);
+            return sp;
+        }
+
+        UIElement BuildDdcPanel() {
+            var sp = new StackPanel();
+            TxtDdcMode = new TextBlock { Text = "Destinazione: Simulatore VirtualTv", FontWeight = FontWeights.SemiBold, FontSize = 12, Margin = new Thickness(0, 0, 0, 8) };
+            TxtDdcMode.SetResourceReference(TextBlock.ForegroundProperty, "Accent");
+            sp.Children.Add(TxtDdcMode);
+
+            SpDdcBody = new StackPanel();
+            sp.Children.Add(SpDdcBody);
+            return sp;
+        }
+
+        public void RebuildDdcControls() {
+            SpDdcBody.Children.Clear();
+            var tv = GetTvClient != null ? GetTvClient() : null;
+            bool real = tv != null && tv.IsPaired && tv.WriteUnlocked && cfg.Hardware;
+            TxtDdcMode.Text = real ? "DDC Attivo: Samsung Q90T (" + tv.Ip + ")" : "DDC Attivo: Simulatore VirtualTv";
+            var simVals = GetSimValues != null ? GetSimValues() : new int[26];
+            var tvVals = (tv != null && tv.LastSnapshot != null) ? tv.LastSnapshot.Values : new Dictionary<string, string>();
+            Func<string, int, int> tvInt = (k, def) => { string s; int v; return tvVals.TryGetValue(k, out s) && int.TryParse(s, out v) ? v : def; };
+
+            Action<string, int, int, int, Action<int>> addRow = (name, cur, min, max, onSet) => {
+                var g = new Grid { Margin = new Thickness(0, 2, 0, 4) };
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var lbl = new TextBlock { Text = name, FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center };
+                lbl.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+                var val = new TextBlock { Text = cur.ToString(CultureInfo.InvariantCulture), FontFamily = StudioTheme.MonoFontFamily, FontWeight = FontWeights.Bold, FontSize = 12, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+                var btns = new StackPanel { Orientation = Orientation.Horizontal };
+                int stateVal = cur;
+                foreach (int d in new[] { -3, -1, 1, 3 }) {
+                    int delta = d;
+                    var b = new Button { Content = delta > 0 ? "+" + delta : delta.ToString(CultureInfo.InvariantCulture), Padding = new Thickness(5, 2, 5, 2), FontSize = 11, Margin = new Thickness(1, 0, 1, 0) };
+                    b.Click += (s, e) => {
+                        int nxt = Math.Max(min, Math.Min(max, stateVal + delta));
+                        if (nxt == stateVal) return;
+                        try { onSet(nxt); stateVal = nxt; val.Text = nxt.ToString(CultureInfo.InvariantCulture); }
+                        catch (Exception ex) { MessageBox.Show(ex.GetBaseException().Message, "DDC"); }
+                    };
+                    btns.Children.Add(b);
+                }
+                Grid.SetColumn(lbl, 0); Grid.SetColumn(val, 1); Grid.SetColumn(btns, 2);
+                g.Children.Add(lbl); g.Children.Add(val); g.Children.Add(btns);
+                SpDdcBody.Children.Add(g);
+            };
+
+            SpDdcBody.Children.Add(Sec("Luminanza & EOTF"));
+            if (real) {
+                addRow("Backlight", tvInt("backlight", 25), 0, 50, v => OnDdcTvWrite("backlight", v));
+                addRow("Shadow Detail", tvInt("brightness", 0), -5, 5, v => OnDdcTvWrite("brightness", v));
+                string gk = cfg.Hdr ? "gamma.ST2084" : "gamma.BT1886";
+                addRow(cfg.Hdr ? "ST.2084" : "BT.1886", tvInt(gk, 0), -3, 3, v => OnDdcTvWrite(gk, v));
+            } else {
+                addRow("EOTF / Gamma", simVals[6], -3, 3, v => OnDdcSimWrite(6, v));
+                addRow("Shadow Detail", simVals[7], -5, 5, v => OnDdcSimWrite(7, v));
+            }
+
+            SpDdcBody.Children.Add(Sec("White Balance · 2 Punti"));
+            string[] wb2 = { "R-Gain", "G-Gain", "B-Gain", "R-Offset", "G-Offset", "B-Offset" };
+            for (int i = 0; i < 6; i++) {
+                int idx = i; string k = wb2[i];
+                if (real) addRow(k, tvInt(k, 0), -50, 50, v => OnDdcTvWrite(k, v));
+                else addRow(k, simVals[idx], -12, 12, v => OnDdcSimWrite(idx, v));
+            }
+
+            SpDdcBody.Children.Add(Sec("CMS · 6 Assi"));
+            if (CbDdcCmsAxis == null) {
+                CbDdcCmsAxis = new ComboBox();
+                foreach (string ax in new[] { "Red", "Green", "Blue", "Cyan", "Magenta", "Yellow" }) CbDdcCmsAxis.Items.Add(ax);
+                CbDdcCmsAxis.SelectedIndex = 0;
+                CbDdcCmsAxis.SelectionChanged += (s, e) => RebuildDdcControls();
+            }
+            if (CbDdcCmsAxis.Parent != null) ((Panel)CbDdcCmsAxis.Parent).Children.Remove(CbDdcCmsAxis);
+            SpDdcBody.Children.Add(CbDdcCmsAxis);
+            int axIdx = Math.Max(0, CbDdcCmsAxis.SelectedIndex);
+            string[] cmsCh = { "Red", "Green", "Blue" };
+            for (int c = 0; c < 3; c++) {
+                int ch = c; int sIdx = 8 + axIdx * 3 + ch;
+                if (real) addRow("CMS " + cmsCh[ch], tvInt("colorSpace." + cmsCh[ch], 50), 0, 100, v => OnDdcTvWrite("colorSpace." + cmsCh[ch], v));
+                else addRow("CMS " + cmsCh[ch], simVals[sIdx], -12, 12, v => OnDdcSimWrite(sIdx, v));
+            }
+        }
+
+        UIElement BuildTargetsPanel() {
+            var sp = new StackPanel();
+            sp.Children.Add(Sec("Target SDR & Gamma"));
+            CbGamma = new ComboBox();
+            CbGamma.Items.Add("BT.1886 (Riferimento TV)");
+            CbGamma.Items.Add("Gamma 2.4 (Stanza buia)");
+            CbGamma.Items.Add("Gamma 2.2 (Stanza luminosa)");
+            CbGamma.SelectedIndex = 0;
+            sp.Children.Add(CbGamma);
+
+            var g1 = TwoCol();
+            TbWhite = AddNum(g1, 0, 0, "Bianco SDR (nit)", "100");
+            TbBlack = AddNum(g1, 0, 1, "Nero BT.1886", "0.01");
+            sp.Children.Add(g1);
+
+            ChkRelativeSdr = new CheckBox { Content = "SDR Relative Y (ancora W/B reali)", IsChecked = true, Margin = new Thickness(0, 2, 0, 3), ToolTip = "Scala BT.1886 e ΔE2000 al bianco 100% e nero 0% misurati sul TV (come HCFR). In HDR10 il PQ è sempre Absolute Y." };
+            ChkRelativeSdr.Checked += (s, e) => { if (!suppressingEvents) { cfg.RelativeSdr = true; UpdateAnchorLabel(); if (OnSetupChanged != null) OnSetupChanged(); } };
+            ChkRelativeSdr.Unchecked += (s, e) => { if (!suppressingEvents) { cfg.RelativeSdr = false; UpdateAnchorLabel(); if (OnSetupChanged != null) OnSetupChanged(); } };
+            sp.Children.Add(ChkRelativeSdr);
+
+            TxtSdrAnchor = new TextBlock { Text = "Ancoraggio W/B: automatico alla prima serie", FontSize = 10.8, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 4) };
+            TxtSdrAnchor.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+            sp.Children.Add(TxtSdrAnchor);
+
+            var wbRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 4) };
+            var bAnchor = new Button { Content = "Misura W/B", Margin = new Thickness(0, 0, 6, 0), Padding = new Thickness(8, 3, 8, 3), FontSize = 11 };
+            bAnchor.Click += (s, e) => { if (OnMeasureSdrAnchor != null) OnMeasureSdrAnchor(); };
+            var bClrAnchor = new Button { Content = "Reset W/B", Padding = new Thickness(8, 3, 8, 3), FontSize = 11 };
+            bClrAnchor.Click += (s, e) => { cfg.ClearSdrAnchor(); UpdateAnchorLabel(); if (OnSetupChanged != null) OnSetupChanged(); };
+            wbRow.Children.Add(bAnchor); wbRow.Children.Add(bClrAnchor);
+            sp.Children.Add(wbRow);
+
+            sp.Children.Add(Sec("HDR10 · Bianco Diffuso & Metadati"));
+            CbHdrDiffuse = new ComboBox { Margin = new Thickness(0, 0, 0, 4) };
+            CbHdrDiffuse.Items.Add("100 nit · 50.8% PQ (Conservativo Spyder5)");
+            CbHdrDiffuse.Items.Add("203 nit · 58.0% PQ (Standard ITU-R BT.2408)");
+            CbHdrDiffuse.SelectedIndex = 0;
+            CbHdrDiffuse.SelectionChanged += (s, e) => {
+                if (suppressingEvents) return;
+                cfg.HdrDiffuseWhite = CbHdrDiffuse.SelectedIndex == 1 ? 203.0 : 100.0;
+                if (OnSetupChanged != null) OnSetupChanged();
+            };
+            sp.Children.Add(CbHdrDiffuse);
+
+            var g2 = TwoCol();
+            TbMaster = AddNum(g2, 0, 0, "Master (nit)", "1000");
+            TbCll = AddNum(g2, 0, 1, "MaxCLL", "1000");
+            TbFall = AddNum(g2, 1, 0, "MaxFALL", "400");
+            sp.Children.Add(g2);
+
+            sp.Children.Add(Sec("Acquisizione & Soglie Sonda"));
+            var g3 = TwoCol();
+            TbDelay = AddNum(g3, 0, 0, "Attesa (ms)", "1200");
+            TbRepeat = AddNum(g3, 0, 1, "Repliche", "3");
+            TbFloor = AddNum(g3, 1, 0, "Soglia bassa", "0.1");
+            TbCeiling = AddNum(g3, 1, 1, "Soglia alta", "200");
+            TbLimit = AddNum(g3, 2, 0, "Max prove Auto", "180");
+            sp.Children.Add(g3);
+
+            sp.Children.Add(Sec("Contesto & Note Sessione"));
+            var g4 = TwoCol();
+            TbInput = AddNum(g4, 0, 0, "Ingresso", "HDMI1");
+            TbMode = AddNum(g4, 0, 1, "Modalità", "Film");
+            sp.Children.Add(g4);
+            sp.Children.Add(Lbl("Note"));
+            TbNotes = new TextBox { Text = "" };
+            sp.Children.Add(TbNotes);
+
+            var bApply = new Button { Content = "Applica Target", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 10, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
+            bApply.Click += (s, e) => ApplyNumericFields();
+            sp.Children.Add(bApply);
+            return sp;
+        }
+
+        static Grid TwoCol() {
+            var g = new Grid { Margin = new Thickness(0, 4, 0, 0) };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            for (int r = 0; r < 3; r++) g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            return g;
+        }
+
+        static TextBox AddNum(Grid g, int row, int col, string label, string val) {
+            var sp = new StackPanel { Margin = new Thickness(0, 0, 0, 6) };
+            var l = new TextBlock { Text = label, FontSize = 11, Margin = new Thickness(0, 0, 0, 2) };
+            l.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+            var tb = new TextBox { Text = val };
+            sp.Children.Add(l); sp.Children.Add(tb);
+            Grid.SetRow(sp, row); Grid.SetColumn(sp, col == 0 ? 0 : 2);
+            g.Children.Add(sp);
+            return tb;
+        }
+
+        public void SyncFromSetup() {
+            suppressingEvents = true;
+            try {
+                RbSim.IsChecked = !cfg.Hardware;
+                RbHw.IsChecked = cfg.Hardware && !cfg.PatternOnly;
+                RbPattern.IsChecked = cfg.Hardware && cfg.PatternOnly;
+                ChkPersistent.IsChecked = cfg.PersistentMeter;
+                CbSignal.SelectedIndex = cfg.Hdr ? 1 : 0;
+                CbRange.SelectedIndex = !cfg.Limited ? 0 : (cfg.LimitedPassthrough ? 1 : 2);
+                CbGamma.SelectedIndex = cfg.Gamma == 0 ? 0 : (Math.Abs(cfg.Gamma - 2.4) < 0.05 ? 1 : 2);
+                TbArea.Text = cfg.Area.ToString(CultureInfo.InvariantCulture);
+                TbBg.Text = cfg.Background.ToString(CultureInfo.InvariantCulture);
+                TbApl.Text = cfg.Apl.ToString(CultureInfo.InvariantCulture);
+                ChkConstApl.IsChecked = cfg.Constant;
+                TbWhite.Text = cfg.White.ToString(CultureInfo.InvariantCulture);
+                TbBlack.Text = cfg.Black.ToString(CultureInfo.InvariantCulture);
+                ChkRelativeSdr.IsChecked = cfg.RelativeSdr;
+                CbHdrDiffuse.SelectedIndex = Math.Abs(cfg.HdrDiffuseWhite - 203.0) < 1.0 ? 1 : 0;
+                UpdateAnchorLabel();
+                TbMaster.Text = cfg.Master.ToString(CultureInfo.InvariantCulture);
+                TbCll.Text = cfg.CLL.ToString(CultureInfo.InvariantCulture);
+                TbFall.Text = cfg.Fall.ToString(CultureInfo.InvariantCulture);
+                TbDelay.Text = cfg.Delay.ToString(CultureInfo.InvariantCulture);
+                TbRepeat.Text = cfg.Repeat.ToString(CultureInfo.InvariantCulture);
+                TbFloor.Text = cfg.Floor.ToString(CultureInfo.InvariantCulture);
+                TbCeiling.Text = cfg.Ceiling.ToString(CultureInfo.InvariantCulture);
+                TbLimit.Text = cfg.Limit.ToString(CultureInfo.InvariantCulture);
+                TbInput.Text = cfg.Input;
+                TbMode.Text = cfg.Mode;
+                TbNotes.Text = cfg.Notes;
+            } finally { suppressingEvents = false; }
+        }
+
+        static double PD(string s, double f, double lo, double hi) {
+            double v;
+            return double.TryParse((s ?? "").Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out v) ? Science.Clamp(v, lo, hi) : f;
+        }
+        static int PI(string s, int f, int lo, int hi) {
+            int v;
+            return int.TryParse((s ?? "").Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out v) ? Math.Max(lo, Math.Min(hi, v)) : f;
+        }
+
+        public void UpdateAnchorLabel() {
+            if (TxtSdrAnchor == null) return;
+            if (cfg.Hdr) {
+                TxtSdrAnchor.Text = "HDR10 attivo · PQ ST.2084 sempre in Absolute Y.";
+            } else if (!cfg.RelativeSdr) {
+                TxtSdrAnchor.Text = "Modalità Absolute Y · usa Bianco/Nero fissi sopra.";
+            } else if (cfg.HasSdrAnchor) {
+                TxtSdrAnchor.Text = string.Format(CultureInfo.InvariantCulture,
+                    "Ancorato (Rel Y): W = {0:F2} nit · B = {1:F4} nit", cfg.EffectiveWhite, cfg.EffectiveBlack);
+            } else {
+                TxtSdrAnchor.Text = "Rel Y attivo · ancora W/B alla prima serie o premi Misura W/B.";
+            }
+        }
+
+        void ApplyNumericFields() {
+            cfg.Area = PI(TbArea.Text, cfg.Area, 1, 100);
+            cfg.Background = PD(TbBg.Text, cfg.Background, 0, 100);
+            cfg.Apl = PD(TbApl.Text, cfg.Apl, 1, 99);
+            cfg.Constant = ChkConstApl.IsChecked == true;
+            cfg.Gamma = CbGamma.SelectedIndex == 0 ? 0.0 : (CbGamma.SelectedIndex == 1 ? 2.4 : 2.2);
+            cfg.White = PD(TbWhite.Text, cfg.White, 40, 1000);
+            cfg.Black = PD(TbBlack.Text, cfg.Black, 0, 5);
+            cfg.RelativeSdr = ChkRelativeSdr.IsChecked == true;
+            cfg.HdrDiffuseWhite = CbHdrDiffuse.SelectedIndex == 1 ? 203.0 : 100.0;
+            UpdateAnchorLabel();
+            cfg.Master = PI(TbMaster.Text, cfg.Master, 100, 10000);
+            cfg.CLL = PI(TbCll.Text, cfg.CLL, 1, 10000);
+            cfg.Fall = PI(TbFall.Text, cfg.Fall, 1, cfg.CLL);
+            cfg.Delay = PI(TbDelay.Text, cfg.Delay, 100, 10000);
+            cfg.Repeat = PI(TbRepeat.Text, cfg.Repeat, 1, 20);
+            cfg.Floor = PD(TbFloor.Text, cfg.Floor, 0.001, 20);
+            cfg.Ceiling = PD(TbCeiling.Text, cfg.Ceiling, 10, 10000);
+            cfg.Limit = PI(TbLimit.Text, cfg.Limit, 20, 600);
+            cfg.Input = (TbInput.Text ?? "").Trim();
+            cfg.Mode = (TbMode.Text ?? "").Trim();
+            cfg.Notes = (TbNotes.Text ?? "").Trim();
+            if (OnSetupChanged != null) OnSetupChanged();
+        }
+    }
+}

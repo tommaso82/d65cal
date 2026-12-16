@@ -1,0 +1,115 @@
+// D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: GPL-3.0-or-later
+using System;
+using System.IO;
+using System.Threading;
+
+namespace D65Cal {
+    public interface IControls {
+        string Context { get; }
+        bool IsRealHardware { get; }
+        int[] Snapshot();
+        void Change(int index, int value);
+        int MinBound(int index);
+        int MaxBound(int index);
+        int Bound(int index);
+    }
+
+    public sealed class VirtualTv : IControls, IMeter {
+        public readonly Setup C;
+        public string Context { get; set; }
+        public bool IsRealHardware { get { return false; } }
+        public bool Connected = true;
+        public bool Flat = false;
+        public double Noise = 0.00045;
+        public double SensorLimit = 5000.0;
+        public double PanelWhite;
+        public double PanelBlack;
+
+        readonly Random rand = new Random(90);
+        // 0..2 Gain RGB, 3..5 Offset RGB, 6 EOTF, 7 Shadows, 8..25 CMS 6xRGB, 26..85 WB 20pt RGB
+        readonly int[] values;
+
+        public VirtualTv(Setup c) {
+            C = c;
+            Context = c.Context;
+            PanelWhite = c.White;
+            PanelBlack = c.Black;
+            values = new int[c.Multipoint ? 86 : 26];
+        }
+
+        public int MinBound(int i) { return -Bound(i); }
+        public int MaxBound(int i) { return Bound(i); }
+        public int Bound(int i) { return i == 6 ? 3 : i == 7 ? 5 : 12; }
+
+        public int[] Snapshot() {
+            if (!Connected) throw new IOException("TV simulato disconnesso");
+            return (int[])values.Clone();
+        }
+
+        public void Change(int index, int value) {
+            if (!Connected) throw new IOException("Connessione persa");
+            if (value < MinBound(index) || value > MaxBound(index)) throw new ArgumentOutOfRangeException("value");
+            values[index] = value;
+        }
+
+        public static string Label(int i) {
+            if (i == 6) return "EOTF";
+            if (i == 7) return "Ombre";
+            if (i < 3) return "Gain " + "RGB"[i];
+            if (i < 6) return "Offset " + "RGB"[i - 3];
+            if (i < 26) return "CMS " + Patterns.Six[(i - 8) / 3] + " " + "RGB"[(i - 8) % 3];
+            return "WB " + ((1 + (i - 26) / 3) * 5) + "% " + "RGB"[(i - 26) % 3];
+        }
+
+        double Normal() {
+            return (rand.NextDouble() + rand.NextDouble() + rand.NextDouble() - 1.5) * 2.0;
+        }
+
+        double PanelDecode(double v) {
+            v = Science.Clamp(v, 0.0, 1.0);
+            if (C.Hdr) return Science.Nits(v);
+            return C.Gamma == 0.0 ? Science.BT1886(v, PanelWhite, PanelBlack) : PanelWhite * Math.Pow(v, C.Gamma);
+        }
+
+        public V Read(Patch p, CancellationToken cancel) {
+            cancel.ThrowIfCancellationRequested();
+            if (!Connected) throw new IOException("Sonda simulata scollegata");
+            V sig = p.Codes.Map(C.Signal);
+            V physLinear = sig.Map(PanelDecode);
+            double s = Science.Clamp(sig.Max, 0.0, 1.0);
+            double level = C.Hdr ? Math.Min(1.0, s / 0.58) : s;
+            double[] rgb = { physLinear.X, physLinear.Y, physLinear.Z };
+            double[] bias = { 0.05, -0.012, -0.041 };
+            double[] low = { -0.02, 0.022, 0.04 };
+            Func<int, double> v = idx => Flat ? 0.0 : values[idx];
+            double gamma = (C.Hdr ? 0.09 : 0.075) + 0.035 * v(6);
+
+            for (int i = 0; i < 3; i++) {
+                double gain = bias[i] + 0.012 * v(i) + 0.001 * v((i + 1) % 3);
+                double off = low[i] + 0.012 * v(i + 3);
+                double f = level * gain + (1.0 - level) * off;
+                // Add subtle midtone ripple so 20-point WB has real residual nonlinearity to correct!
+                f += 0.018 * Math.Sin(s * Math.PI * 3.0 + i * 1.1);
+                if (values.Length > 26) {
+                    for (int j = 0; j < 20; j++) {
+                        f += 0.007 * v(26 + 3 * j + i) * Math.Max(0.0, 1.0 - Math.Abs(s * 20.0 - j - 1.0) / 1.5);
+                    }
+                }
+                if (p.Color >= 0) {
+                    int j = 8 + p.Color * 3 + i;
+                    f += 0.035 * Math.Cos(j) + 0.013 * v(j) + 0.002 * v(8 + ((j - 7) % 18));
+                }
+                double a = rgb[i] * Math.Exp(f + gamma * Math.Log(Math.Max(0.02, level)) + 0.05 * (v(7) + 1.0) * Math.Exp(-level * 7.0));
+                if (C.Hdr && a > 350.0) {
+                    double k = p.Master == 4000 ? 550.0 : 400.0;
+                    a = 350.0 + 550.0 * (1.0 - Math.Exp(-(a - 350.0) / k));
+                }
+                double zone = 1.0 - 0.001 * (p.Area - 10.0) * Math.Min(1.0, a / 400.0) + C.Signal(p.Back) * 0.012;
+                rgb[i] = Math.Max(0.0, Math.Min(a * zone, SensorLimit) * (1.0 + Noise * Normal()) + 0.00004 * Normal());
+            }
+            return C.RGB.Apply(new V(rgb[0], rgb[1], rgb[2]));
+        }
+
+        public void Dispose() { }
+    }
+}

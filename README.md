@@ -1,0 +1,86 @@
+# D65Cal
+
+**D65Cal** is an open-source, native Windows x64 desktop application for **SDR and HDR10 display metrology and calibration**, built with pure WPF (.NET Framework 4.8), DirectX 11 / DXGI 10-bit pattern generation, ArgyllCMS meter integration, and direct LAN TV control (starting with Samsung IP Remote on port 1516, verified on QE65Q90T).
+
+No browser wrapper, no local web server, no external installer dependencies — compiles directly to a single portable executable (`D65Cal.exe`) using the stock Windows `.NET Framework 4.8` compiler (`csc.exe`).
+
+---
+
+## Key Features
+
+### Metrology & Color Science (`src/Core/ColorScience.cs`)
+- **Color Spaces & Matrices (SMPTE RP-177 / D65):** Rec.709, Display P3-D65, ITU-R BT.2020 with exact D65 white point (`0.3127, 0.3290`).
+- **Transfer Functions (EOTF):**
+  - **SDR:** ITU-R **BT.1886** (default, adapting gamma 2.4 to real measured black/white), plus pure power-law `2.4` and `2.2`.
+  - **SDR Relative Y (default) & Absolute Y:** Anchors BT.1886 and `ΔE2000` to real measured 100% white and 0% black (matching HCFR's default workflow), with an optional `Absolute Y` toggle for strict fixed-luminance validation.
+  - **HDR10:** **SMPTE ST.2084 (PQ)** always evaluated in strict Absolute Y, with selectable HDR diffuse white: **`100 nit` (50.8% PQ, Spyder5-conservative)** or **`203 nit` (58.0% PQ, ITU-R BT.2408)**.
+- **Perceptual Metrics:**
+  - **CIEDE2000** (validated in unit tests against Sharma, Wu & Dalal 2005 reference pairs within `≤ 0.00006`).
+  - **ITU-R BT.2100 ICtCp** & **BT.2124 ΔE ITP** for HDR10.
+  - **McCamy CCT**, **CIE 1976 u'v'**, and **Sutherland–Hodgman Gamut Coverage %**.
+
+### Guided Desktop UI (`src/WpfUi/`)
+- **4-Zone Studio Layout (Dark & Light Themes):**
+  - Compact top hardware/workflow bar (`Meter · Source · Display · DDC · Targets`).
+  - Collapsible left workflow sidebar (10 pages: *Q90T Backup & 20pt*, *Pre-Calibration*, *Dynamic Range & Clipping*, *FALD & Stability*, *Luminance & Black Level*, *Grayscale 2pt/20pt*, *Color Gamut & CMS*, *Calibrazione Automatica*, *ColorChecker 24*, *Post-Cal & Report*).
+  - Docked collapsible right-hand inspector & live DDC control drawer (never obscures central charts).
+  - Persistent bottom measurement & live telemetry bar (`Single [Space]`, `Continuous [C]`, `Series`, `Auto`, `Stop [Esc]`).
+- **Native Vector Charts:** Full-color CIE 1931 xy / CIE 1976 u'v' chromaticity diagram with D65 zoom, RGB Balance % synchronized with ΔE bar chart, explicit Gamma / PQ EOTF tracking, 6-axis Saturation Error chart, and 24-patch diagonal-split Target vs Measured ColorChecker grid.
+- **CMS 75% Stimulus Sweep:** Dedicated 75% stimulus (`191` Full / `180` Limited) × `25/50/75/100%` saturation sweep to tune 6-axis CMS accurately without high-luminance clipping on QLED/LCD panels.
+- **Offline HTML + Vector SVG Reports:** Self-contained Pre/Post comparison reports with 4 vector SVGs, print/PDF stylesheet, and raw CSV logs.
+
+### Hardware Integration (`src/Hardware/`)
+- **DirectX 11 / DXGI Pattern Generator (`VideoDx11.cs`):** True 8-bit SDR and 10-bit HDR10 (`R10G10B10A2_UNORM`) output with SMPTE ST.2086 metadata, RGB Full / Limited Passthrough / Limited Studio range modes, multi-monitor targeting, and DPI-locked physical bounds.
+- **ArgyllCMS Meter Driver (`ArgyllMeter.cs`):** Persistent interactive `spotread.exe` session for fast continuous readings (with single-shot fallback), automatic multi-meter detection (Spyder5, i1Display Pro, ColorMunki, etc.), `.ccss` spectral correction discovery/conversion, and Spyder4/5 OEM `spyd4cal.bin` verification.
+- **Samsung IP Remote (`SamsungClient.cs` & `SamsungProtocol.cs`):**
+  - Direct TLS pairing on LAN port `1516` with explicit SHA-256 certificate verification.
+  - Read/write picture-only whitelists, Q90T picture-processing audit, and live context verification.
+  - **Full Integral SHA-256 Backup & Verified Restore:** Reads all base settings + all **20-point WB intervals (60 values)** + all **6 CMS axes (18 values)** by stepping only the menu cursor and restoring the original cursor in `finally`, never modifying calibration values during backup.
+  - **Staged Automatic Calibration (`StagedOptimizer.cs`):** Runs in reference stage order (`EOTF/Shadows → 2pt WB → 20pt WB → 6-axis CMS`) with reserved per-stage trial budgets, independent verification, and automatic rollback if error does not improve beyond probe noise.
+
+---
+
+## Requirements & Setup
+
+- **OS:** Windows 10 / 11 x64 with `.NET Framework 4.8` (built into Windows).
+- **Colorimeter / Spectrophotometer (for real hardware):** Download [ArgyllCMS](https://www.argyllcms.com/) Windows x64 binaries and place `spotread.exe` inside `argyll\bin\spotread.exe` (or in your `PATH`).
+  - *Datacolor Spyder4/5 users:* Install OEM calibration data (`spyd4cal.bin`) into `%APPDATA%\ArgyllCMS\` or `argyll\data\ArgyllCMS\`.
+  - *Spectral corrections (`.ccss`):* Place any `.ccss` file in the project root, `argyll\data\`, `%APPDATA%\ArgyllCMS\`, or `%APPDATA%\DisplayCAL\storage\`.
+- **Offline Mode:** Works out-of-the-box with no probe or TV attached via the built-in `VirtualTv` simulator.
+
+---
+
+## Build & Test
+
+No Visual Studio or NuGet packages required. Run:
+
+```cmd
+build.cmd
+```
+
+This compiles `D65Cal.exe` and `Test.exe` with zero warnings and executes the full automated metrology, hardware protocol, backup/restore, and staged calibration test suite (`620+` assertions).
+
+To regenerate offline WPF UI snapshots into `.temp\d65-*.png`:
+
+```cmd
+Test.exe --render
+```
+
+---
+
+## Roadmap
+
+- `.ccmx` matrix correction import alongside `.ccss`
+- External network pattern generators (`madTPG` / `PGenerator`)
+- Customizable black frame insertion (BFI) for OLED ABL stabilization
+- Additional TV / display DDC backends (LG, Sony, DDC/CI monitors)
+
+---
+
+## License & Attribution
+
+Copyright (C) 2026 **tommaso82**
+
+This program is free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version**.
+
+See [LICENSE](LICENSE) for the full GPL-3.0 license text. Any redistribution or derivative work must preserve copyright attribution and remain licensed under GPL-3.0.

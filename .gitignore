@@ -1,0 +1,18 @@
+# Build outputs & releases
+*.exe
+*.pdb
+*.zip
+
+# Local runtime data & test artifacts
+.temp/
+verifiche/
+sessioni/
+letture/
+archive/
+config-local.json
+
+# External binaries & user spectral files (licensed separately)
+argyll/
+*.csv
+*.ccss
+*.bin

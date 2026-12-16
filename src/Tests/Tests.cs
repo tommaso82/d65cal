@@ -1,0 +1,397 @@
+// D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: GPL-3.0-or-later
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using Fields = System.Collections.Generic.Dictionary<string, object>;
+
+namespace D65Cal {
+    public class Tests {
+        static int checks;
+
+        static void Assert(bool valid, string name) {
+            if (!valid) throw new Exception("ASSERT FALLITO: " + name);
+            checks++;
+        }
+
+        static void Near(double a, double b, double tol = 1e-6) {
+            Assert(Math.Abs(a - b) < tol, "Atteso " + b + ", trovato " + a);
+        }
+
+        static void Throws<T>(Action action) where T : Exception {
+            try { action(); } catch (T) { checks++; return; }
+            throw new Exception("Eccezione attesa non lanciata: " + typeof(T).Name);
+        }
+
+        static void ScienceTests() {
+            foreach (Matrix m in new[] { Science.R709, Science.P3, Science.R2020 }) {
+                V rgb = new V(0.2, 0.7, 0.9);
+                V xyz = m.Apply(rgb);
+                Near((m.Invert().Apply(xyz) - rgb).Norm, 0);
+                Near((xyz.XYy().ToXYZ() - xyz).Norm, 0);
+                Near((m.Apply(V.Grey(1)) - Science.D65).Norm, 0);
+                Near(Gamut.Coverage(Patterns.Axes.Take(3).Select(m.Apply), m), 100);
+            }
+            Near(Gamut.Coverage(Patterns.Axes.Take(3).Select(Science.R709.Apply), Science.R2020), 52.9, 0.2);
+            Near((Science.Lab(Science.D65 * 100, 100) - new V(100, 0, 0)).Norm, 0);
+
+            // Sharma, Wu & Dalal (2005) supplementary pairs
+            double[,] samples = {
+                {50,2.6772,-79.7751,50,0,-82.7485,2.0425},
+                {50,3.1571,-77.2803,50,0,-82.7485,2.8615},
+                {50,2.8361,-74.02,50,0,-82.7485,3.4412},
+                {50,0,0,50,-1,2,2.3669},
+                {50,2.49,-0.001,50,-2.49,0.0011,7.2195}
+            };
+            for (int i = 0; i < samples.GetLength(0); i++) {
+                var a = new V(samples[i, 0], samples[i, 1], samples[i, 2]);
+                var b = new V(samples[i, 3], samples[i, 4], samples[i, 5]);
+                Near(Science.DE00(a, b), samples[i, 6], 0.00006);
+                Near(Science.DE00(b, a), samples[i, 6], 0.00006);
+            }
+
+            Near(Science.PQ(100), 0.5080784215);
+            Near(Science.Nits(0.7518270962), 1000, 0.0001);
+            foreach (double y in new double[] { 0, 0.0001, 0.01, 1, 100, 203, 1000, 4000, 10000 }) {
+                Near(Science.Nits(Science.PQ(y)), y);
+            }
+            Near(Science.BT1886(0, 100, 0.07), 0.07);
+            Near(Science.BT1886(0.5, 100, 0), 18.946457, 0.00001);
+
+            var ic = Science.ICtCp(new V(0.45620519, 0.03081071, 0.04091952));
+            Near((ic - new V(0.0735136, 0.0047525, 0.0935159)).Norm, 0);
+            var it = Science.ICtCp(Science.From2020.Apply(new V(36, 15, 190)));
+            Near(it.X, 0.3568, 0.0001);
+            Near(it.Y * 0.5, 0.1321, 0.0001);
+            Near(it.Z, -0.1629, 0.0001);
+            Near(Science.ITP(Science.D65 * Science.Nits(0.5), Science.D65 * Science.Nits(0.6)), 72, 0.0001);
+
+            foreach (bool hdr in new[] { false, true }) {
+                foreach (bool lim in new[] { false, true }) {
+                    var c = new Setup { Hdr = hdr, Limited = lim };
+                    Near(c.Code(0), lim ? (hdr ? 64 : 16) : 0);
+                    Near(c.Code(1), lim ? (hdr ? 940 : 235) : (hdr ? 1023 : 255));
+                    for (int k = 0; k <= 100; k++) Near(c.Code(c.Signal(c.Code(k * 0.01))), c.Code(k * 0.01));
+                    for (int k = 0; k < Patterns.Names.Length; k++) {
+                        if (hdr || k != 7) Assert(Patterns.Series(c, k).Count > 0, "Serie " + k);
+                    }
+                    Near(Patterns.Series(c, 4).Count, 24);
+                    Near(c.Decode(c.Encode(16)), 16);
+                }
+            }
+
+            var apl = new Setup { Constant = true, Area = 10, Apl = 20 };
+            Near(apl.Signal(new Patch(apl, "", V.Grey(255)).Back), 1.0 / 9.0, 0.002);
+            Throws<ArgumentException>(() => new Patch(apl, "", V.Grey(255), true, -1, 100));
+            Near(Marshal.SizeOf(typeof(Metadata)), 28);
+            var md = Metadata.Make(4000, 3200, 500);
+            Near(md.Maximum, 4000); Near(md.Minimum, 50); Near(md.CLL, 3200); Near(md.FALL, 500);
+            Throws<ArgumentException>(() => Metadata.Make(1000, 400, 600));
+            Assert(Dx.Pack(new V(1, 2, 3), true) == 0xc0300801u, "R10");
+            Assert(Dx.Pack(new V(255, 1, 9), false) == 0xff0901ffu, "R8");
+
+            // 1) 75% Stimulus CMS Sweep exact video code checks (191 Full / 180 Limited)
+            var sdrFull = new Setup { Hdr = false, Limited = false };
+            var sdrLim = new Setup { Hdr = false, Limited = true };
+            V r75Full = Patterns.Colour75(sdrFull, 0, 1.0).Codes;
+            V r75Lim = Patterns.Colour75(sdrLim, 0, 1.0).Codes;
+            Assert(r75Full.X == 191 && r75Full.Y == 0 && r75Full.Z == 0, "75% stimolo Full = (191,0,0)");
+            Assert(r75Lim.X == 180 && r75Lim.Y == 16 && r75Lim.Z == 16, "75% stimolo Limited = (180,16,16)");
+            Assert(Patterns.Series(sdrFull, 12).Count == 24, "Serie 12 CMS 75% stimolo = 24 patch");
+
+            // 2) HDR10 Diffuse White ITU-R BT.2408 (203 nit) vs Spyder5 (100 nit)
+            var hdr100 = new Setup { Hdr = true, HdrDiffuseWhite = 100.0 };
+            var hdr203 = new Setup { Hdr = true, HdrDiffuseWhite = 203.0 };
+            var cc100 = Patterns.Series(hdr100, 4);
+            var cc203 = Patterns.Series(hdr203, 4);
+            Assert(cc203[18].Target.Y > cc100[18].Target.Y * 1.9, "HDR BT.2408 203 nit scala ColorChecker rispetto a 100 nit");
+
+            // 3) SDR Relative Y vs Absolute Y on a 125 nit TV (e.g. bright-room backlight) when nominal White=100 nit
+            var sdrRel = new Setup { Hdr = false, White = 100.0, Black = 0.01, RelativeSdr = true };
+            var tv125 = new VirtualTv(sdrRel) { PanelWhite = 125.0, PanelBlack = 0.015, Noise = 0.0 };
+            var engAnchor = new Engine { C = sdrRel, Meter = tv125 };
+            engAnchor.AnchorSdr(true);
+            Assert(sdrRel.HasSdrAnchor && Math.Abs(sdrRel.MeasuredWhite - 125.0) < 3.0, "Ancoraggio SDR Relative Y rileva bianco ~125 nit");
+            // On an ideal D65 125 nit panel, Relative Y gives ΔE≈0 and true BT.1886 gamma, whereas Absolute Y reports false ΔE>4.5 & distorted gamma
+            sdrRel.MeasuredWhite = 125.0; sdrRel.MeasuredBlack = 0.015;
+            V idealW125 = Science.D65 * 125.0;
+            V idealG50 = Science.D65 * Science.BT1886(0.5, 125.0, 0.015);
+            var p100Rel = Patterns.Gray(sdrRel, 100);
+            var rdRel = new Reading(sdrRel, p100Rel, new[] { idealW125, idealW125 });
+            var sdrAbs = new Setup { Hdr = false, White = 100.0, Black = 0.01, RelativeSdr = false };
+            var p100Abs = Patterns.Gray(sdrAbs, 100);
+            var rdAbs = new Reading(sdrAbs, p100Abs, new[] { idealW125, idealW125 });
+            Assert(rdRel.Delta < 0.01 && rdAbs.Delta > 4.5, "Relative Y evita falso ΔE da offset backlight rispetto ad Absolute Y");
+            var p50Rel = Patterns.Gray(sdrRel, 50);
+            var rd50Rel = new Reading(sdrRel, p50Rel, new[] { idealG50, idealG50 });
+            var p50Abs = Patterns.Gray(sdrAbs, 50);
+            var rd50Abs = new Reading(sdrAbs, p50Abs, new[] { idealG50, idealG50 });
+            Assert(rd50Rel.Gamma > 2.30 && rd50Abs.Gamma < 2.15, "Gamma SDR in Relative Y ancorata al bianco reale del TV");
+        }
+
+        static void HardwareDriverTests() {
+            Near(Argyll.Parse(" Result is XYZ: 1.1 2.2e+1 3.3, Yxy: ...").Y, 22);
+            Near(Argyll.Detect("  3 = 'usb: Datacolor Spyder5'"), 3);
+            var multi = Argyll.DetectAll("  1 = 'hid:/bus0/dev1 (X-Rite i1 DisplayPro, ColorMunki Display)'\n  2 = 'usb: Datacolor Spyder5'\n");
+            Assert(multi.Count == 2 && multi[0].Port == 1 && multi[1].IsSpyder5, "multi-meter detect");
+            Throws<IOException>(() => Argyll.Detect("No device"));
+            Throws<InvalidDataException>(() => Argyll.Parse("Saturated"));
+            Throws<InvalidDataException>(() => Argyll.Parse("Instrument needs a calibration"));
+            Throws<InvalidDataException>(() => Argyll.Parse("Result is XYZ: NaN 3 4"));
+            Throws<TimeoutException>(() => Argyll.Deadline(4000, 3000, CancellationToken.None));
+
+            Throws<ArgumentException>(() => new SamsungClient("8.8.8.8"));
+            var identity = SamsungClient.ModelInfo(@"{""device"":{""modelName"":""QE65Q90TATXZT"",""PowerState"":""on"",""serial"":""private""}}");
+            Assert(identity.Contains("QE65Q90TATXZT") && identity.Contains("acceso") && !identity.Contains("private"), "identità Samsung");
+            Assert(SamsungClient.ModelInfo("[]").Contains("non riconosciuto"), "risposta modello inattesa");
+            Assert(SamsungProtocol.IsValidWb20Interval("35%") && SamsungProtocol.IsValidWb20Interval("35") && !SamsungProtocol.IsValidWb20Interval("33%"), "WB20 interval regex");
+
+            Throws<IOException>(() => Local.PathOf(@"..\outside"));
+            var r = string.Join(",", Enumerable.Repeat("1.020000E-03", 401));
+            string spec = Spectrum.ConvertCsv(string.Join("\n", Enumerable.Repeat(r, 4)));
+            Near(Spectrum.Validate(spec).Length, 1604);
+            Throws<FormatException>(() => Spectrum.Validate(spec.Replace("CCSS", "CCMX")));
+            Throws<FormatException>(() => Spectrum.ConvertCsv("1,2\n3,4\n5,6"));
+            Spectrum.ValidateAnyCcss("CCSS\nORIGINATOR \"Test\"\nSPECTRAL_BANDS 36\nNUMBER_OF_SETS 1\nBEGIN_DATA\n1 0.1 0.2\nEND_DATA\n");
+            checks++;
+        }
+
+        static void SamsungReadWriteTests() {
+            const string tok = "session_secret_token_999";
+            var wb20Store = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
+            for (int step = 5; step <= 100; step += 5) {
+                wb20Store[step + "%"] = step == 5 ? new[] { 45, 0, -3 } : new[] { step / 10, -(step / 20), step % 7 };
+            }
+            var cmsStore = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase) {
+                { "Red", new[] { 52, 48, 50 } }, { "Green", new[] { 49, 51, 50 } }, { "Blue", new[] { 50, 50, 53 } },
+                { "Cyan", new[] { 47, 50, 51 } }, { "Magenta", new[] { 51, 49, 50 } }, { "Yellow", new[] { 50, 52, 46 } }
+            };
+            var store = new Fields {
+                { "inputSource", "HDMI1" }, { "pictureMode", "Movie" }, { "pictureSize", "16:9" },
+                { "brightness", 0 }, { "contrast", 45 }, { "sharpness", 11 }, { "color", 25 }, { "tint", 0 },
+                { "backlight", 13 }, { "localDimming", "Standard" }, { "contrastEnhancer", "Low" },
+                { "colorTone", "Warm2" }, { "gammaMode", "BT.1886" }, { "gamma.BT1886", 0 },
+                { "R-Gain", 10 }, { "G-Gain", 0 }, { "B-Gain", 0 },
+                { "R-Offset", 11 }, { "G-Offset", 10 }, { "B-Offset", 10 },
+                { "WB20PointMode", "On" }, { "WB20P.Interval", "5%" },
+                { "RGBOnlyMode", "Off" }, { "colorSpace", "Custom" }, { "colorSpace.Color", "Red" },
+                { "digitalCleanView", "Auto" }, { "filmMode", "Off" }, { "autoMotionPlus", "Off" }
+            };
+
+            Func<string, Fields, Fields> mock = (method, packet) => {
+                var p = packet.ContainsKey("params") ? packet["params"] as Fields : new Fields();
+                string curInt = Convert.ToString(store["WB20P.Interval"]);
+                string curAx = Convert.ToString(store["colorSpace.Color"]);
+                if (p != null && p.Count > 1) {
+                    foreach (var kv in p) {
+                        if (kv.Key == "AccessToken") continue;
+                        if (kv.Key == "WB20P.Red") wb20Store[curInt][0] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "WB20P.Green") wb20Store[curInt][1] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "WB20P.Blue") wb20Store[curInt][2] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "colorSpace.Red") cmsStore[curAx][0] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "colorSpace.Green") cmsStore[curAx][1] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "colorSpace.Blue") cmsStore[curAx][2] = Convert.ToInt32(kv.Value);
+                        else store[kv.Key] = kv.Value;
+                    }
+                    return new Fields { { "status", "ok" } };
+                }
+                if (method == "getTVStates") return new Fields { { "inputSource", store["inputSource"] }, { "pictureMode", store["pictureMode"] }, { "pictureSize", store["pictureSize"] } };
+                if (method == "getVideoStates") return new Fields { { "brightness", store["brightness"] }, { "contrast", store["contrast"] }, { "sharpness", store["sharpness"] }, { "color", store["color"] }, { "tint", store["tint"] } };
+                if (method == "WB2PointControl") return new Fields { { "R-Gain", store["R-Gain"] }, { "G-Gain", store["G-Gain"] }, { "B-Gain", store["B-Gain"] }, { "R-Offset", store["R-Offset"] }, { "G-Offset", store["G-Offset"] }, { "B-Offset", store["B-Offset"] } };
+                if (method == "WB20P.RedControl") return new Fields { { "WB20P.Red", wb20Store[curInt][0] } };
+                if (method == "WB20P.GreenControl") return new Fields { { "WB20P.Green", wb20Store[curInt][1] } };
+                if (method == "WB20P.BlueControl") return new Fields { { "WB20P.Blue", wb20Store[curInt][2] } };
+                if (method == "colorSpace.RedControl") return new Fields { { "colorSpace.Red", cmsStore[curAx][0] } };
+                if (method == "colorSpace.GreenControl") return new Fields { { "colorSpace.Green", cmsStore[curAx][1] } };
+                if (method == "colorSpace.BlueControl") return new Fields { { "colorSpace.Blue", cmsStore[curAx][2] } };
+                if (method == "gameModeControl") throw new UnsupportedRead(method, -32601);
+                string key = method.EndsWith("Control") ? method.Substring(0, method.Length - 7) : method;
+                return store.ContainsKey(key) ? new Fields { { key, store[key] } } : new Fields();
+            };
+
+            // Protocol guardrails
+            Throws<InvalidOperationException>(() => SamsungProtocol.ReadPacket("factoryReset", 1, tok));
+            Throws<InvalidOperationException>(() => SamsungProtocol.WritePacket("powerControl", 1, tok, new Fields { { "power", "Off" } }));
+            Throws<ArgumentOutOfRangeException>(() => SamsungProtocol.WritePacket("backlightControl", 1, tok, new Fields { { "backlight", 99 } }));
+
+            var client = new SamsungClient(mock, tok);
+            var snap = client.CaptureStructured(true, CancellationToken.None, null);
+            Assert(snap.ContextVerified && snap.Values["backlight"] == "13" && snap.Values["R-Gain"] == "10", "Samsung structured capture");
+            Assert(snap.Audit.Any(a => a.Field == "contrastEnhancer" && a.Severity == "warn"), "Audit flags contrastEnhancer=Low");
+            Assert(snap.Audit.Any(a => a.Field == "sharpness" && a.Severity == "warn"), "Audit flags sharpness=11");
+            Assert(snap.Audit.Any(a => a.Field == "digitalCleanView" && a.Severity == "warn"), "Audit flags digitalCleanView=Auto");
+            Assert(!snap.ReportText.Contains(tok), "Token mai esposto nel report");
+
+            // Full 20-point WB (60 values) + 6-axis CMS (18 values) capture & backup BEFORE unlocking calibration writes!
+            string bkpPath = Path.Combine(Local.Folder(@"verifiche\tv-test-" + Guid.NewGuid().ToString("N").Substring(0, 6)), "tv-backup-full.json");
+            var bkp = client.SaveBackup(bkpPath, CancellationToken.None);
+            Assert(bkp.Wb20Grid.Count == 20 && bkp.Wb20Grid["5%"][0] == 45 && bkp.Wb20Grid["5%"][2] == -3, "Backup integrale 20 punti WB (60 valori)");
+            Assert(bkp.CmsGrid.Count == 6 && bkp.CmsGrid["Red"][0] == 52 && bkp.CmsGrid["Yellow"][2] == 46, "Backup integrale 6 assi CMS (18 valori)");
+            Assert(Convert.ToString(store["WB20P.Interval"]) == "5%" && Convert.ToString(store["colorSpace.Color"]) == "Red", "Cursori originali WB20 e CMS ripristinati dopo backup");
+
+            // Write refused while locked
+            Throws<InvalidOperationException>(() => client.WriteVerified("backlight", 20, snap.Context, CancellationToken.None));
+
+            // Unlock -> Reversible Write Test -> Mutate Base + WB2 + WB20 + CMS -> Full Verified Restore!
+            client.SetWriteUnlocked(true);
+            var rev = client.TestReversibleWrite(CancellationToken.None);
+            Assert((bool)rev["ok"] && Convert.ToInt32(store["backlight"]) == 13, "Test scrittura reversibile backlight");
+
+            client.WriteVerified("backlight", 25, snap.Context, CancellationToken.None);
+            client.WriteVerified("R-Gain", 4, snap.Context, CancellationToken.None);
+            wb20Store["5%"][0] = 0; wb20Store["50%"][1] = 15; wb20Store["100%"][2] = -20;
+            cmsStore["Red"][0] = 10; cmsStore["Yellow"][2] = 90;
+
+            int restoredCount = client.RestoreBackup(bkpPath, CancellationToken.None, null);
+            Assert(restoredCount == 7 && Convert.ToInt32(store["backlight"]) == 13 && Convert.ToInt32(store["R-Gain"]) == 10, "Ripristino base + WB2");
+            Assert(wb20Store["5%"][0] == 45 && wb20Store["50%"][1] == -2 && wb20Store["100%"][2] == 2, "Ripristino integrale WB 20 punti");
+            Assert(cmsStore["Red"][0] == 52 && cmsStore["Yellow"][2] == 46, "Ripristino integrale CMS 6 assi");
+            Assert(Convert.ToString(store["WB20P.Interval"]) == "5%" && Convert.ToString(store["colorSpace.Color"]) == "Red", "Cursori ripristinati dopo Restore");
+
+            // SamsungTvControls real-hardware adapter: loads all real WB2, Gamma, 18 CMS and 60 WB20 values from TV
+            var tvCtrl = new SamsungTvControls(client, new Setup { Multipoint = true }, CancellationToken.None);
+            int[] tvSnap = tvCtrl.Snapshot();
+            Assert(tvSnap.Length == 86, "SamsungTvControls 86 canali in modalità 20pt");
+            Assert(tvSnap[0] == 10 && tvSnap[3] == 11 && tvSnap[6] == 0 && tvSnap[7] == 0, "SamsungTvControls init WB2/Gamma/Ombre");
+            Assert(tvSnap[8] == 52 && tvSnap[9] == 48 && tvSnap[25] == 46, "SamsungTvControls init CMS 18 valori reali");
+            Assert(tvSnap[26] == 45 && tvSnap[27] == 0 && tvSnap[28] == -3 && tvSnap[85] == 2, "SamsungTvControls init WB20 60 valori reali");
+            Assert(Convert.ToString(store["WB20P.Interval"]) == "5%" && Convert.ToString(store["colorSpace.Color"]) == "Red", "Cursori invariati dopo SamsungTvControls init");
+            tvCtrl.Change(26, 42);
+            tvCtrl.Change(8, 55);
+            Assert(wb20Store["5%"][0] == 42 && cmsStore["Red"][0] == 55, "SamsungTvControls scrittura verificata WB20 e CMS");
+            tvCtrl.Change(26, 45);
+            tvCtrl.Change(8, 52);
+            Assert(wb20Store["5%"][0] == 45 && cmsStore["Red"][0] == 52, "SamsungTvControls ripristino WB20 e CMS");
+
+            // Context drift protection
+            store["inputSource"] = "HDMI2";
+            Throws<IOException>(() => client.WriteVerified("backlight", 18, snap.Context, CancellationToken.None));
+        }
+
+        static void RunSim(bool hdr, string scenario) {
+            var c = new Setup { Hdr = hdr, Ceiling = 500, Limit = 180, Meter = "SIM", Multipoint = scenario == "multi" };
+            var tv = new VirtualTv(c);
+            if (scenario == "flat") { tv.Flat = true; c.Limit = 12; }
+            if (scenario == "noise") tv.Noise = 0.25;
+            if (scenario == "clip") { c.Ceiling = 4; tv.SensorLimit = 5; }
+            using (var report = new Report(c, "Test " + scenario)) {
+                var ct = new CancellationTokenSource();
+                var e = new Engine {
+                    C = c,
+                    Meter = tv,
+                    Stop = ct.Token,
+                    Log = report.Log,
+                    Record = (t, r) => { report.Record(t, r); if (scenario == "cancel" && t == "Prova 1") ct.Cancel(); }
+                };
+                var orig = tv.Snapshot();
+                var path = report.FileName("backup.json");
+                Action run = () => e.Auto(tv, path, scenario == "dry");
+                if (scenario == "cancel") Throws<OperationCanceledException>(run);
+                else if (scenario == "noise" || scenario == "clip") Throws<InvalidDataException>(run);
+                else run();
+
+                Assert(Backup.Load(path).Values.SequenceEqual(orig), "backup " + scenario);
+                Assert(e.Trials <= c.Limit, "limite " + scenario);
+                if (scenario == "normal" || scenario == "multi") {
+                    Console.WriteLine("  {0,-4} {1,-7} RMS {2:F4} -> {3:F4}  ({4} prove, {5} patch reads)",
+                        hdr ? "HDR" : "SDR", scenario, e.Before, e.After, e.Trials, e.PatchReads);
+                    Assert(e.After < e.Before * 0.65 && e.Accepted && !tv.Snapshot().SequenceEqual(orig), "miglioramento a stadi " + scenario);
+                } else {
+                    Assert(tv.Snapshot().SequenceEqual(orig), "rollback " + scenario);
+                }
+                report.Complete("Test " + scenario);
+            }
+        }
+
+        static void GuardsAndExposureTests() {
+            var c = new Setup { Hdr = true };
+            var tv = new VirtualTv(c);
+            var seq = Patterns.Series(c, 6);
+            Assert(tv.Read(seq.First(), CancellationToken.None).Y > tv.Read(seq.Last(), CancellationToken.None).Y, "FALD");
+            var pq = Patterns.Series(c, 1);
+            Assert(tv.Read(pq.Last(), CancellationToken.None).Y < 1000, "roll-off");
+
+            using (var r = new Report(c, "Protezioni")) {
+                var tx = new Transaction(tv, c.Context, r.FileName("backup.json"), r.Log);
+                tx.Set(0, 12);
+                Throws<ArgumentOutOfRangeException>(() => tx.Set(0, 13));
+                tx.Restore(tx.Original);
+                tv.Context = "altro"; Throws<IOException>(() => tx.Set(0, 1)); tv.Context = c.Context;
+                tv.Connected = false; Throws<IOException>(() => tx.Set(0, 2)); tv.Connected = true;
+                tv.Change(2, 1); Throws<IOException>(() => tx.Set(0, 3));
+                r.Complete("Test controlli");
+            }
+
+            int draws = 0, pauses = 0;
+            var engine = new Engine { C = c, Meter = tv, Display = p => draws++, CoolDown = () => pauses++, Record = (t, rd) => { } };
+            engine.Sample(Patterns.Series(c, 6)[0], "Test");
+            Assert(draws == 3 && pauses == 2, "pausa tra repliche luminose HDR");
+            engine.Sample(Patterns.Series(c, 9)[0], "Test");
+            Assert(draws == 4 && pauses == 2, "nessuna pausa per grigio ordinario");
+        }
+
+        static void RenderWpfPreviews() {
+            var app = new System.Windows.Application();
+            var win = new MainWindow();
+            win.RenderPreviews(Local.Folder(".temp"));
+            Console.WriteLine("Anteprime WPF salvate in .temp\\d65-*.png");
+        }
+
+        static void DataSet(string text) {
+            int count = 0;
+            foreach (string row in text.Split('\n').Where(s => s.Trim() != "")) {
+                double[] v = System.Text.RegularExpressions.Regex.Split(row.Trim(), @"\s+")
+                    .Select(x => double.Parse(x, CultureInfo.InvariantCulture)).ToArray();
+                Near(Science.DE00(new V(v[0], v[1], v[2]), new V(v[3], v[4], v[5])), v[6], 0.00006);
+                count++;
+            }
+            Assert(count == 34, "34 coppie attese");
+            Console.WriteLine("CIEDE2000 · 34 coppie OK");
+        }
+
+        [STAThread]
+        public static int Main(string[] args) {
+            Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+            try {
+                if (args.Length == 1 && args[0] == "--de00") { DataSet(Console.In.ReadToEnd()); return 0; }
+                if (args.Length == 1 && args[0] == "--csv") {
+                    string val = Spectrum.ConvertCsv(Console.In.ReadToEnd());
+                    Console.WriteLine("CCSS · " + Spectrum.Validate(val).Length + " campioni identici al CSV");
+                    return 0;
+                }
+                if (args.Length == 1 && args[0] == "--render") { RenderWpfPreviews(); return 0; }
+                Report.Archive = "verifiche";
+                ScienceTests();
+                HardwareDriverTests();
+                SamsungReadWriteTests();
+                GuardsAndExposureTests();
+                Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
+                foreach (bool hdr in new[] { false, true }) {
+                    foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {
+                        RunSim(hdr, s);
+                    }
+                }
+                // Verify HDR10 BT.2408 (203 nit) staged calibration runs cleanly without >200 nit false block
+                var hdrBt2408 = new Setup { Hdr = true, HdrDiffuseWhite = 203.0, Ceiling = 500, Limit = 120, Meter = "SIM" };
+                var tv2408 = new VirtualTv(hdrBt2408);
+                using (var rep2408 = new Report(hdrBt2408, "Test HDR BT.2408 203 nit")) {
+                    var eng2408 = new Engine { C = hdrBt2408, Meter = tv2408, Log = rep2408.Log, Record = rep2408.Record };
+                    eng2408.Auto(tv2408, rep2408.FileName("backup.json"), false);
+                    Assert(eng2408.Accepted && eng2408.After < eng2408.Before * 0.65, "HDR10 BT.2408 203 nit staged calibration");
+                    rep2408.Complete("OK");
+                }
+                Console.WriteLine("OK · " + checks + " controlli superati");
+                return 0;
+            } catch (Exception e) {
+                Console.Error.WriteLine(e);
+                return 1;
+            }
+        }
+    }
+}
