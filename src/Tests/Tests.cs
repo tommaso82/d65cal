@@ -256,11 +256,13 @@ namespace D65Cal {
                 { "digitalCleanView", "Auto" }, { "filmMode", "Off" }, { "autoMotionPlus", "Off" }
             };
 
+            int mockWrites = 0;
             Func<string, Fields, Fields> mock = (method, packet) => {
                 var p = packet.ContainsKey("params") ? packet["params"] as Fields : new Fields();
                 string curInt = Convert.ToString(store["WB20P.Interval"]);
                 string curAx = Convert.ToString(store["colorSpace.Color"]);
                 if (p != null && p.Count > 1) {
+                    mockWrites++;
                     foreach (var kv in p) {
                         if (kv.Key == "AccessToken") continue;
                         if (kv.Key == "WB20P.Red") wb20Store[curInt][0] = Convert.ToInt32(kv.Value);
@@ -300,18 +302,27 @@ namespace D65Cal {
             Assert(snap.Audit.Any(a => a.Field == "digitalCleanView" && a.Severity == "warn"), "Audit flags digitalCleanView=Auto");
             Assert(!snap.ReportText.Contains(tok), "Token mai esposto nel report");
 
-            // Full 20-point WB (60 values) + 6-axis CMS (18 values) capture & backup BEFORE unlocking calibration writes!
-            string bkpPath = Path.Combine(Local.Folder(@"verifiche\tv-test-" + Guid.NewGuid().ToString("N").Substring(0, 6)), "tv-backup-full.json");
-            var bkp = client.SaveBackup(bkpPath, CancellationToken.None);
-            Assert(bkp.Wb20Grid.Count == 20 && bkp.Wb20Grid["5%"][0] == 45 && bkp.Wb20Grid["5%"][2] == -3, "Backup integrale 20 punti WB (60 valori)");
-            Assert(bkp.CmsGrid.Count == 6 && bkp.CmsGrid["Red"][0] == 52 && bkp.CmsGrid["Yellow"][2] == 46, "Backup integrale 6 assi CMS (18 valori)");
-            Assert(Convert.ToString(store["WB20P.Interval"]) == "5%" && Convert.ToString(store["colorSpace.Color"]) == "Red", "Cursori originali WB20 e CMS ripristinati dopo backup");
+            // Strict ZERO-WRITE Read-Only mode: even when WB20=On and CMS=Custom, SaveBackup sends 0 write RPCs!
+            string testDir = Local.Folder(@"verifiche\tv-test-" + Guid.NewGuid().ToString("N").Substring(0, 6));
+            string roBkpPath = Path.Combine(testDir, "tv-backup-ro.json");
+            mockWrites = 0;
+            var roBkp = client.SaveBackup(roBkpPath, CancellationToken.None);
+            Assert(mockWrites == 0 && !roBkp.IsComplete && roBkp.Wb20Grid.Count == 1 && roBkp.CmsGrid.Count == 1,
+                "Modalità Sola Lettura garantisce 0 scritture anche con WB20=On e CMS=Custom (legge solo punto/asse attivo)");
+            Throws<InvalidOperationException>(() => client.SelectGridCursor("WB20P.Interval", "10%", snap.Context, CancellationToken.None));
+            Assert(mockWrites == 0, "SelectGridCursor bloccato in Sola Lettura (0 scritture)");
 
             // Write refused while locked
             Throws<InvalidOperationException>(() => client.WriteVerified("backlight", 20, snap.Context, CancellationToken.None));
 
-            // Unlock -> Reversible Write Test -> Mutate Base + WB2 + WB20 + CMS -> Full Verified Restore!
+            // Unlock -> Full 20-point WB (60 values) + 6-axis CMS (18 values) backup -> Reversible Write Test -> Mutate -> Full Certified Restore!
             client.SetWriteUnlocked(true);
+            string bkpPath = Path.Combine(testDir, "tv-backup-full.json");
+            var bkp = client.SaveBackup(bkpPath, CancellationToken.None);
+            Assert(bkp.IsComplete && bkp.Wb20Grid.Count == 20 && bkp.Wb20Grid["5%"][0] == 45 && bkp.Wb20Grid["5%"][2] == -3, "Backup integrale 20 punti WB (60 valori)");
+            Assert(bkp.CmsGrid.Count == 6 && bkp.CmsGrid["Red"][0] == 52 && bkp.CmsGrid["Yellow"][2] == 46, "Backup integrale 6 assi CMS (18 valori)");
+            Assert(Convert.ToString(store["WB20P.Interval"]) == "5%" && Convert.ToString(store["colorSpace.Color"]) == "Red", "Cursori originali WB20 e CMS ripristinati dopo backup");
+
             var rev = client.TestReversibleWrite(CancellationToken.None);
             Assert((bool)rev["ok"] && Convert.ToInt32(store["backlight"]) == 13, "Test scrittura reversibile backlight");
 
@@ -325,6 +336,8 @@ namespace D65Cal {
             Assert(wb20Store["5%"][0] == 45 && wb20Store["50%"][1] == -2 && wb20Store["100%"][2] == 2, "Ripristino integrale WB 20 punti");
             Assert(cmsStore["Red"][0] == 52 && cmsStore["Yellow"][2] == 46, "Ripristino integrale CMS 6 assi");
             Assert(Convert.ToString(store["WB20P.Interval"]) == "5%" && Convert.ToString(store["colorSpace.Color"]) == "Red", "Cursori ripristinati dopo Restore");
+            Assert(client.LastRestoreVerification != null && client.LastRestoreVerification.Level == RestoreCertificationLevel.FullCertified && client.LastRestoreVerification.FullCertified,
+                "Ripristino backup completo raggiunge FullCertified");
 
             // SamsungTvControls real-hardware adapter: blocks any write before verified backup, then loads all real WB2, Gamma, 18 CMS and 60 WB20 values
             var tvCtrl = new SamsungTvControls(client, new Setup { Multipoint = true }, CancellationToken.None);
@@ -558,11 +571,13 @@ namespace D65Cal {
                 { "RGBOnlyMode", "Off" }, { "colorSpace", "Auto" }, { "colorSpace.Color", "Red" },
                 { "digitalCleanView", "Off" }, { "filmMode", "Off" }, { "autoMotionPlus", "Off" }
             };
+            int mockWrites = 0;
             Func<string, Fields, Fields> mock = (method, packet) => {
                 var p = packet.ContainsKey("params") ? packet["params"] as Fields : new Fields();
                 string curInt = Convert.ToString(store["WB20P.Interval"]);
                 string curAx = Convert.ToString(store["colorSpace.Color"]);
                 if (p != null && p.Count > 1) {
+                    mockWrites++;
                     foreach (var kv in p) {
                         if (kv.Key == "AccessToken") continue;
                         if (kv.Key == "WB20P.Red") wb20Store[curInt][0] = Convert.ToInt32(kv.Value);
@@ -711,11 +726,13 @@ namespace D65Cal {
 
             bool dropNextReadbackAfterWrite = false;
             bool justWroteRGain = false;
+            int mockWrites = 0;
             Func<string, Fields, Fields> mock = (method, packet) => {
                 var p = packet.ContainsKey("params") ? packet["params"] as Fields : new Fields();
                 string curInt = Convert.ToString(store["WB20P.Interval"]);
                 string curAx = Convert.ToString(store["colorSpace.Color"]);
                 if (p != null && p.Count > 1) {
+                    mockWrites++;
                     foreach (var kv in p) {
                         if (kv.Key == "AccessToken") continue;
                         if (kv.Key == "WB20P.Red") wb20Store[curInt][0] = Convert.ToInt32(kv.Value);
@@ -1929,8 +1946,10 @@ namespace D65Cal {
                 m.OnBeforeCall = null;
                 var recTv = new SamsungClient(m.Handle, tok); recTv.SetWriteUnlocked(true);
                 recTv.RestoreBackup(crashPreProbe, CancellationToken.None, null);
-                Assert(Convert.ToString(m.Store["WB20PointMode"]) == "Off" && recTv.LastRestoreVerification.Certified,
-                       "S7 Ripristino post-crash da pre-probe riporta WB20PointMode=Off e certifica");
+                Assert(Convert.ToString(m.Store["WB20PointMode"]) == "Off" && recTv.LastRestoreVerification.Certified &&
+                       recTv.LastRestoreVerification.Level == RestoreCertificationLevel.PartialCertified && !recTv.LastRestoreVerification.FullCertified &&
+                       recTv.LastRestoreVerification.MissingFromBackup.Count > 0,
+                       "S7 Ripristino post-crash da pre-probe riporta WB20PointMode=Off e classifica PartialCertified (non integrale)");
             }
 
             // 8) Disk full / I/O error during backup -> absolute block with ZERO write RPCs sent to TV!
@@ -2080,6 +2099,256 @@ namespace D65Cal {
                     Assert(File.Exists(rep.FileName("restore-verification.json")), "S14 restore-verification.json salvato con dettagli divergenza");
                     rep.Complete("Divergenza rilevata");
                 }
+            }
+
+            // 15) P0 Network drop right AFTER TV applied WB20PointMode=On / colorSpace=Custom BEFORE HTTP response -> finally STILL deactivates!
+            {
+                // 15a: WB20 activation drop-after-write in CaptureFullWithGrids
+                var mWb = new FaultableMockQ90T();
+                var tvWb = new SamsungClient(mWb.Handle, tok); tvWb.SetWriteUnlocked(true);
+                string preWb = Path.Combine(Local.Folder(@"verifiche\s15a-" + Guid.NewGuid().ToString("N").Substring(0, 6)), "pre.json");
+                bool dropWbOnce = true;
+                mWb.OnAfterApply = (meth, p, isW) => {
+                    if (dropWbOnce && isW && meth == "WB20PointModeControl" && p.ContainsKey("WB20PointMode") && Convert.ToString(p["WB20PointMode"]) == "On") {
+                        dropWbOnce = false;
+                        throw new SocketException((int)SocketError.ConnectionReset);
+                    }
+                };
+                Throws<SocketException>(() => tvWb.CaptureFullWithGrids(true, true, preWb, CancellationToken.None, null));
+                Assert(!dropWbOnce && Convert.ToString(mWb.Store["WB20PointMode"]) == "Off",
+                       "S15a Drop rete subito dopo attivazione WB20PointMode=On: finally disattiva automaticamente WB20 -> Off");
+
+                // 15b: CMS activation drop-after-write in CaptureFullWithGrids
+                var mCms = new FaultableMockQ90T();
+                var tvCms = new SamsungClient(mCms.Handle, tok); tvCms.SetWriteUnlocked(true);
+                string preCms = Path.Combine(Local.Folder(@"verifiche\s15b-" + Guid.NewGuid().ToString("N").Substring(0, 6)), "pre.json");
+                bool dropCmsOnce = true;
+                mCms.OnAfterApply = (meth, p, isW) => {
+                    if (dropCmsOnce && isW && meth == "colorSpaceControl" && p.ContainsKey("colorSpace") && Convert.ToString(p["colorSpace"]) == "Custom") {
+                        dropCmsOnce = false;
+                        throw new SocketException((int)SocketError.ConnectionReset);
+                    }
+                };
+                Throws<SocketException>(() => tvCms.CaptureFullWithGrids(true, true, preCms, CancellationToken.None, null));
+                Assert(!dropCmsOnce && Convert.ToString(mCms.Store["colorSpace"]) == "Auto",
+                       "S15b Drop rete subito dopo attivazione colorSpace=Custom: finally riporta automaticamente colorSpace -> Auto");
+
+                // 15c: WB20 activation drop-after-write inside VerifyRestoredState
+                var mVer = new FaultableMockQ90T();
+                var tvVer = new SamsungClient(mVer.Handle, tok); tvVer.SetWriteUnlocked(true);
+                string bkpVerPath = Path.Combine(Local.Folder(@"verifiche\s15c-" + Guid.NewGuid().ToString("N").Substring(0, 6)), "full.json");
+                var fullBkp = tvVer.SaveBackup(bkpVerPath, CancellationToken.None);
+                bool dropVerOnce = true;
+                mVer.OnAfterApply = (meth, p, isW) => {
+                    if (dropVerOnce && isW && meth == "WB20PointModeControl" && p.ContainsKey("WB20PointMode") && Convert.ToString(p["WB20PointMode"]) == "On") {
+                        dropVerOnce = false;
+                        // Throw non-transient IOException after TV applied On so WriteVerifiedIdempotentWithRetry aborts immediately into finally!
+                        throw new IOException("Caduta conferma non ritentabile su attivazione WB20");
+                    }
+                };
+                var verRep = tvVer.VerifyRestoredState(fullBkp, CancellationToken.None, null, null, true);
+                Assert(!dropVerOnce && Convert.ToString(mVer.Store["WB20PointMode"]) == "Off" && verRep.Level == RestoreCertificationLevel.NotCertified,
+                       "S15c Drop durante attivazione WB20 in VerifyRestoredState: finally ripristina Off e marca NotCertified");
+            }
+
+            // 16) P0 Context drift during grid scan / restore -> finally MUST refuse selector writes onto new HDMI input!
+            {
+                // 16a: Direct SelectGridCursor refuses null/empty expectedContext
+                var mNull = new FaultableMockQ90T();
+                mNull.Store["WB20PointMode"] = "On";
+                var tvNull = new SamsungClient(mNull.Handle, tok); tvNull.SetWriteUnlocked(true);
+                mNull.WriteCount = 0;
+                Throws<InvalidOperationException>(() => tvNull.SelectGridCursor("WB20P.Interval", "10%", null, CancellationToken.None));
+                Throws<InvalidOperationException>(() => tvNull.SelectGridCursor("WB20P.Interval", "10%", "", CancellationToken.None));
+                Assert(mNull.WriteCount == 0, "S16a SelectGridCursor rifiuta contesto null/vuoto con 0 scritture");
+
+                // 16b: Context changes (HDMI1 -> HDMI2) mid-WB20 grid scan -> finally sends 0 writes to HDMI2!
+                var mCtx = new FaultableMockQ90T();
+                mCtx.Store["WB20PointMode"] = "On";
+                mCtx.Store["WB20P.Interval"] = "5%";
+                var tvCtx = new SamsungClient(mCtx.Handle, tok); tvCtx.SetWriteUnlocked(true);
+                bool switchedToHdmi2 = false;
+                int writesOnHdmi2 = 0;
+                mCtx.OnBeforeCall = (meth, p, isW) => {
+                    if (switchedToHdmi2 && isW) writesOnHdmi2++;
+                    return null;
+                };
+                mCtx.OnAfterApply = (meth, p, isW) => {
+                    if (!switchedToHdmi2 && isW && meth == "WB20P.IntervalControl" && p.ContainsKey("WB20P.Interval") && Convert.ToString(p["WB20P.Interval"]) == "15%") {
+                        switchedToHdmi2 = true;
+                        mCtx.Store["inputSource"] = "HDMI2";
+                        mCtx.Store["WB20P.Interval"] = "50%"; // Distinct selector state on HDMI2 profile!
+                    }
+                };
+                Throws<IOException>(() => tvCtx.CaptureFullWithGrids(true, false, null, CancellationToken.None, null));
+                Assert(switchedToHdmi2 && writesOnHdmi2 == 0 && Convert.ToString(mCtx.Store["WB20P.Interval"]) == "50%",
+                       "S16b Cambio ingresso HDMI1->HDMI2 durante scansione griglia: finally invia 0 scritture su HDMI2");
+
+                // 16c: Context changes mid-RestoreBackup WB20 loop -> finally sends 0 writes to HDMI2!
+                var mRes = new FaultableMockQ90T();
+                var tvRes = new SamsungClient(mRes.Handle, tok); tvRes.SetWriteUnlocked(true);
+                string resBkpPath = Path.Combine(Local.Folder(@"verifiche\s16c-" + Guid.NewGuid().ToString("N").Substring(0, 6)), "full.json");
+                tvRes.SaveBackup(resBkpPath, CancellationToken.None);
+                mRes.Wb20["15%"][0] = 33;
+                bool switchedRes = false;
+                int writesResHdmi2 = 0;
+                mRes.OnBeforeCall = (meth, p, isW) => {
+                    if (switchedRes && isW) writesResHdmi2++;
+                    return null;
+                };
+                mRes.OnAfterApply = (meth, p, isW) => {
+                    if (!switchedRes && isW && meth == "WB20P.IntervalControl" && p.ContainsKey("WB20P.Interval") && Convert.ToString(p["WB20P.Interval"]) == "15%") {
+                        switchedRes = true;
+                        mRes.Store["inputSource"] = "HDMI2";
+                        mRes.Store["WB20P.Interval"] = "60%";
+                    }
+                };
+                Throws<IOException>(() => tvRes.RestoreBackup(resBkpPath, CancellationToken.None, null));
+                Assert(switchedRes && writesResHdmi2 == 0 && Convert.ToString(mRes.Store["WB20P.Interval"]) == "60%",
+                       "S16c Cambio ingresso durante RestoreBackup: finally invia 0 scritture su HDMI2");
+            }
+
+            // 17) P1 Per-operation timeout + proportional overall rollback timeout scaling
+            {
+                Assert(SamsungClient.PerOperationTimeoutMs == 7000, "S17 Timeout per singola operazione RPC = 7000 ms");
+                int tMin = SamsungClient.ComputeRestoreTimeoutMs(0, 0, 0, false);
+                int tBase = SamsungClient.ComputeRestoreTimeoutMs(22, 0, 0, true);
+                int tCms = SamsungClient.ComputeRestoreTimeoutMs(22, 0, 6, true);
+                int tFull = SamsungClient.ComputeRestoreTimeoutMs(22, 20, 6, true);
+                Assert(tMin == SamsungClient.MinRestoreTimeoutMs && tMin >= 45000, "S17 Timeout minimo >= 45s");
+                Assert(tBase < tCms && tCms < tFull && tFull > 180000 && tFull <= SamsungClient.MaxRestoreTimeoutMs,
+                       "S17 Timeout complessivo proporzionato al numero controlli/griglie (Q90T completo > 180s)");
+            }
+
+            // 18) P1 Explicit 3-level certification: FullCertified vs PartialCertified vs NotCertified
+            {
+                var mCert = new FaultableMockQ90T();
+                var tvCert = new SamsungClient(mCert.Handle, tok); tvCert.SetWriteUnlocked(true);
+                string certDir = Local.Folder(@"verifiche\s18-" + Guid.NewGuid().ToString("N").Substring(0, 6));
+                var fullRec = tvCert.SaveBackup(Path.Combine(certDir, "full.json"), CancellationToken.None);
+
+                // 18a: FullCertified
+                var repFull = tvCert.VerifyRestoredState(fullRec, CancellationToken.None, null, null, true);
+                Assert(repFull.Level == RestoreCertificationLevel.FullCertified && repFull.LevelName == "FullCertified" &&
+                       repFull.FullCertified && repFull.Certified && repFull.MissingFromBackup.Count == 0 &&
+                       repFull.Summary.Contains("INTEGRALE CERTIFICATO"),
+                       "S18a Backup completo verificato integralmente -> FullCertified");
+
+                // 18b: PartialCertified (inactive grids skipped)
+                var repSkip = tvCert.VerifyRestoredState(fullRec, CancellationToken.None, null, null, false);
+                Assert(repSkip.Level == RestoreCertificationLevel.PartialCertified && repSkip.LevelName == "PartialCertified" &&
+                       !repSkip.FullCertified && repSkip.Certified && repSkip.MissingFromBackup.Count >= 2 &&
+                       repSkip.Summary.Contains("PARZIALE CERTIFICATO"),
+                       "S18b Verifica che salta griglie inattive -> PartialCertified (mai FullCertified)");
+
+                // 18c: PartialCertified (legacy V1 backup with subset of keys)
+                var repV1 = tvCert.VerifyRestoredState(loadedV1, CancellationToken.None, null, null, true);
+                Assert(repV1.Level == RestoreCertificationLevel.PartialCertified && !repV1.FullCertified && repV1.Certified &&
+                       repV1.MissingFromBackup.Any(x => x.Contains("WB20Grid")) && repV1.MissingFromBackup.Any(x => x.Contains("CmsGrid")),
+                       "S18c Backup V1 parziale senza griglie -> PartialCertified con MissingFromBackup esplicito");
+
+                // 18d: NotCertified (live mismatch)
+                mCert.Store["contrast"] = 41;
+                var repFail = tvCert.VerifyRestoredState(fullRec, CancellationToken.None, null, null, true);
+                Assert(repFail.Level == RestoreCertificationLevel.NotCertified && repFail.LevelName == "NotCertified" &&
+                       !repFail.FullCertified && !repFail.Certified && repFail.Mismatches.Any(x => x.Contains("contrast")) &&
+                       repFail.Summary.Contains("NON CERTIFICATO"),
+                       "S18d Divergenza live su contrast -> NotCertified");
+            }
+
+            // 19) P1 Hardened TestReversibleWrite (±1 Backlight) rollback & transient retry guarantees
+            {
+                // 19a: Drop right AFTER TV applies probe (13 -> 14) before HTTP reply -> finally restores 14 -> 13!
+                var m19a = new FaultableMockQ90T();
+                var tv19a = new SamsungClient(m19a.Handle, tok); tv19a.SetWriteUnlocked(true);
+                bool dropProbeOnce = true;
+                m19a.OnAfterApply = (meth, p, isW) => {
+                    if (dropProbeOnce && isW && meth == "backlightControl" && p.ContainsKey("backlight") && Convert.ToInt32(p["backlight"]) == 14) {
+                        dropProbeOnce = false;
+                        throw new SocketException((int)SocketError.ConnectionReset);
+                    }
+                };
+                Throws<IOException>(() => tv19a.TestReversibleWrite(CancellationToken.None));
+                Assert(!dropProbeOnce && Convert.ToInt32(m19a.Store["backlight"]) == 13,
+                       "S19a Test ±1 Backlight: drop dopo scrittura probe (13->14) ripristina automaticamente backlight=13");
+
+                // 19b: Drop BEFORE TV applies probe -> finally sees 13 already intact (0 restore writes)!
+                var m19b = new FaultableMockQ90T();
+                var tv19b = new SamsungClient(m19b.Handle, tok); tv19b.SetWriteUnlocked(true);
+                bool dropPreOnce = true;
+                m19b.OnBeforeCall = (meth, p, isW) => {
+                    if (dropPreOnce && isW && meth == "backlightControl") {
+                        dropPreOnce = false;
+                        throw new SocketException((int)SocketError.TimedOut);
+                    }
+                    return null;
+                };
+                m19b.WriteCount = 0;
+                Throws<IOException>(() => tv19b.TestReversibleWrite(CancellationToken.None));
+                Assert(!dropPreOnce && m19b.WriteCount == 0 && Convert.ToInt32(m19b.Store["backlight"]) == 13,
+                       "S19b Test ±1 Backlight: drop pre-scrittura invia 0 scritture di ripristino e conferma backlight=13");
+
+                // 19c: Transient drop AFTER restore write (14 -> 13) before reply -> idempotent retry sends 0 duplicate writes and succeeds!
+                var m19c = new FaultableMockQ90T();
+                var tv19c = new SamsungClient(m19c.Handle, tok); tv19c.SetWriteUnlocked(true);
+                bool dropRestoreOnce = true;
+                int restoreWrites = 0;
+                m19c.OnAfterApply = (meth, p, isW) => {
+                    if (isW && meth == "backlightControl" && p.ContainsKey("backlight") && Convert.ToInt32(p["backlight"]) == 13) {
+                        restoreWrites++;
+                        if (dropRestoreOnce) {
+                            dropRestoreOnce = false;
+                            throw new SocketException((int)SocketError.ConnectionAborted);
+                        }
+                    }
+                };
+                var res19c = tv19c.TestReversibleWrite(CancellationToken.None);
+                Assert((bool)res19c["ok"] && restoreWrites == 1 && Convert.ToInt32(m19c.Store["backlight"]) == 13,
+                       "S19c Test ±1 Backlight: drop transitorio post-ripristino rilegge prima di riscrivere (1 sola scrittura) e conferma OK");
+
+                // 19d: Context changes HDMI1 -> HDMI2 after probe write -> finally refuses to write onto HDMI2!
+                var m19d = new FaultableMockQ90T();
+                var tv19d = new SamsungClient(m19d.Handle, tok); tv19d.SetWriteUnlocked(true);
+                bool switched19d = false;
+                int writesAfterSwitch = 0;
+                m19d.OnBeforeCall = (meth, p, isW) => {
+                    if (switched19d && isW) writesAfterSwitch++;
+                    return null;
+                };
+                m19d.OnAfterApply = (meth, p, isW) => {
+                    if (!switched19d && !isW && meth == "backlightControl" && Convert.ToInt32(m19d.Store["backlight"]) == 14) {
+                        switched19d = true;
+                        m19d.Store["inputSource"] = "HDMI2";
+                        m19d.Store["backlight"] = 40;
+                    }
+                };
+                Throws<IOException>(() => tv19d.TestReversibleWrite(CancellationToken.None));
+                Assert(switched19d && writesAfterSwitch == 0 && Convert.ToInt32(m19d.Store["backlight"]) == 40,
+                       "S19d Test ±1 Backlight: cambio ingresso blocca scrittura di ripristino su HDMI2 (0 scritture)");
+            }
+
+            // 20) P1 Strict ZERO-WRITE Read-Only mode even when BOTH WB20=On AND CMS=Custom are already active!
+            {
+                var mRoActive = new FaultableMockQ90T();
+                mRoActive.Store["WB20PointMode"] = "On";
+                mRoActive.Store["WB20P.Interval"] = "10%";
+                mRoActive.Store["colorSpace"] = "Custom";
+                mRoActive.Store["colorSpace.Color"] = "Red";
+                var tvRoActive = new SamsungClient(mRoActive.Handle, tok); // WriteUnlocked == false!
+                mRoActive.WriteCount = 0;
+
+                var roSnap = tvRoActive.CaptureFullWithGrids(true, CancellationToken.None, null);
+                string roActPath = Path.Combine(Local.Folder(@"verifiche\s20-" + Guid.NewGuid().ToString("N").Substring(0, 6)), "ro-active.json");
+                var roActBkp = tvRoActive.SaveBackup(roActPath, CancellationToken.None);
+
+                Assert(mRoActive.WriteCount == 0, "S20 Sola lettura con WB20=On e CMS=Custom invia ESATTAMENTE 0 comandi di scrittura al TV");
+                Assert(!roSnap.FullGridsCaptured && roSnap.Wb20Grid.Count == 1 && roSnap.Wb20Grid.ContainsKey("10%") &&
+                       roSnap.CmsGrid.Count == 1 && roSnap.CmsGrid.ContainsKey("Red"),
+                       "S20 Sola lettura legge solo il singolo punto WB20 (10%) e asse CMS (Red) già attivi");
+                Assert(!roActBkp.IsComplete && roActBkp.Unreadable.ContainsKey("WB20Grid") && roActBkp.Unreadable.ContainsKey("CmsGrid"),
+                       "S20 Backup sola lettura dichiara esplicitamente in Unreadable il blocco navigazione selettori");
+                Throws<InvalidOperationException>(() => tvRoActive.SelectGridCursor("WB20P.Interval", "15%", roSnap.Context, CancellationToken.None));
+                Assert(mRoActive.WriteCount == 0, "S20 SelectGridCursor bloccato in sola lettura con 0 scritture");
             }
         }
 

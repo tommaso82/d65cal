@@ -332,7 +332,7 @@ namespace D65Cal {
             r2.Children.Add(BtnTvUnlock); r2.Children.Add(BtnTvTestWrite); r2.Children.Add(BtnTvRestore);
             sp.Children.Add(r2);
 
-            TxtTvSafety = new TextBlock { Text = "Sola lettura. Nessun valore immagine modificato durante lettura o backup.", TextWrapping = TextWrapping.Wrap, FontSize = 11.5 };
+            TxtTvSafety = new TextBlock { Text = "Sola lettura (0 scritture garantite). Sblocca Scrittura per backup integrale 20pt/CMS, test ±1 o AutoCal.", TextWrapping = TextWrapping.Wrap, FontSize = 11.5 };
             TxtTvSafety.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
             sp.Children.Add(TxtTvSafety);
 

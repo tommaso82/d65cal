@@ -30,6 +30,7 @@ namespace D65Cal {
         readonly Action<string> log;
         public readonly int[] Original;
         public bool LastRestoreCertified { get; private set; }
+        public RestoreCertificationLevel LastRestoreLevel { get; private set; }
         int[] last;
 
         public Transaction(IControls t, string expected, string file, Action<string> logger, CalibrationOptions opts = null) {
@@ -89,6 +90,7 @@ namespace D65Cal {
 
         public void Restore(int[] values) {
             LastRestoreCertified = false;
+            LastRestoreLevel = RestoreCertificationLevel.NotCertified;
             if (values == null || values.Length != last.Length ||
                 values.Where((v, i) => v < tv.MinBound(i) || v > tv.MaxBound(i)).Any()) {
                 throw new InvalidDataException("Backup incompatibile con i controlli attivi");
@@ -97,23 +99,34 @@ namespace D65Cal {
                 Check();
                 for (int i = 0; i < values.Length; i++) Set(i, values[i]);
                 Check();
+                LastRestoreLevel = RestoreCertificationLevel.FullCertified;
                 LastRestoreCertified = true;
                 return;
             }
-            // Real hardware: delegate to RestoreState which uses an independent timeout token,
+            // Real hardware: delegate to RestoreState which uses an independent proportional timeout token,
             // read-before-retry on transient network errors, and integral before/after certification!
             tv.RestoreState(values, log);
             last = (int[])tv.Snapshot().Clone();
-            LastRestoreCertified = true;
+            var real = tv as SamsungTvControls;
+            var cert = real != null ? real.LastRestoreVerification : null;
+            LastRestoreLevel = cert != null ? cert.Level : RestoreCertificationLevel.FullCertified;
+            LastRestoreCertified = LastRestoreLevel != RestoreCertificationLevel.NotCertified;
         }
 
         // Safe restore for catch blocks: uses hardware-safe fresh token and logs errors without masking root exception.
         public void TryRestoreSafe(int[] values) {
             try {
                 Restore(values);
-                if (log != null) log("Ripristino automatico dello stato TV originale completato e CERTIFICATO (0 divergenze).");
+                if (log != null) {
+                    if (LastRestoreLevel == RestoreCertificationLevel.FullCertified) {
+                        log("Ripristino automatico dello stato TV originale completato: INTEGRALE CERTIFICATO (0 divergenze).");
+                    } else if (LastRestoreLevel == RestoreCertificationLevel.PartialCertified) {
+                        log("Ripristino automatico dello stato TV originale completato: PARZIALE CERTIFICATO (solo valori disponibili nel backup).");
+                    }
+                }
             } catch (Exception ex) {
                 LastRestoreCertified = false;
+                LastRestoreLevel = RestoreCertificationLevel.NotCertified;
                 if (log != null) log("ATTENZIONE · ripristino automatico NON certificato / fallito: " + ex.Message);
             }
         }

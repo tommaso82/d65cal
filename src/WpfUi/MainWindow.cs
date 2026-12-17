@@ -565,7 +565,7 @@ namespace D65Cal {
             // Top strip: row 1 = status text (never clipped), row 2 = action buttons
             var topBarStack = new StackPanel();
             txtQ90Status = new TextBlock { Text = "Samsung TV non associato · apri Display in alto per inserire l'IP LAN e associare.", FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
-            txtQ90Progress = new TextBlock { Text = "Il Backup Completo legge tutti i 20 punti WB (60 valori) e 6 assi CMS (18 valori) sfogliando solo il cursore menu senza alterare alcun valore RGB.", FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 6) };
+            txtQ90Progress = new TextBlock { Text = "In Sola Lettura (0 scritture) legge solo i parametri e il punto/asse attivo. Con Scrittura Sbloccata il Backup Completo legge tutti i 20 punti WB (60 valori) e i 6 assi CMS (18 valori) ripristinando selettori e toggle originali.", FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 6) };
             txtQ90Progress.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
             var btns = new WrapPanel();
             var bOpenDisp = new Button { Content = "Connetti Q90T…", Margin = new Thickness(0, 0, 6, 2) };
@@ -1453,8 +1453,12 @@ namespace D65Cal {
                 }))));
                 SaveTvExtract(snap, "completo-20pt");
                 ApplyTvSnapshot(snap);
-                AddLog(string.Format("Griglia completa letta: {0} nodi WB 20pt ({1} valori), {2} assi CMS.", snap.Wb20Grid.Count, snap.Wb20Grid.Count * 3, snap.CmsGrid.Count));
-                txtQ90Progress.Text = "Lettura completa riuscita · selettore originale ripristinato.";
+                AddLog(string.Format("Lettura griglie terminata ({0}): {1} nodi WB 20pt ({2} valori), {3} assi CMS.",
+                    tvClient.WriteUnlocked ? "scrittura sbloccata" : "sola lettura · 0 scritture",
+                    snap.Wb20Grid.Count, snap.Wb20Grid.Count * 3, snap.CmsGrid.Count));
+                txtQ90Progress.Text = tvClient.WriteUnlocked
+                    ? "Lettura completa riuscita · selettore originale ripristinato."
+                    : "Sola lettura (0 scritture): letto solo il punto/asse attivo. Sblocca Scrittura per scorrere tutti i 20 punti WB e 6 assi CMS.";
             } catch (Exception ex) {
                 if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Lettura Griglia 20pt");
             } finally {
@@ -1501,7 +1505,7 @@ namespace D65Cal {
                 if (nrCnt > 0) AddLog("Non ripristinabili (sola lettura): " + string.Join(", ", b.NonRestorable.Keys.OrderBy(k => k)));
                 txtQ90Progress.Text = summary;
                 string extraMsg = "";
-                if (!b.IsComplete) extraMsg += "\n\n⚠ Nota: in modalità Sola Lettura le griglie inattive (WB20=Off o CMS≠Custom) non vengono attivate; per includerle sblocca prima la scrittura (o avvia AutoCal, che le acquisisce in automatico con la sequenza sicura a 6 passi).";
+                if (!b.IsComplete) extraMsg += "\n\n⚠ Nota: in modalità Sola Lettura (0 scritture) non viene inviato alcun comando al TV (nemmeno per spostare i selettori WB20/CMS o attivare griglie inattive). Per un backup integrale di tutti i 20 punti WB e 6 assi CMS sblocca prima la scrittura (o avvia AutoCal, che lo esegue automaticamente con la sequenza sicura a 6 passi).";
                 if (unrCnt > 0) extraMsg += "\n\nNon leggibili (" + unrCnt + "): " + string.Join(", ", b.Unreadable.Keys.OrderBy(k => k));
                 if (nrCnt > 0) extraMsg += "\nSola lettura / non ripristinabili (" + nrCnt + "): " + string.Join(", ", b.NonRestorable.Keys.OrderBy(k => k));
                 MessageBox.Show(this, summary + extraMsg + "\n\nFile: " + path, "Backup Completo Verificato", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -1520,7 +1524,7 @@ namespace D65Cal {
             if (!tvClient.WriteUnlocked) {
                 if (MessageBox.Show(this,
                     "Sbloccare la scrittura dei parametri immagine sul Samsung Q90T per questa sessione?\n\n" +
-                    "• Consigliato fare prima 'Backup Completo (SHA-256)' e poi 'Test ±1 Backlight'.\n" +
+                    "• In Sola Lettura non viene inviato alcun comando al TV (0 scritture). Dopo lo sblocco fai subito 'Backup Completo (SHA-256)' e poi 'Test ±1 Backlight'.\n" +
                     "• Ogni scrittura verifica contesto e rilettura immediata.",
                     "Sblocco Scrittura Samsung TV", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
                 tvClient.SetWriteUnlocked(true);
@@ -1529,7 +1533,7 @@ namespace D65Cal {
                 tvClient.SetWriteUnlocked(false);
                 AddLog("Scrittura Samsung TV bloccata (sola lettura).");
             }
-            drawer.TxtTvSafety.Text = tvClient.WriteUnlocked ? "SCRITTURA SBLOCCATA · contesto e readback verificati." : "Sola lettura.";
+            drawer.TxtTvSafety.Text = tvClient.WriteUnlocked ? "SCRITTURA SBLOCCATA · contesto e readback verificati." : "Sola lettura (0 scritture garantite).";
             UpdateHardwareLeds();
             if (drawer.ActiveTab == DrawerTab.Ddc) drawer.RebuildDdcControls();
         }
@@ -1538,7 +1542,7 @@ namespace D65Cal {
             if (running != null || tvClient == null) return;
             SetBusy(true, "Test reversibile backlight (±1 → rilettura → ripristino)…");
             try {
-                var res = await Task.Run(() => tvClient.TestReversibleWrite(CancellationToken.None));
+                var res = await Task.Run(() => tvClient.TestReversibleWrite(CancellationToken.None, AddLog));
                 AddLog(Convert.ToString(res["message"]));
                 MessageBox.Show(this, Convert.ToString(res["message"]), "Test Scrittura OK", MessageBoxButton.OK, MessageBoxImage.Information);
             } catch (Exception ex) { MessageBox.Show(this, ex.GetBaseException().Message, "Test Scrittura"); }
@@ -1581,9 +1585,17 @@ namespace D65Cal {
                 var cert = tvClient.LastRestoreVerification;
                 var snap = await Task.Run(() => tvClient.CaptureFullWithGrids(true, ct, null));
                 ApplyTvSnapshot(snap);
+                bool isFull = cert != null && cert.FullCertified;
                 string certMsg = cert != null ? ("\n" + cert.Summary) : "";
-                AddLog("Ripristino integrale completato (" + count + " controlli riscritti)." + (cert != null ? " " + cert.Summary : ""));
-                MessageBox.Show(this, "Ripristino completato: " + count + " valori riportati allo stato originale." + certMsg, "Ripristino Certificato", MessageBoxButton.OK, MessageBoxImage.Information);
+                if (cert != null && cert.MissingFromBackup != null && cert.MissingFromBackup.Count > 0) {
+                    certMsg += "\n\nAssenti nel backup (" + cert.MissingFromBackup.Count + "): " + string.Join(", ", cert.MissingFromBackup);
+                }
+                AddLog("Ripristino completato (" + count + " controlli riscritti)." + (cert != null ? " " + cert.Summary : ""));
+                MessageBox.Show(this,
+                    "Ripristino completato: " + count + " valori riportati allo stato originale." + certMsg,
+                    isFull ? "Ripristino Integrale Certificato" : "Ripristino Parziale Certificato",
+                    MessageBoxButton.OK,
+                    isFull ? MessageBoxImage.Information : MessageBoxImage.Warning);
             } catch (Exception ex) {
                 MessageBox.Show(this, ex.GetBaseException().Message, "Ripristino Fallito");
             } finally {
