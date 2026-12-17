@@ -160,6 +160,40 @@ namespace D65Cal {
             Throws<FormatException>(() => Spectrum.ConvertCsv("1,2\n3,4\n5,6"));
             Spectrum.ValidateAnyCcss("CCSS\nORIGINATOR \"Test\"\nSPECTRAL_BANDS 36\nNUMBER_OF_SETS 1\nBEGIN_DATA\n1 0.1 0.2\nEND_DATA\n");
             checks++;
+
+            // Signal Integrity Audit tests (GPU LUT/VCGT linearity, RGB 4:4:4 vs 4:2:0, HDR 8-bpc HDMI 2.0 check, ICC)
+            ushort[] idR = new ushort[256], idG = new ushort[256], idB = new ushort[256];
+            ushort[] id256 = new ushort[256];
+            for (int i = 0; i < 256; i++) { idR[i] = idG[i] = idB[i] = (ushort)(i * 257); id256[i] = (ushort)(i << 8); }
+            int dev;
+            Assert(SignalAudit.AnalyzeRamp(idR, idG, idB, out dev) && dev == 0, "Gamma ramp identità i*257 lineare");
+            Assert(SignalAudit.AnalyzeRamp(id256, id256, id256, out dev) && dev == 0, "Gamma ramp identità i<<8 lineare");
+            ushort[] nightB = (ushort[])idB.Clone();
+            for (int i = 0; i < 256; i++) nightB[i] = (ushort)(idB[i] * 0.72);
+            Assert(!SignalAudit.AnalyzeRamp(idR, idG, nightB, out dev) && dev > 10000, "Rilevamento Luce Notturna / VCGT non lineare");
+
+            var cleanSdr = new SignalAuditResult { ColorEncoding = 0, BitsPerChannel = 8, HdrEnabled = false, GammaRampReadable = true, GammaRampLinear = true, IccProfile = "sRGB Color Space Profile.icm" };
+            SignalAudit.Evaluate(cleanSdr, false);
+            Assert(cleanSdr.AllOk && cleanSdr.IsRgb444, "Audit SDR RGB 4:4:4 pulito = AllOk");
+
+            var bad420 = new SignalAuditResult { ColorEncoding = 3, BitsPerChannel = 8, HdrEnabled = false, GammaRampReadable = true, GammaRampLinear = true };
+            SignalAudit.Evaluate(bad420, false);
+            Assert(bad420.HasFail && bad420.Items[0].Severity == "fail", "Audit YCbCr 4:2:0 segnalato fail");
+
+            var hdr8bpc = new SignalAuditResult { ColorEncoding = 1, BitsPerChannel = 8, HdrSupported = true, HdrEnabled = true, GammaRampReadable = true, GammaRampLinear = true };
+            SignalAudit.Evaluate(hdr8bpc, true);
+            Assert(hdr8bpc.HasFail && hdr8bpc.Items[1].Detail.Contains("HDMI 2.0"), "Audit HDR attivo ma 8 bpc spiega limite HDMI 2.0");
+
+            var hdr10ok = new SignalAuditResult { ColorEncoding = 0, BitsPerChannel = 10, HdrSupported = true, HdrEnabled = true, GammaRampReadable = true, GammaRampLinear = true };
+            SignalAudit.Evaluate(hdr10ok, true);
+            Assert(hdr10ok.AllOk, "Audit HDR10 RGB 4:4:4 10 bpc = AllOk");
+
+            var customIcc = new SignalAuditResult { ColorEncoding = 0, BitsPerChannel = 8, GammaRampReadable = true, GammaRampLinear = false, GammaRampMaxDeviation = 2400, IccProfile = @"C:\Windows\System32\spool\drivers\color\MyDisplayCAL.icm" };
+            SignalAudit.Evaluate(customIcc, false);
+            Assert(customIcc.HasFail && customIcc.Items.Any(x => x.Check == "Profilo ICC" && x.Severity == "warn"), "Audit rileva VCGT fail + profilo ICC custom warn");
+
+            var liveAudit = SignalAudit.Inspect("", false);
+            Assert(liveAudit.Width > 0 && liveAudit.Items.Count == 5, "Live Windows SignalAudit.Inspect eseguito");
         }
 
         static void SamsungReadWriteTests() {

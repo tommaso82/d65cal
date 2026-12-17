@@ -94,8 +94,8 @@ namespace D65Cal {
 
         // 4-Zone Shell Controls
         ComboBox cbWorkflow;
-        TextBlock txtPageTitle, txtLivePatch, txtLiveMetrics, txtLiveDelta, txtLiveAdvice;
-        Border patchSwatch, liveDeltaBadge, sidebarContainer;
+        TextBlock txtPageTitle, txtModePill, txtLivePatch, txtLiveMetrics, txtLiveDelta, txtLiveAdvice;
+        Border patchSwatch, liveDeltaBadge, modePill, sidebarContainer;
         RgbBalanceBar liveBarR, liveBarG, liveBarB;
         RightDrawer drawer;
         Button btnMeter, btnSource, btnDisplay, btnDdc, btnTargets, btnTheme;
@@ -116,7 +116,7 @@ namespace D65Cal {
         CieChart preCie; RgbBalanceChart preRgb; GammaChart preGamma; DeltaChart preDe;
 
         // Page 2 & 3: Toolkit Dynamic Range / FALD
-        TextBlock kpiDynBlack, kpiDynWhite, kpiDynContrast;
+        TextBlock kpiDynBlack, kpiDynWhite, kpiDynContrast, txtSignalSummary;
         GammaChart dynGamma; DeltaChart dynDe;
         GammaChart faldEotf; DeltaChart faldDe;
 
@@ -172,7 +172,7 @@ namespace D65Cal {
             sim = new VirtualTv(setup);
             activePatch = Patterns.Gray(setup, 80);
 
-            Title = "D65Cal 0.4";
+            Title = "D65Cal 0.4.1";
             Width = 1420;
             Height = 880;
             MinWidth = 1080;
@@ -185,6 +185,7 @@ namespace D65Cal {
             RefreshCcssList();
             RefreshOemStatus();
             UpdateHardwareLeds();
+            RunSignalAudit(false);
             SelectPage(1);
 
             PreviewKeyDown += OnKeyShortcut;
@@ -237,9 +238,13 @@ namespace D65Cal {
             cbWorkflow.SelectionChanged += (s, e) => OnWorkflowChanged();
 
             txtPageTitle = new TextBlock { Text = "Pre-Calibration", FontWeight = FontWeights.SemiBold, FontSize = 13, VerticalAlignment = VerticalAlignment.Center };
+            modePill = new Border { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(2), Padding = new Thickness(7, 2, 7, 2), Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            txtModePill = new TextBlock { Text = "SIMULATORE OFFLINE", FontFamily = StudioTheme.MonoFontFamily, FontSize = 10, FontWeight = FontWeights.Bold };
+            modePill.Child = txtModePill;
             topLeft.Children.Add(btnToggleSide);
             topLeft.Children.Add(cbWorkflow);
             topLeft.Children.Add(txtPageTitle);
+            topLeft.Children.Add(modePill);
             DockPanel.SetDock(topLeft, Dock.Left);
             topDock.Children.Add(topLeft);
 
@@ -629,17 +634,29 @@ namespace D65Cal {
             return dock;
         }
 
-        // PAGE 2: Toolkit · Dynamic Range & Clipping
+        // PAGE 2: Toolkit · Dynamic Range, Clipping & Signal Integrity
         UIElement BuildPage2DynamicRange() {
             var dock = new DockPanel();
-            var bar = new StackPanel { Orientation = Orientation.Horizontal };
-            var bClip = new Button { Content = "Serie Clipping Nero/Bianco", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 0, 6, 0) };
+            var barWrap = new StackPanel();
+            var bar = new WrapPanel();
+            var bClip = new Button { Content = "Serie Clipping Nero/Bianco", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 0, 6, 2) };
             bClip.Click += (s, e) => RunSeriesAsync(5, "Clipping");
-            var bGray = new Button { Content = "Scala Grigi 0–100%", Margin = new Thickness(0, 0, 6, 0) };
+            var bGray = new Button { Content = "Scala Grigi 0–100%", Margin = new Thickness(0, 0, 6, 2) };
             bGray.Click += (s, e) => RunSeriesAsync(1, "DynamicRange");
-            bar.Children.Add(bClip); bar.Children.Add(bGray);
+            var bAudit = new Button { Content = "Verifica Segnale (4:4:4 / LUT / ICC)", Margin = new Thickness(0, 0, 6, 2) };
+            bAudit.Click += (s, e) => { RunSignalAudit(true); drawer.ShowTab(DrawerTab.Source); UpdateDrawerButtons(); };
+            var b444 = new Button { Content = "Pattern 4:4:4 (1px)", Margin = new Thickness(0, 0, 6, 2) };
+            b444.Click += (s, e) => RunVisualPatternAsync(true);
+            var bClipVis = new Button { Content = "Pattern Clipping (0–255)", Margin = new Thickness(0, 0, 0, 2) };
+            bClipVis.Click += (s, e) => RunVisualPatternAsync(false);
+            bar.Children.Add(bClip); bar.Children.Add(bGray); bar.Children.Add(bAudit); bar.Children.Add(b444); bar.Children.Add(bClipVis);
+            txtSignalSummary = new TextBlock { Text = "Signal Integrity: premi 'Verifica Segnale' per controllare RGB 4:4:4, LUT GPU/VCGT e ICC.", FontFamily = StudioTheme.MonoFontFamily, FontSize = 11, Margin = new Thickness(0, 5, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis };
+            txtSignalSummary.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+            barWrap.Children.Add(bar);
+            barWrap.Children.Add(txtSignalSummary);
+
             var top = new StackPanel();
-            top.Children.Add(StripBox(bar));
+            top.Children.Add(StripBox(barWrap));
             top.Children.Add(KpiStrip(
                 Tuple.Create<string, Action<TextBlock>>("Nero Misurato (nit)", v => kpiDynBlack = v),
                 Tuple.Create<string, Action<TextBlock>>("Bianco Picco (nit)", v => kpiDynWhite = v),
@@ -934,6 +951,7 @@ namespace D65Cal {
                     preReadings.Clear(); postReadings.Clear(); liveReadings.Clear(); ccReadings.Clear();
                 }
                 UpdateHardwareLeds();
+                RunSignalAudit(false);
                 RefreshAllCharts();
             };
             drawer.OnProbeMeter = ProbeMetersAsync;
@@ -951,6 +969,9 @@ namespace D65Cal {
             drawer.OnTvTestWrite = TvTestWriteAsync;
             drawer.OnTvRestore = TvRestoreLastAsync;
             drawer.OnMeasureSdrAnchor = MeasureSdrAnchorAsync;
+            drawer.OnSignalAudit = () => RunSignalAudit(true);
+            drawer.OnTestChroma444 = () => RunVisualPatternAsync(true);
+            drawer.OnTestClipping = () => RunVisualPatternAsync(false);
             drawer.OnDdcTvWrite = (k, v) => {
                 string ctx = tvClient.LastSnapshot != null ? tvClient.LastSnapshot.Context : null;
                 tvClient.WriteVerified(k, v, ctx, CancellationToken.None);
@@ -971,6 +992,7 @@ namespace D65Cal {
             activePatch = setup.Hdr ? Patterns.Gray(setup, 100) : Patterns.Gray(setup, 80);
             drawer.SyncFromSetup();
             UpdateHardwareLeds();
+            RunSignalAudit(false);
             RefreshAllCharts();
         }
 
@@ -1014,6 +1036,80 @@ namespace D65Cal {
             bool canRealAuto = setup.Hardware && !setup.PatternOnly && unlocked;
             chkAutoRealTv.IsEnabled = canRealAuto;
             if (!canRealAuto) chkAutoRealTv.IsChecked = false;
+
+            if (modePill != null && txtModePill != null) {
+                if (!setup.Hardware) {
+                    txtModePill.Text = "SIMULATORE OFFLINE";
+                    txtModePill.Foreground = StudioTheme.Accent;
+                    modePill.BorderBrush = StudioTheme.Accent;
+                    modePill.Background = StudioTheme.AccentSubtle;
+                } else if (unlocked) {
+                    txtModePill.Text = "TV REALE · SCRITTURA ATTIVA";
+                    txtModePill.Foreground = StudioTheme.Warn;
+                    modePill.BorderBrush = StudioTheme.Warn;
+                    modePill.Background = StudioTheme.BgInput;
+                } else if (setup.PatternOnly) {
+                    txtModePill.Text = "SOLO PATTERN HDMI";
+                    txtModePill.Foreground = StudioTheme.TextSecondary;
+                    modePill.BorderBrush = StudioTheme.BorderStrong;
+                    modePill.Background = StudioTheme.BgInput;
+                } else {
+                    txtModePill.Text = "HARDWARE REALE · LETTURA";
+                    txtModePill.Foreground = StudioTheme.Good;
+                    modePill.BorderBrush = StudioTheme.Good;
+                    modePill.Background = StudioTheme.BgInput;
+                }
+            }
+        }
+
+        void RunSignalAudit(bool logResult) {
+            try {
+                var res = SignalAudit.Inspect(setup.Panel, setup.Hdr);
+                drawer.ShowSignalAudit(res);
+                if (txtSignalSummary != null) {
+                    string badge = res.AllOk ? "✓ OK · " : (res.HasFail ? "✕ AVVISO CRITICO · " : "⚠ ATTENZIONE · ");
+                    txtSignalSummary.Text = badge + res.SummaryLine;
+                    txtSignalSummary.Foreground = res.AllOk ? StudioTheme.Good : (res.HasFail ? StudioTheme.Bad : StudioTheme.Warn);
+                }
+                if (logResult) AddLog("Signal Integrity · " + res.SummaryLine);
+            } catch (Exception ex) {
+                if (logResult) AddLog("Signal Integrity errore: " + ex.Message);
+            }
+        }
+
+        async void RunVisualPatternAsync(bool isChroma444) {
+            if (running != null) return;
+            var cfg = setup.Clone();
+            cfg.Hardware = true;
+            cfg.PatternOnly = true;
+            string title = isChroma444 ? "Test Chroma RGB 4:4:4 (1px)" : "Test Clipping Nero/Bianco (0–255)";
+            if (MessageBox.Show(this,
+                title + " su " + (string.IsNullOrEmpty(cfg.Panel) ? "Display selezionato" : cfg.Panel) +
+                " (" + (cfg.Hdr ? "HDR10 10-bit" : "SDR 8-bit") + ").\n\nPremi ESC oppure fai click sullo schermo per chiudere il pattern.",
+                title, MessageBoxButton.OKCancel, MessageBoxImage.Information) != MessageBoxResult.OK) return;
+
+            running = new CancellationTokenSource();
+            var ct = running.Token;
+            SetBusy(true, title + " · premi ESC o click per chiudere");
+            try {
+                await Task.Run(() => {
+                    Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+                    OpenSurface(cfg, running);
+                    Dispatcher.Invoke(() => {
+                        if (isChroma444) surface.PaintChroma444Test();
+                        else surface.PaintClippingTest();
+                    });
+                    while (!ct.IsCancellationRequested) {
+                        if (ct.WaitHandle.WaitOne(120)) break;
+                    }
+                });
+            } catch (Exception ex) {
+                if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, title);
+            } finally {
+                CloseSurface();
+                running.Dispose(); running = null;
+                SetBusy(false, title + " chiuso.");
+            }
         }
 
         void SelectPatch(Patch p) {
@@ -1887,6 +1983,7 @@ namespace D65Cal {
 
             Show();
             snap("d65-dark-grayscale-ddc", 5, DrawerTab.Ddc);
+            snap("d65-dark-source-audit", 2, DrawerTab.Source);
             snap("d65-dark-cms-cie", 6, DrawerTab.None);
             snap("d65-dark-targets", 5, DrawerTab.Targets);
             snap("d65-dark-colorchecker", 8, DrawerTab.None);

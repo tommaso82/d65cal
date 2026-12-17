@@ -30,7 +30,7 @@ No browser wrapper, no local web server, no external installer dependencies — 
 - **Offline HTML + Vector SVG Reports:** Self-contained Pre/Post comparison reports with 4 vector SVGs, print/PDF stylesheet, and raw CSV logs.
 
 ### Hardware Integration (`src/Hardware/`)
-- **DirectX 11 / DXGI Pattern Generator (`VideoDx11.cs`):** True 8-bit SDR and 10-bit HDR10 (`R10G10B10A2_UNORM`) output with SMPTE ST.2086 metadata, RGB Full / Limited Passthrough / Limited Studio range modes, multi-monitor targeting, and DPI-locked physical bounds.
+- **DirectX 11 / DXGI Pattern Generator (`VideoDx11.cs` & `SignalAudit.cs`):** True 8-bit SDR and 10-bit HDR10 (`R10G10B10A2_UNORM`) output with SMPTE ST.2086 metadata, RGB Full / Limited Passthrough / Limited Studio range modes, multi-monitor targeting, DPI-locked physical bounds, built-in **Windows Signal Integrity Check** (RGB 4:4:4 vs YCbCr, bpc, HDR/ACM, GPU LUT/VCGT linearity via `GetDeviceGammaRamp`, active ICC profile), and bit-exact 1-pixel **Chroma 4:4:4** & **Clipping (0–255)** DX11 visual patterns.
 - **ArgyllCMS Meter Driver (`ArgyllMeter.cs`):** Persistent interactive `spotread.exe` session for fast continuous readings (with single-shot fallback), automatic multi-meter detection (Spyder5, i1Display Pro, ColorMunki, etc.), `.ccss` spectral correction discovery/conversion, and Spyder4/5 OEM `spyd4cal.bin` verification.
 - **Samsung IP Remote (`SamsungClient.cs` & `SamsungProtocol.cs`):**
   - Direct TLS pairing on LAN port `1516` with explicit SHA-256 certificate verification.

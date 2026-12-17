@@ -36,6 +36,9 @@ namespace D65Cal {
         public Action OnTvTestWrite;
         public Action OnTvRestore;
         public Action OnMeasureSdrAnchor;
+        public Action OnSignalAudit;
+        public Action OnTestChroma444;
+        public Action OnTestClipping;
         public Action<string, int> OnDdcTvWrite;
         public Action<int, int> OnDdcSimWrite;
         public Func<int[]> GetSimValues;
@@ -51,7 +54,7 @@ namespace D65Cal {
         public TextBox TbFloor, TbCeiling, TbBg, TbApl, TbLimit, TbInput, TbMode, TbNotes;
         public TextBox TbManR, TbManG, TbManB;
         public Button BtnTvVerify, BtnTvPair, BtnTvRead, BtnTvFullGrids, BtnTvBackup, BtnTvUnlock, BtnTvTestWrite, BtnTvRestore;
-        public StackPanel SpTvAudit, SpDdcBody;
+        public StackPanel SpTvAudit, SpDdcBody, SpSignalAudit;
 
         readonly Setup cfg;
         bool suppressingEvents;
@@ -115,6 +118,7 @@ namespace D65Cal {
             }
             if (tab == DrawerTab.Ddc) RebuildDdcControls();
             if (tab == DrawerTab.Targets || tab == DrawerTab.Source) SyncFromSetup();
+            if (tab == DrawerTab.Source && OnSignalAudit != null) OnSignalAudit();
         }
 
         static TextBlock Sec(string text) {
@@ -242,6 +246,22 @@ namespace D65Cal {
             var bApplySrc = new Button { Content = "Applica Sorgente", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 8, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
             bApplySrc.Click += (s, e) => ApplyNumericFields();
             sp.Children.Add(bApplySrc);
+
+            sp.Children.Add(Sec("Integrità Segnale (API Windows)"));
+            var bAudit = new Button { Content = "Verifica RGB 4:4:4 / LUT / ICC", Margin = new Thickness(0, 0, 0, 6), HorizontalAlignment = HorizontalAlignment.Stretch };
+            bAudit.Click += (s, e) => { if (OnSignalAudit != null) OnSignalAudit(); };
+            sp.Children.Add(bAudit);
+
+            SpSignalAudit = new StackPanel { Margin = new Thickness(0, 0, 0, 6) };
+            sp.Children.Add(SpSignalAudit);
+
+            var visRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 4) };
+            var b444 = new Button { Content = "Test 4:4:4 (1px)", Margin = new Thickness(0, 0, 6, 0), ToolTip = "Pattern DirectX 11 bit-exact a 1 pixel per verificare RGB 4:4:4 e Nitidezza=0 (ESC o click chiude)" };
+            b444.Click += (s, e) => { if (OnTestChroma444 != null) OnTestChroma444(); };
+            var bClip = new Button { Content = "Test Clipping (0–255)", ToolTip = "Barre near-black (0..32) e near-white (224..255) per verificare Full vs Limited (ESC o click chiude)" };
+            bClip.Click += (s, e) => { if (OnTestClipping != null) OnTestClipping(); };
+            visRow.Children.Add(b444); visRow.Children.Add(bClip);
+            sp.Children.Add(visRow);
 
             sp.Children.Add(Sec("Generatore Manuale RGB"));
             var mRow = new StackPanel { Orientation = Orientation.Horizontal };
@@ -486,6 +506,26 @@ namespace D65Cal {
             Grid.SetRow(sp, row); Grid.SetColumn(sp, col == 0 ? 0 : 2);
             g.Children.Add(sp);
             return tb;
+        }
+
+        public void ShowSignalAudit(SignalAuditResult res) {
+            if (SpSignalAudit == null) return;
+            SpSignalAudit.Children.Clear();
+            if (res == null) return;
+            foreach (var item in res.Items) {
+                var box = new Border { BorderThickness = new Thickness(2, 0, 0, 0), Padding = new Thickness(7, 3, 4, 3), Margin = new Thickness(0, 0, 0, 4) };
+                box.SetResourceReference(Border.BackgroundProperty, "BgCard");
+                var col = item.Severity == "ok" ? StudioTheme.Good : (item.Severity == "fail" ? StudioTheme.Bad : StudioTheme.Warn);
+                box.BorderBrush = col;
+                var inner = new StackPanel();
+                string ico = item.Severity == "ok" ? "✓ " : (item.Severity == "fail" ? "✕ " : "⚠ ");
+                var hdr = new TextBlock { Text = ico + item.Check + ": " + item.Value, FontWeight = FontWeights.SemiBold, FontSize = 11, Foreground = col, TextWrapping = TextWrapping.Wrap };
+                var det = new TextBlock { Text = item.Detail, FontSize = 10.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 1, 0, 0) };
+                det.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+                inner.Children.Add(hdr); inner.Children.Add(det);
+                box.Child = inner;
+                SpSignalAudit.Children.Add(box);
+            }
         }
 
         public void SyncFromSetup() {

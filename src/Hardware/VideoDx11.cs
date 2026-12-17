@@ -230,9 +230,15 @@ namespace D65Cal {
                         : (d.Space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 || d.Space == DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709));
 
                 if (!outputMatches) {
-                    string reason = cfg.Hdr
-                        ? "Attivare HDR in Windows (almeno 10 bpc) sullo schermo selezionato."
-                        : "Disattivare HDR in Windows sullo schermo selezionato per misure SDR.";
+                    string reason;
+                    if (cfg.Hdr && d.Space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 && d.Bits < 10) {
+                        reason = "HDR Windows è attivo (DXGI 12), ma l'uscita HDMI è a " + d.Bits +
+                            " bpc con dithering (banda HDMI 2.0 satura a 4K 60 Hz 4:4:4). Impostare 30/24 Hz (RGB 10 bpc) oppure YCbCr 4:2:2 10 bpc.";
+                    } else if (cfg.Hdr) {
+                        reason = "Attivare HDR in Windows (almeno 10 bpc) sullo schermo selezionato (verificare 'Segnale di ingresso Plus' / HDMI UHD Color sul TV).";
+                    } else {
+                        reason = "Disattiva HDR in Windows sullo schermo selezionato per misure SDR.";
+                    }
                     throw new InvalidOperationException(Info + " · uscita incompatibile con la sessione. " + reason);
                 }
             } finally {
@@ -271,6 +277,10 @@ namespace D65Cal {
                 Buffer.BlockCopy(src, 0, pixels, y * rowBytes, rowBytes);
             }
 
+            PresentPixels();
+        }
+
+        void PresentPixels() {
             Ptr tex = Ptr.Zero;
             Guid id = new Guid(IID_ID3D11Texture2D);
             Check(Method<GetBufferDel>(chain, SLOT_SWAPCHAIN_GETBUFFER)(chain, 0, ref id, out tex));
@@ -285,6 +295,228 @@ namespace D65Cal {
             int result = Method<PresentDel>(chain, SLOT_SWAPCHAIN_PRESENT)(chain, 1, 0);
             Check(result);
             if (result != 0) throw new InvalidOperationException("Pattern non visibile · DXGI " + result);
+        }
+
+        // Minimal 5x7 1-pixel bitmap font (zero ClearType/smoothing — exact physical pixels for 4:4:4 & 1:1 tests!)
+        static readonly Dictionary<char, byte[]> Font5x7 = new Dictionary<char, byte[]> {
+            { '0', new byte[] { 0x0E,0x11,0x13,0x15,0x19,0x11,0x0E } },
+            { '1', new byte[] { 0x04,0x0C,0x04,0x04,0x04,0x04,0x0E } },
+            { '2', new byte[] { 0x0E,0x11,0x01,0x06,0x08,0x10,0x1F } },
+            { '3', new byte[] { 0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E } },
+            { '4', new byte[] { 0x02,0x06,0x0A,0x12,0x1F,0x02,0x02 } },
+            { '5', new byte[] { 0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E } },
+            { '6', new byte[] { 0x0E,0x10,0x1E,0x11,0x11,0x11,0x0E } },
+            { '7', new byte[] { 0x1F,0x01,0x02,0x04,0x08,0x08,0x08 } },
+            { '8', new byte[] { 0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E } },
+            { '9', new byte[] { 0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C } },
+            { 'A', new byte[] { 0x0E,0x11,0x11,0x1F,0x11,0x11,0x11 } },
+            { 'B', new byte[] { 0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E } },
+            { 'C', new byte[] { 0x0E,0x11,0x10,0x10,0x10,0x11,0x0E } },
+            { 'D', new byte[] { 0x1C,0x12,0x11,0x11,0x11,0x12,0x1C } },
+            { 'E', new byte[] { 0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F } },
+            { 'F', new byte[] { 0x1F,0x10,0x10,0x1E,0x10,0x10,0x10 } },
+            { 'G', new byte[] { 0x0E,0x11,0x10,0x17,0x11,0x11,0x0F } },
+            { 'H', new byte[] { 0x11,0x11,0x11,0x1F,0x11,0x11,0x11 } },
+            { 'I', new byte[] { 0x0E,0x04,0x04,0x04,0x04,0x04,0x0E } },
+            { 'K', new byte[] { 0x11,0x12,0x14,0x18,0x14,0x12,0x11 } },
+            { 'L', new byte[] { 0x10,0x10,0x10,0x10,0x10,0x10,0x1F } },
+            { 'M', new byte[] { 0x11,0x1B,0x15,0x15,0x11,0x11,0x11 } },
+            { 'N', new byte[] { 0x11,0x19,0x15,0x13,0x11,0x11,0x11 } },
+            { 'O', new byte[] { 0x0E,0x11,0x11,0x11,0x11,0x11,0x0E } },
+            { 'P', new byte[] { 0x1E,0x11,0x11,0x1E,0x10,0x10,0x10 } },
+            { 'R', new byte[] { 0x1E,0x11,0x11,0x1E,0x14,0x12,0x11 } },
+            { 'S', new byte[] { 0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E } },
+            { 'T', new byte[] { 0x1F,0x04,0x04,0x04,0x04,0x04,0x04 } },
+            { 'U', new byte[] { 0x11,0x11,0x11,0x11,0x11,0x11,0x0E } },
+            { 'V', new byte[] { 0x11,0x11,0x11,0x11,0x11,0x0A,0x04 } },
+            { 'W', new byte[] { 0x11,0x11,0x11,0x15,0x15,0x1B,0x11 } },
+            { 'X', new byte[] { 0x11,0x11,0x0A,0x04,0x0A,0x11,0x11 } },
+            { 'Y', new byte[] { 0x11,0x11,0x0A,0x04,0x04,0x04,0x04 } },
+            { ':', new byte[] { 0x00,0x04,0x04,0x00,0x04,0x04,0x00 } },
+            { '.', new byte[] { 0x00,0x00,0x00,0x00,0x00,0x0C,0x0C } },
+            { '-', new byte[] { 0x00,0x00,0x00,0x1F,0x00,0x00,0x00 } },
+            { '=', new byte[] { 0x00,0x00,0x1F,0x00,0x1F,0x00,0x00 } },
+            { '/', new byte[] { 0x01,0x02,0x02,0x04,0x08,0x08,0x10 } },
+            { '(', new byte[] { 0x02,0x04,0x08,0x08,0x08,0x04,0x02 } },
+            { ')', new byte[] { 0x08,0x04,0x02,0x02,0x02,0x04,0x08 } },
+            { ' ', new byte[] { 0x00,0x00,0x00,0x00,0x00,0x00,0x00 } }
+        };
+
+        void FillRect(int x0, int y0, int rw, int rh, uint color) {
+            int xs = Math.Max(0, x0), ys = Math.Max(0, y0);
+            int xe = Math.Min(w, x0 + rw), ye = Math.Min(h, y0 + rh);
+            for (int y = ys; y < ye; y++) {
+                int off = y * w;
+                for (int x = xs; x < xe; x++) pixels[off + x] = color;
+            }
+        }
+
+        void DrawPixelText(string text, int x0, int y0, int scale, uint fg, uint bg) {
+            if (string.IsNullOrEmpty(text)) return;
+            int cx = x0;
+            foreach (char ch in text.ToUpperInvariant()) {
+                byte[] rows;
+                if (!Font5x7.TryGetValue(ch, out rows)) rows = Font5x7[' '];
+                for (int r = 0; r < 7; r++) {
+                    byte bits = rows[r];
+                    for (int c = 0; c < 5; c++) {
+                        uint col = ((bits & (1 << (4 - c))) != 0) ? fg : bg;
+                        if (scale == 1) {
+                            int px = cx + c, py = y0 + r;
+                            if (px >= 0 && px < w && py >= 0 && py < h) pixels[py * w + px] = col;
+                        } else {
+                            FillRect(cx + c * scale, y0 + r * scale, scale, scale, col);
+                        }
+                    }
+                    // 1px column spacing
+                    FillRect(cx + 5 * scale, y0 + r * scale, scale, scale, bg);
+                }
+                cx += 6 * scale;
+            }
+        }
+
+        // Native DX11 bit-exact 1-pixel Chroma 4:4:4 & 1:1 Pixel Mapping test pattern
+        public void DrawChroma444Test() {
+            ValidateOutput();
+            if (cfg.Hdr) {
+                var meta = Metadata.Make(cfg.Master, cfg.CLL, cfg.Fall);
+                Check(Method<SetMetaDel>(swap4, SLOT_SWAPCHAIN4_SETHDRMETADATA)(
+                    swap4, DXGI_HDR_METADATA_TYPE_HDR10, Marshal.SizeOf(typeof(Metadata)), ref meta));
+            }
+            double lo = cfg.Code(0.0);
+            double hi = cfg.Hdr ? cfg.Code(Science.PQ(100.0)) : cfg.Code(1.0);
+            double mid = Math.Round(lo + (hi - lo) * 0.12);
+            uint cBg = Pack(V.Grey(mid), cfg.Hdr);
+            uint cBlk = Pack(V.Grey(lo), cfg.Hdr);
+            uint cWht = Pack(V.Grey(hi), cfg.Hdr);
+            uint cRed = Pack(new V(hi, lo, lo), cfg.Hdr);
+            uint cGrn = Pack(new V(lo, hi, lo), cfg.Hdr);
+            uint cBlu = Pack(new V(lo, lo, hi), cfg.Hdr);
+            uint cMag = Pack(new V(hi, lo, hi), cfg.Hdr);
+            uint cCyn = Pack(new V(lo, hi, hi), cfg.Hdr);
+
+            FillRect(0, 0, w, h, cBg);
+            int pad = Math.Max(20, w / 48);
+            int topH = Math.Max(44, h / 16);
+            int cw = (w - pad * 4) / 3;
+            int ch = (h - topH - pad * 3) / 2;
+
+            DrawPixelText("D65CAL · TEST CHROMA RGB 4:4:4 E PIXEL 1:1 · PREMI ESC O CLICK PER CHIUDERE", pad, pad / 2, Math.Max(2, w / 960), cWht, cBg);
+
+            // Tile (0,0): 1px vertical Red/Blue stripes (detects 4:2:2 & 4:2:0)
+            int tx0 = pad, ty0 = topH;
+            for (int y = ty0; y < ty0 + ch; y++) {
+                int off = y * w;
+                for (int x = tx0; x < tx0 + cw; x++) pixels[off + x] = ((x & 1) == 0) ? cRed : cBlu;
+            }
+            DrawPixelText("1PX VERT R/B", tx0 + 10, ty0 + 10, 2, cWht, cBlk);
+
+            // Tile (1,0): 1px horizontal Red/Blue stripes (isolates 4:2:0)
+            int tx1 = pad * 2 + cw;
+            for (int y = ty0; y < ty0 + ch; y++) {
+                uint col = ((y & 1) == 0) ? cRed : cBlu;
+                int off = y * w;
+                for (int x = tx1; x < tx1 + cw; x++) pixels[off + x] = col;
+            }
+            DrawPixelText("1PX HORIZ R/B", tx1 + 10, ty0 + 10, 2, cWht, cBlk);
+
+            // Tile (2,0): 1px vertical Magenta/Green stripes (extreme chroma test)
+            int tx2 = pad * 3 + cw * 2;
+            for (int y = ty0; y < ty0 + ch; y++) {
+                int off = y * w;
+                for (int x = tx2; x < tx2 + cw; x++) pixels[off + x] = ((x & 1) == 0) ? cMag : cGrn;
+            }
+            DrawPixelText("1PX MAG/GRN", tx2 + 10, ty0 + 10, 2, cWht, cBlk);
+
+            // Tile (0,1): 1px Black/White Checkerboard (1:1 mapping & Sharpness=0)
+            int ty1 = topH + ch + pad;
+            for (int y = ty1; y < ty1 + ch; y++) {
+                int off = y * w;
+                for (int x = tx0; x < tx0 + cw; x++) pixels[off + x] = (((x ^ y) & 1) == 0) ? cWht : cBlk;
+            }
+            DrawPixelText("1PX CHECKER 1:1", tx0 + 10, ty1 + 10, 2, cWht, cBlk);
+
+            // Tile (1,1): True 1px-stroke & 2px-stroke Red-on-Blue & Magenta-on-Green text
+            FillRect(tx1, ty1, cw, ch / 2, cBlu);
+            FillRect(tx1, ty1 + ch / 2, cw, ch - ch / 2, cGrn);
+            DrawPixelText("RGB 4:4:4  1PX STROKES", tx1 + 16, ty1 + 24, 1, cRed, cBlu);
+            DrawPixelText("RGB 4:4:4  2PX", tx1 + 16, ty1 + 52, 2, cRed, cBlu);
+            DrawPixelText("RGB 4:4:4  3PX", tx1 + 16, ty1 + 92, 3, cRed, cBlu);
+            DrawPixelText("CHROMA 4:4:4  1PX STROKES", tx1 + 16, ty1 + ch / 2 + 24, 1, cMag, cGrn);
+            DrawPixelText("CHROMA 4:4:4  2PX", tx1 + 16, ty1 + ch / 2 + 52, 2, cMag, cGrn);
+            DrawPixelText("CHROMA 4:4:4  3PX", tx1 + 16, ty1 + ch / 2 + 92, 3, cMag, cGrn);
+
+            // Tile (2,1): Cyan-on-Red 1px text + 1px white/black lines
+            FillRect(tx2, ty1, cw, ch / 2, cRed);
+            DrawPixelText("4:4:4 CYAN ON RED 1PX", tx2 + 16, ty1 + 24, 1, cCyn, cRed);
+            DrawPixelText("4:4:4 CYAN 2PX", tx2 + 16, ty1 + 52, 2, cCyn, cRed);
+            DrawPixelText("4:4:4 CYAN 3PX", tx2 + 16, ty1 + 92, 3, cCyn, cRed);
+            FillRect(tx2, ty1 + ch / 2, cw, ch - ch / 2, cBlk);
+            DrawPixelText("NITIDEZZA = 0  SCALING OFF", tx2 + 16, ty1 + ch / 2 + 24, 2, cWht, cBlk);
+            DrawPixelText("SE 1PX E NITIDO = 4:4:4 OK", tx2 + 16, ty1 + ch / 2 + 64, 2, cWht, cBlk);
+
+            PresentPixels();
+        }
+
+        // Native DX11 bit-exact Near-Black (0..32) & Near-White (224..255) Full/Limited Clipping chart
+        public void DrawClippingTest() {
+            ValidateOutput();
+            if (cfg.Hdr) {
+                var meta = Metadata.Make(cfg.Master, cfg.CLL, cfg.Fall);
+                Check(Method<SetMetaDel>(swap4, SLOT_SWAPCHAIN4_SETHDRMETADATA)(
+                    swap4, DXGI_HDR_METADATA_TYPE_HDR10, Marshal.SizeOf(typeof(Metadata)), ref meta));
+            }
+            int mult = cfg.Hdr ? 4 : 1;
+            int maxCode = cfg.Hdr ? 1023 : 255;
+            uint cBlk = Pack(V.Grey(0), cfg.Hdr);
+            uint cWht = Pack(V.Grey(cfg.Hdr ? cfg.Code(Science.PQ(120.0)) : 255), cfg.Hdr);
+            uint cFullW = Pack(V.Grey(maxCode), cfg.Hdr);
+            uint cMark = Pack(new V(cfg.Hdr ? cfg.Code(Science.PQ(80.0)) : 220, cfg.Hdr ? cfg.Code(Science.PQ(40.0)) : 180, 0), cfg.Hdr);
+            uint cDim = Pack(V.Grey(cfg.Hdr ? cfg.Code(Science.PQ(10.0)) : 90), cfg.Hdr);
+
+            int halfH = h / 2;
+            // Top half: Near-Black (0..32 in 8-bit, 0..128 step 4 in 10-bit) on code 0 background
+            FillRect(0, 0, w, halfH, cBlk);
+            int padX = Math.Max(32, w / 24);
+            int bars = 33;
+            int barW = Math.Max(4, (w - padX * 2) / bars);
+            int barY0 = halfH / 5;
+            int barH = (halfH * 3) / 5;
+            int lblScale = Math.Max(2, w / 960);
+
+            DrawPixelText(cfg.Hdr ? "BLACK CLIP 10-BIT (0..128 · 64=LIMITED) · ESC" : "BLACK CLIP 8-BIT (0..32 · 16=LIMITED · 0=FULL) · ESC",
+                padX, Math.Max(10, barY0 / 3), lblScale, cWht, cBlk);
+
+            for (int i = 0; i < bars; i++) {
+                int code = Math.Min(maxCode, i * mult);
+                int bx = padX + i * barW;
+                FillRect(bx, barY0, Math.Max(2, barW - 2), barH, Pack(V.Grey(code), cfg.Hdr));
+                if (i == 0 || i == 1 || i == 4 || i == 8 || i == 12 || i == 16 || i == 17 || i == 20 || i == 24 || i == 32) {
+                    uint mc = (i == 16 || i == 1) ? cMark : cDim;
+                    FillRect(bx + barW / 2 - 1, barY0 + barH + 6, 2, 12, mc);
+                    DrawPixelText(code.ToString(), bx, barY0 + barH + 24, Math.Max(1, lblScale - 1), mc, cBlk);
+                }
+            }
+
+            // Bottom half: Near-White (224..255 in 8-bit, 896..1023 step 4 in 10-bit) on peak white background
+            FillRect(0, halfH, w, h - halfH, cFullW);
+            int wBarY0 = halfH + halfH / 5;
+            DrawPixelText(cfg.Hdr ? "WHITE CLIP 10-BIT (896..1023 · 940=LIMITED) · ESC" : "WHITE CLIP 8-BIT (224..255 · 235=LIMITED · 255=FULL) · ESC",
+                padX, halfH + Math.Max(10, barY0 / 3), lblScale, cBlk, cFullW);
+
+            for (int i = 0; i < 32; i++) {
+                int step8 = 224 + i;
+                int code = cfg.Hdr ? Math.Min(1023, step8 * 4 + (step8 == 255 ? 3 : 0)) : step8;
+                int bx = padX + i * barW;
+                FillRect(bx, wBarY0, Math.Max(2, barW - 2), barH, Pack(V.Grey(code), cfg.Hdr));
+                if (step8 == 224 || step8 == 230 || step8 == 234 || step8 == 235 || step8 == 236 || step8 == 240 || step8 == 248 || step8 == 254 || step8 == 255) {
+                    uint mc = (step8 == 235 || step8 == 254) ? Pack(new V(cfg.Hdr ? 500 : 180, 0, 0), cfg.Hdr) : cBlk;
+                    FillRect(bx + barW / 2 - 1, wBarY0 + barH + 6, 2, 12, mc);
+                    DrawPixelText(code.ToString(), bx, wBarY0 + barH + 24, Math.Max(1, lblScale - 1), mc, cFullW);
+                }
+            }
+
+            PresentPixels();
         }
 
         public void Dispose() {
@@ -321,6 +553,7 @@ namespace D65Cal {
             Bounds = panel.Bounds;
             KeyPreview = true;
             KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Abort(); };
+            MouseDown += (s, e) => Abort();
             FormClosing += (s, e) => { if (!finished) { e.Cancel = true; Abort(); } };
             watchdog.Tick += (s, e) => { Expired = true; Abort(); };
         }
@@ -350,6 +583,22 @@ namespace D65Cal {
             watchdog.Stop();
             dx.Draw(p);
             watchdog.Interval = p.Hot(c) ? 8000 : 120000;
+            watchdog.Start();
+        }
+
+        public void PaintChroma444Test() {
+            stop.Token.ThrowIfCancellationRequested();
+            watchdog.Stop();
+            dx.DrawChroma444Test();
+            watchdog.Interval = 300000;
+            watchdog.Start();
+        }
+
+        public void PaintClippingTest() {
+            stop.Token.ThrowIfCancellationRequested();
+            watchdog.Stop();
+            dx.DrawClippingTest();
+            watchdog.Interval = 300000;
             watchdog.Start();
         }
 
