@@ -1,0 +1,27 @@
+# D65Cal — Independent Metrological Validation Report
+
+- **Independent Oracle:** [`colour-science`](https://github.com/colour-science/colour) `0.4.7` (Python 3.13.18, zero shared code with D65Cal C#)
+- **Target Binary Verified:** `Test.exe --oracle` (same compiled `ColorScience.cs` / `Models.cs` / `Patterns.cs` used in `D65Cal.exe`)
+- **Overall Verdict:** **PASS (ALL CHECKS CERTIFIED)**
+
+| Suite di Validazione | Campioni | Scarto Massimo Misurato | Tolleranza | Esito |
+| :--- | ---: | :--- | :--- | :---: |
+| RGB → XYZ (Rec.709 / P3-D65 / BT.2020) | 10,000 | `9.74e-11` | `< 1e-6` | **PASS** |
+| XYZ → CIE L*a*b* (D65) | 10,000 | `3.21e-08` | `< 1e-4` | **PASS** |
+| CIEDE2000 (campioni casuali Lab) | 2,000 | `9.76e-10` | `< 1e-6` | **PASS** |
+| SMPTE ST.2084 PQ EOTF + Inv (1024 livelli 10-bit) | 1,024 | `0.00e+00 nit · inv 0.00e+00` | `< 1e-5 nit & < 1e-12` | **PASS** |
+| SDR EOTF (BT.1886 / γ2.2 / γ2.4 · 256×3) | 768 | `2.84e-14 nit` | `< 1e-8 nit` | **PASS** |
+| CIEDE2000 · 34 coppie Sharma, Wu & Dalal (2005) | 34 | `0.000049` | `< 0.0001` | **PASS** |
+| ITU-R BT.2100 ICtCp (PQ 0.01–4000 nit) | 500 | `1.44e-10` | `< 1e-5` | **PASS** |
+| ITU-R BT.2124 ΔE ITP | 500 | `3.28e-08` | `< 1e-3` | **PASS** |
+| Ohno (2013) CCT (4000–10000 K / 2000–20000 K) | 200 | `0.41 K (full 1.00 K)` | `< 3 K (mid)` | **PASS** |
+| Ohno (2013) Duv (CIE 1960 UCS) | 200 | `0.000000 (full 0.000002)` | `< 0.0002` | **PASS** |
+| BabelColor 24 (Bradford D50→D65 · SDR & HDR10) | 48 | `max ΔE 0.0000 (grey=0)` | `< 0.02 & grey=0` | **PASS** |
+| Saturazioni CIE xy Constant-Luminance (709/P3/2020) | 96 | `xy ±0.87% · Y ±1.11%` | `< 1.5% (quant. 8-bit)` | **PASS** |
+
+## Reproducibility
+
+```cmd
+build.cmd
+uv run --with colour-science --with scipy python validation/verify_metrology.py
+```

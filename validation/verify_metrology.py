@@ -1,0 +1,347 @@
+# D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: GPL-3.0-or-later
+"""
+Independent Mathematical & Metrological Validation Suite for D65Cal.
+
+Uses colour-science for Python (zero shared code with D65Cal C#) as an independent
+scientific oracle to cross-verify:
+  1. 10,000 deterministic RGB -> XYZ -> CIE Lab -> CIEDE2000 triplets (Rec.709, P3-D65, BT.2020)
+  2. All 1,024 10-bit SMPTE ST.2084 PQ levels (forward + round-trip)
+  3. All 256 8-bit SDR levels (ITU-R BT.1886, Gamma 2.2, Gamma 2.4)
+  4. All 34 official Sharma, Wu & Dalal (2005) CIEDE2000 test pairs
+  5. ITU-R BT.2100 ICtCp & BT.2124 Delta E ITP reference vectors
+  6. Ohno (2013) Planckian CCT & Duv across 200 chromaticity points (2000 K .. 20000 K)
+  7. All 24 BabelColor Average ColorChecker patches (Bradford D50 -> D65 -> Rec.709 & BT.2020)
+  8. All CIE 1931 xy Constant-Luminance saturation sweep targets (Rec.709, P3-D65, BT.2020)
+
+Run from repository root (after `build.cmd`):
+    uv run --with colour-science --with scipy python validation/verify_metrology.py
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import warnings
+from pathlib import Path
+
+warnings.filterwarnings("ignore")
+
+import colour
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+TEST_EXE = ROOT / "Test.exe"
+REPORT_MD = ROOT / "validation" / "METROLOGY-REPORT.md"
+
+# All 34 official Sharma, Wu & Dalal (2005) Table 1 CIEDE2000 test pairs (kL=kC=kH=1)
+SHARMA_34 = [
+    (50.0000,  2.6772, -79.7751, 50.0000,  0.0000, -82.7485,  2.0425),
+    (50.0000,  3.1571, -77.2803, 50.0000,  0.0000, -82.7485,  2.8615),
+    (50.0000,  2.8361, -74.0200, 50.0000,  0.0000, -82.7485,  3.4412),
+    (50.0000, -1.3802, -84.2814, 50.0000,  0.0000, -82.7485,  1.0000),
+    (50.0000, -1.1848, -84.8006, 50.0000,  0.0000, -82.7485,  1.0000),
+    (50.0000, -0.9009, -85.5211, 50.0000,  0.0000, -82.7485,  1.0000),
+    (50.0000,  0.0000,   0.0000, 50.0000, -1.0000,   2.0000,  2.3669),
+    (50.0000, -1.0000,   2.0000, 50.0000,  0.0000,   0.0000,  2.3669),
+    (50.0000,  2.4900,  -0.0010, 50.0000, -2.4900,   0.0009,  7.1792),
+    (50.0000,  2.4900,  -0.0010, 50.0000, -2.4900,   0.0010,  7.1792),
+    (50.0000,  2.4900,  -0.0010, 50.0000, -2.4900,   0.0011,  7.2195),
+    (50.0000,  2.4900,  -0.0010, 50.0000, -2.4900,   0.0012,  7.2195),
+    (50.0000, -0.0010,   2.4900, 50.0000,  0.0009,  -2.4900,  4.8045),
+    (50.0000, -0.0010,   2.4900, 50.0000,  0.0011,  -2.4900,  4.7461),
+    (50.0000,  2.5000,   0.0000, 50.0000,  0.0000,  -2.5000,  4.3065),
+    (50.0000,  2.5000,   0.0000, 73.0000, 25.0000, -18.0000, 27.1492),
+    (50.0000,  2.5000,   0.0000, 61.0000, -5.0000,  29.0000, 22.8977),
+    (50.0000,  2.5000,   0.0000, 56.0000,-27.0000,  -3.0000, 31.9030),
+    (50.0000,  2.5000,   0.0000, 58.0000, 24.0000,  15.0000, 19.4535),
+    (50.0000,  2.5000,   0.0000, 50.0000,  3.1736,   0.5854,  1.0000),
+    (50.0000,  2.5000,   0.0000, 50.0000,  3.2972,   0.0000,  1.0000),
+    (50.0000,  2.5000,   0.0000, 50.0000,  1.8634,   0.5757,  1.0000),
+    (50.0000,  2.5000,   0.0000, 50.0000,  3.2592,   0.3350,  1.0000),
+    (60.2574,-34.0099,  36.2677, 60.4626,-34.1751,  39.4387,  1.2644),
+    (63.0109,-31.0961,  -5.8663, 62.8187,-29.7946,  -4.0864,  1.2630),
+    (61.2901,  3.7196,  -5.3901, 61.4292,  2.2480,  -4.9620,  1.8731),
+    (35.0831,-44.1164,   3.7933, 35.0232,-40.0716,   1.5901,  1.8645),
+    (22.7233, 20.0904, -46.6940, 23.0331, 14.9730, -42.5619,  2.0373),
+    (36.4612, 47.8580,  18.3852, 36.2715, 50.5065,  21.2231,  1.4146),
+    (90.8027, -2.0831,   1.4410, 91.1528, -1.6435,   0.0447,  1.4441),
+    (90.9257, -0.5406,  -0.9208, 88.6381, -0.8985,  -0.7239,  1.5381),
+    ( 6.7747, -0.2908,  -2.4247,  5.8714, -0.0985,  -2.2286,  0.6377),
+    ( 2.0776,  0.0795,  -1.1350,  0.9033, -0.0636,  -0.5514,  0.9082),
+    (50.0000,  0.0000,   0.0000, 50.0000,  0.0000,   0.0000,  0.0000),
+]
+
+
+def run_oracle(lines: list[str]) -> list[str]:
+    if not TEST_EXE.exists():
+        raise FileNotFoundError(f"Compile Test.exe first via build.cmd ({TEST_EXE})")
+    proc = subprocess.run(
+        [str(TEST_EXE), "--oracle"],
+        input="\n".join(lines) + "\n",
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=str(ROOT),
+    )
+    out = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
+    if len(out) != len(lines):
+        raise RuntimeError(f"Oracle line count mismatch: sent {len(lines)}, got {len(out)}")
+    return out
+
+
+def main() -> int:
+    rng = np.random.default_rng(6504)
+    d65_xy = np.array([0.3127, 0.3290])
+    d65_xyz = colour.xy_to_XYZ(d65_xy)
+
+    queries: list[str] = []
+    slices: dict[str, tuple[int, int]] = {}
+
+    def add_block(name: str, block: list[str]) -> None:
+        start = len(queries)
+        queries.extend(block)
+        slices[name] = (start, len(queries))
+
+    # 1. 10,000 RGB -> XYZ -> Lab triplets across Rec.709 (4000), P3-D65 (3000), BT.2020 (3000)
+    rgb_specs = [("709", "ITU-R BT.709", 4000), ("P3", "Display P3", 3000), ("2020", "ITU-R BT.2020", 3000)]
+    rgb_data: list[tuple[str, str, np.ndarray]] = []
+    q_rgb: list[str] = []
+    for tag, cname, count in rgb_specs:
+        pts = rng.uniform(0.0, 1.0, size=(count, 3))
+        rgb_data.append((tag, cname, pts))
+        for r, g, b in pts:
+            q_rgb.append(f"RGB2LAB\t{tag}\t{r:.12f}\t{g:.12f}\t{b:.12f}")
+    add_block("rgb2lab", q_rgb)
+
+    # 1b. 2,000 random Lab pairs for CIEDE2000 cross-check against colour-science
+    lab_a = np.column_stack([rng.uniform(2.0, 98.0, 2000), rng.uniform(-90.0, 90.0, 2000), rng.uniform(-90.0, 90.0, 2000)])
+    lab_b = lab_a + rng.normal(0.0, 8.0, size=(2000, 3))
+    lab_b[:, 0] = np.clip(lab_b[:, 0], 0.5, 100.0)
+    add_block("de00_rand", [f"DE00\t{a[0]:.9f}\t{a[1]:.9f}\t{a[2]:.9f}\t{b[0]:.9f}\t{b[1]:.9f}\t{b[2]:.9f}" for a, b in zip(lab_a, lab_b)])
+
+    # 2. All 1,024 10-bit PQ levels
+    add_block("pq1024", [f"PQ\t{c}" for c in range(1024)])
+
+    # 3. All 256 8-bit SDR levels for BT.1886 (W=100, B=0.01), Gamma 2.2, Gamma 2.4
+    q_sdr: list[str] = []
+    for gamma in (0.0, 2.2, 2.4):
+        for c in range(256):
+            q_sdr.append(f"SDR\t{c}\t{gamma}\t100.0\t0.01")
+    add_block("sdr256", q_sdr)
+
+    # 4. All 34 official Sharma (2005) CIEDE2000 pairs
+    add_block("sharma34", [f"DE00\t{r[0]}\t{r[1]}\t{r[2]}\t{r[3]}\t{r[4]}\t{r[5]}" for r in SHARMA_34])
+
+    # 5. ITU-R BT.2100 ICtCp & BT.2124 Delta E ITP (500 HDR XYZ pairs from 0.01 to 4000 nit)
+    hdr_rgb1 = np.power(10.0, rng.uniform(-2.0, 3.6, size=(500, 3)))
+    hdr_rgb2 = hdr_rgb1 * rng.uniform(0.85, 1.15, size=(500, 3))
+    m2020 = colour.RGB_COLOURSPACES["ITU-R BT.2020"].matrix_RGB_to_XYZ
+    hdr_xyz1 = hdr_rgb1 @ m2020.T
+    hdr_xyz2 = hdr_rgb2 @ m2020.T
+    add_block("ictcp", [f"ICTCP\t{x[0]:.10f}\t{x[1]:.10f}\t{x[2]:.10f}" for x in hdr_xyz1])
+    add_block("itp", [f"ITP\t{a[0]:.10f}\t{a[1]:.10f}\t{a[2]:.10f}\t{b[0]:.10f}\t{b[1]:.10f}\t{b[2]:.10f}" for a, b in zip(hdr_xyz1, hdr_xyz2)])
+
+    # 6. Ohno (2013) CCT + Duv across 200 points (2000 K .. 20000 K, Duv -0.015 .. +0.015)
+    cct_targets = np.geomspace(2000.0, 20000.0, 40)
+    duv_offsets = [-0.015, -0.005, 0.0, 0.0032, 0.012]
+    cct_xy_pts: list[tuple[float, float, float, float]] = []
+    q_cct: list[str] = []
+    for T in cct_targets:
+        for d in duv_offsets:
+            uv = colour.temperature.CCT_to_uv(np.array([T, d]), method="Ohno 2013")
+            xy = colour.UCS_uv_to_xy(uv)
+            ref_cct, ref_duv = colour.temperature.uv_to_CCT(uv, method="Ohno 2013")
+            cct_xy_pts.append((float(xy[0]), float(xy[1]), float(ref_cct), float(ref_duv)))
+            q_cct.append(f"CCT\t{xy[0]:.10f}\t{xy[1]:.10f}")
+    add_block("cct_duv", q_cct)
+
+    # 7. All 24 BabelColor Average patches (SDR Rec.709 & HDR10 BT.2020 203 nit)
+    q_cc: list[str] = []
+    for hdr in (0, 1):
+        for idx in range(24):
+            q_cc.append(f"CC24\t{hdr}\t{idx}")
+    add_block("cc24", q_cc)
+
+    # 8. CIE 1931 xy Constant-Luminance Saturation Sweeps (Rec.709 75% & 100%, P3-D65 HDR, BT.2020 HDR)
+    sat_cases: list[tuple[int, int, float, int, int]] = []
+    for hdr, wide, stim75 in [(0, 0, 0), (0, 0, 1), (1, 0, 0), (1, 1, 0)]:
+        for ax in range(6):
+            for s in (0.25, 0.50, 0.75, 1.00):
+                sat_cases.append((hdr, ax, s, stim75, wide))
+    add_block("sat_xy", [f"SAT\t{h}\t{ax}\t{s}\t{s75}\t{w}" for h, ax, s, s75, w in sat_cases])
+
+    # Run D65Cal oracle in a single subprocess batch
+    out = run_oracle(queries)
+
+    def block(name: str) -> list[str]:
+        s, e = slices[name]
+        return out[s:e]
+
+    results: list[tuple[str, int, str, str, bool]] = []
+
+    # Verify 1) 10,000 RGB -> XYZ -> Lab
+    max_xyz_err = 0.0
+    max_lab_err = 0.0
+    cursor = 0
+    rgb_out = block("rgb2lab")
+    for tag, cname, pts in rgb_data:
+        cs = colour.RGB_COLOURSPACES[cname]
+        ref_xyz = pts @ cs.matrix_RGB_to_XYZ.T
+        ref_lab = colour.XYZ_to_Lab(ref_xyz, illuminant=d65_xy)
+        parsed = np.array([[float(v) for v in rgb_out[cursor + i].split("\t")] for i in range(len(pts))])
+        cursor += len(pts)
+        max_xyz_err = max(max_xyz_err, float(np.max(np.abs(parsed[:, :3] - ref_xyz))))
+        max_lab_err = max(max_lab_err, float(np.max(np.abs(parsed[:, 3:] - ref_lab))))
+    results.append(("RGB → XYZ (Rec.709 / P3-D65 / BT.2020)", 10000, f"{max_xyz_err:.2e}", "< 1e-6", max_xyz_err < 1e-6))
+    results.append(("XYZ → CIE L*a*b* (D65)", 10000, f"{max_lab_err:.2e}", "< 1e-4", max_lab_err < 1e-4))
+
+    # Verify 1b) 2,000 random CIEDE2000
+    de_out = np.array([float(v) for v in block("de00_rand")])
+    de_ref = colour.difference.delta_E_CIE2000(lab_a, lab_b)
+    max_de_rand = float(np.max(np.abs(de_out - de_ref)))
+    results.append(("CIEDE2000 (campioni casuali Lab)", 2000, f"{max_de_rand:.2e}", "< 1e-6", max_de_rand < 1e-6))
+
+    # Verify 2) All 1,024 10-bit PQ levels (forward EOTF + inverse EOTF vs colour-science)
+    pq_out = np.array([[float(v) for v in line.split("\t")] for line in block("pq1024")])
+    codes10 = np.arange(1024, dtype=float) / 1023.0
+    ref_nits = colour.models.eotf_ST2084(codes10)
+    ref_inv = colour.models.eotf_inverse_ST2084(ref_nits)
+    max_pq_nits = float(np.max(np.abs(pq_out[:, 0] - ref_nits)))
+    max_pq_inv = float(np.max(np.abs(pq_out[:, 1] - ref_inv)))
+    results.append(("SMPTE ST.2084 PQ EOTF + Inv (1024 livelli 10-bit)", 1024, f"{max_pq_nits:.2e} nit · inv {max_pq_inv:.2e}", "< 1e-5 nit & < 1e-12", max_pq_nits < 1e-5 and max_pq_inv < 1e-12))
+
+    # Verify 3) All 256 8-bit SDR levels (BT.1886, 2.2, 2.4)
+    sdr_out = np.array([float(v) for v in block("sdr256")])
+    c8 = np.arange(256, dtype=float) / 255.0
+    ref_bt1886 = colour.models.eotf_BT1886(c8, L_B=0.01, L_W=100.0)
+    ref_g22 = 100.0 * np.power(c8, 2.2)
+    ref_g24 = 100.0 * np.power(c8, 2.4)
+    ref_sdr = np.concatenate([ref_bt1886, ref_g22, ref_g24])
+    max_sdr_err = float(np.max(np.abs(sdr_out - ref_sdr)))
+    results.append(("SDR EOTF (BT.1886 / γ2.2 / γ2.4 · 256×3)", 768, f"{max_sdr_err:.2e} nit", "< 1e-8 nit", max_sdr_err < 1e-8))
+
+    # Verify 4) All 34 official Sharma (2005) CIEDE2000 pairs
+    sh_out = np.array([float(v) for v in block("sharma34")])
+    sh_ref = np.array([r[6] for r in SHARMA_34])
+    max_sharma = float(np.max(np.abs(sh_out - sh_ref)))
+    results.append(("CIEDE2000 · 34 coppie Sharma, Wu & Dalal (2005)", 34, f"{max_sharma:.6f}", "< 0.0001", max_sharma < 1e-4))
+
+    # Verify 5) ITU-R BT.2100 ICtCp & BT.2124 Delta E ITP
+    ic_out = np.array([[float(v) for v in line.split("\t")] for line in block("ictcp")])
+    ic_ref1 = colour.models.RGB_to_ICtCp(hdr_rgb1, method="ITU-R BT.2100-2 PQ")
+    ic_ref2 = colour.models.RGB_to_ICtCp(hdr_rgb2, method="ITU-R BT.2100-2 PQ")
+    max_ictcp = float(np.max(np.abs(ic_out - ic_ref1)))
+    itp_out = np.array([float(v) for v in block("itp")])
+    itp_ref = colour.difference.delta_E_ITP(ic_ref1, ic_ref2)
+    max_itp = float(np.max(np.abs(itp_out - itp_ref)))
+    results.append(("ITU-R BT.2100 ICtCp (PQ 0.01–4000 nit)", 500, f"{max_ictcp:.2e}", "< 1e-5", max_ictcp < 1e-5))
+    results.append(("ITU-R BT.2124 ΔE ITP", 500, f"{max_itp:.2e}", "< 1e-3", max_itp < 1e-3))
+
+    # Verify 6) Ohno (2013) CCT + Duv across 200 points (2000K..20000K)
+    cct_out = np.array([[float(v) for v in line.split("\t")] for line in block("cct_duv")])
+    cct_ref = np.array([[p[2], p[3]] for p in cct_xy_pts])
+    max_cct_err = float(np.max(np.abs(cct_out[:, 0] - cct_ref[:, 0])))
+    max_duv_err = float(np.max(np.abs(cct_out[:, 1] - cct_ref[:, 1])))
+    # Check tighter accuracy near display white (4000K..10000K)
+    mid_mask = (cct_ref[:, 0] >= 4000.0) & (cct_ref[:, 0] <= 10000.0)
+    mid_cct_err = float(np.max(np.abs(cct_out[mid_mask, 0] - cct_ref[mid_mask, 0])))
+    mid_duv_err = float(np.max(np.abs(cct_out[mid_mask, 1] - cct_ref[mid_mask, 1])))
+    results.append(("Ohno (2013) CCT (4000–10000 K / 2000–20000 K)", 200, f"{mid_cct_err:.2f} K (full {max_cct_err:.2f} K)", "< 3 K (mid)", mid_cct_err < 3.0 and max_cct_err < 25.0))
+    results.append(("Ohno (2013) Duv (CIE 1960 UCS)", 200, f"{mid_duv_err:.6f} (full {max_duv_err:.6f})", "< 0.0002", mid_duv_err < 2e-4 and max_duv_err < 5e-4))
+
+    # Verify 7) All 24 BabelColor Average patches (Bradford D50->D65 -> Rec.709 & BT.2020)
+    cc_out = block("cc24")
+    babel = colour.CCS_COLOURCHECKERS["BabelColor Average"]
+    m_brad = colour.adaptation.matrix_chromatic_adaptation_VonKries(colour.xy_to_XYZ(babel.illuminant), d65_xyz, transform="Bradford")
+    max_cc_de = 0.0
+    any_cc_grey = False
+    for hdr_idx, hdr in enumerate((0, 1)):
+        ref_w = 203.0 if hdr else 100.0
+        cname = "ITU-R BT.2020" if hdr else "ITU-R BT.709"
+        cs = colour.RGB_COLOURSPACES[cname]
+        for idx, (_, xyY_d50) in enumerate(babel.data.items()):
+            vals = cc_out[hdr_idx * 24 + idx].split("\t")
+            tx, ty, tY, is_grey = float(vals[3]), float(vals[4]), float(vals[5]), int(vals[6])
+            if is_grey != 0:
+                any_cc_grey = True
+            xyz_ref = (m_brad @ colour.xyY_to_XYZ(xyY_d50)) * ref_w
+            rgb_ref = np.maximum(0.0, cs.matrix_XYZ_to_RGB @ xyz_ref)
+            # Quantize identically to 8-bit BT.1886 or 10-bit PQ to compare target fidelity
+            if hdr:
+                e_ref = colour.models.eotf_inverse_ST2084(rgb_ref)
+                q_ref = np.round(np.clip(e_ref, 0.0, 1.0) * 1023.0) / 1023.0
+                xyz_q = cs.matrix_RGB_to_XYZ @ colour.models.eotf_ST2084(q_ref)
+                de = float(colour.difference.delta_E_ITP(
+                    colour.models.RGB_to_ICtCp(cs.matrix_XYZ_to_RGB @ colour.xyY_to_XYZ([tx, ty, tY]), method="ITU-R BT.2100-2 PQ"),
+                    colour.models.RGB_to_ICtCp(cs.matrix_XYZ_to_RGB @ xyz_q, method="ITU-R BT.2100-2 PQ"),
+                ))
+            else:
+                b_p = 0.01 ** (1.0 / 2.4); w_p = 100.0 ** (1.0 / 2.4)
+                e_ref = (np.power(rgb_ref, 1.0 / 2.4) - b_p) / (w_p - b_p)
+                q_ref = np.round(np.clip(e_ref, 0.0, 1.0) * 255.0) / 255.0
+                xyz_q = cs.matrix_RGB_to_XYZ @ colour.models.eotf_BT1886(q_ref, L_B=0.01, L_W=100.0)
+                de = float(colour.difference.delta_E_CIE2000(
+                    colour.XYZ_to_Lab(colour.xyY_to_XYZ([tx, ty, tY]) / ref_w, illuminant=d65_xy),
+                    colour.XYZ_to_Lab(xyz_q / ref_w, illuminant=d65_xy),
+                ))
+            max_cc_de = max(max_cc_de, de)
+    results.append(("BabelColor 24 (Bradford D50→D65 · SDR & HDR10)", 48, f"max ΔE {max_cc_de:.4f} (grey=0)", "< 0.02 & grey=0", max_cc_de < 0.02 and not any_cc_grey))
+
+    # Verify 8) CIE 1931 xy Constant-Luminance Saturation Sweeps (Rec.709, P3-D65, BT.2020)
+    sat_out = block("sat_xy")
+    axes = np.array([[1,0,0],[0,1,0],[0,0,1],[0,1,1],[1,0,1],[1,1,0]], dtype=float)
+    max_sat_frac_err = 0.0
+    max_sat_lum_err = 0.0
+    for row_idx, (hdr, ax, s, stim75, wide) in enumerate(sat_cases):
+        vals = sat_out[row_idx].split("\t")
+        tx, ty, tY = float(vals[3]), float(vals[4]), float(vals[5])
+        gamut_name = "ITU-R BT.2020" if wide else ("Display P3" if hdr else "ITU-R BT.709")
+        cs = colour.RGB_COLOURSPACES[gamut_name]
+        level = (203.0 * (0.75 if stim75 else 1.0)) if hdr else (colour.models.eotf_BT1886(0.75, L_B=0.01, L_W=100.0) if stim75 else 100.0)
+        xyz100 = cs.matrix_RGB_to_XYZ @ (axes[ax] * level)
+        xp, yp, Yref = colour.XYZ_to_xyY(xyz100)
+        dist_full = float(np.hypot(xp - d65_xy[0], yp - d65_xy[1]))
+        dist_meas = float(np.hypot(tx - d65_xy[0], ty - d65_xy[1]))
+        frac_err = abs(dist_meas / dist_full - s) * 100.0 # percentage points (quantized 8/10-bit)
+        lum_err = abs(tY - Yref) / max(1e-6, Yref) * 100.0
+        max_sat_frac_err = max(max_sat_frac_err, frac_err)
+        max_sat_lum_err = max(max_sat_lum_err, lum_err)
+    results.append(("Saturazioni CIE xy Constant-Luminance (709/P3/2020)", len(sat_cases), f"xy ±{max_sat_frac_err:.2f}% · Y ±{max_sat_lum_err:.2f}%", "< 1.5% (quant. 8-bit)", max_sat_frac_err < 1.5 and max_sat_lum_err < 2.5))
+
+    # Print console table and save Markdown certification report
+    all_pass = all(r[4] for r in results)
+    md = [
+        "# D65Cal — Independent Metrological Validation Report",
+        "",
+        f"- **Independent Oracle:** [`colour-science`](https://github.com/colour-science/colour) `{colour.__version__}` (Python {sys.version.split()[0]}, zero shared code with D65Cal C#)",
+        f"- **Target Binary Verified:** `Test.exe --oracle` (same compiled `ColorScience.cs` / `Models.cs` / `Patterns.cs` used in `D65Cal.exe`)",
+        f"- **Overall Verdict:** **{'PASS (ALL CHECKS CERTIFIED)' if all_pass else 'FAIL'}**",
+        "",
+        "| Suite di Validazione | Campioni | Scarto Massimo Misurato | Tolleranza | Esito |",
+        "| :--- | ---: | :--- | :--- | :---: |",
+    ]
+    print("\nD65Cal Independent Metrology Validation vs colour-science " + colour.__version__)
+    print("=" * 88)
+    for name, n, err, tol, ok in results:
+        tag = "PASS" if ok else "FAIL"
+        print(f"[{tag}] {name:<50s} n={n:<5d} max={err:<26s} (tol {tol})")
+        md.append(f"| {name} | {n:,} | `{err}` | `{tol}` | **{'PASS' if ok else 'FAIL'}** |")
+    md.extend([
+        "",
+        "## Reproducibility",
+        "",
+        "```cmd",
+        "build.cmd",
+        "uv run --with colour-science --with scipy python validation/verify_metrology.py",
+        "```",
+        "",
+    ])
+    REPORT_MD.write_text("\n".join(md), encoding="utf-8")
+    print("=" * 88)
+    print(f"Report written to {REPORT_MD} | Overall: {'PASS' if all_pass else 'FAIL'}")
+    return 0 if all_pass else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -455,6 +455,12 @@ namespace D65Cal {
             }
             dc.DrawLine(new Pen(StudioTheme.TargetGold, 1.4) { DashStyle = new DashStyle(new[] { 5.0, 3.0 }, 0) },
                 new Point(padL, padT + ph), new Point(padL + pw, padT));
+            if (Cfg.HdrLinearPeak > Math.Pow(10.0, minE) && Cfg.HdrLinearPeak < Math.Pow(10.0, maxE)) {
+                double yKnee = sy(Cfg.HdrLinearPeak);
+                dc.DrawLine(new Pen(StudioTheme.Warn, 1.0) { DashStyle = new DashStyle(new[] { 3.0, 3.0 }, 0) },
+                    new Point(padL, yKnee), new Point(padL + pw, yKnee));
+                DrawText(dc, "Roll-Off " + Cfg.HdrLinearPeak.ToString("0", CultureInfo.InvariantCulture) + "n", padL + pw - 2, yKnee - 12, 9, StudioTheme.Warn, TextAlignment.Right, false, true);
+            }
 
             Action<List<Reading>, bool> plot = (list, isPre) => {
                 if (list.Count == 0) return;
@@ -486,8 +492,12 @@ namespace D65Cal {
             double w = ActualWidth, h = ActualHeight;
             if (w < 80 || h < 80) return;
             var rows = GreyOnly ? Data.Where(r => r.P.Grey && r.XYZ.Y > 0.02).OrderBy(r => r.P.Target.Y).ToList() : Data;
+            var valid = rows.Where(r => r.IsStatisticValid).ToList();
+            var stat = valid.Count > 0 ? valid : rows;
             string badge = rows.Count > 0
-                ? string.Format(CultureInfo.InvariantCulture, "Avg {0:F2} · Max {1:F2}", rows.Average(r => r.Delta), rows.Max(r => r.Delta))
+                ? string.Format(CultureInfo.InvariantCulture, "Avg {0:F2} · Max {1:F2}{2}",
+                    stat.Average(r => r.Delta), stat.Max(r => r.Delta),
+                    valid.Count < rows.Count ? string.Format(CultureInfo.InvariantCulture, " ({0}/{1} validi)", valid.Count, rows.Count) : "")
                 : "—";
             DrawHeader(dc, (GreyOnly ? "Grayscale " : "") + (Cfg.Hdr ? "DeltaE ITP" : "DeltaE 2000"), badge);
 
@@ -530,7 +540,8 @@ namespace D65Cal {
                 } else {
                     double bw = Math.Max(2, step * 0.68);
                     double bh = Science.Clamp(r.Delta, 0, maxV) / maxV * ph;
-                    dc.DrawRectangle(r.Flag != "" ? StudioTheme.Warn : DeltaBrush(r.Delta), null,
+                    Brush barBrush = r.RollOff ? StudioTheme.TextMuted : (r.Flag != "" ? StudioTheme.Warn : DeltaBrush(r.Delta));
+                    dc.DrawRectangle(barBrush, null,
                         new Rect(bx + (step - bw) * 0.5, padT + ph - bh, bw, bh));
                 }
                 if (GreyOnly && i % lblStep == 0) {
@@ -556,10 +567,14 @@ namespace D65Cal {
             double w = ActualWidth, h = ActualHeight;
             if (w < 120 || h < 120) return;
             var cc = Data.Where(r => r.P.Name.StartsWith("CC ", StringComparison.OrdinalIgnoreCase)).ToList();
+            var ccValid = cc.Where(r => r.IsStatisticValid).ToList();
+            var ccStat = ccValid.Count > 0 ? ccValid : cc;
             string badge = cc.Count > 0
-                ? string.Format(CultureInfo.InvariantCulture, "{0} patch · Avg ΔE {1:F2} · Max {2:F2}", cc.Count, cc.Average(r => r.Delta), cc.Max(r => r.Delta))
-                : "Target (alto-sx) / Misurato (basso-dx)";
-            DrawHeader(dc, "ColorChecker · Confronto Visivo Target vs Misurato", badge);
+                ? string.Format(CultureInfo.InvariantCulture, "{0} patch · Avg ΔE {1:F2} · Max {2:F2}{3}",
+                    cc.Count, ccStat.Average(r => r.Delta), ccStat.Max(r => r.Delta),
+                    ccValid.Count < cc.Count ? string.Format(CultureInfo.InvariantCulture, " ({0} val.)", ccValid.Count) : "")
+                : "BabelColor 24 · Target (alto-sx) / Misurato (basso-dx)";
+            DrawHeader(dc, "ColorChecker 24 (BabelColor · Bradford D65)", badge);
 
             if (cc.Count == 0) { DrawEmpty(dc, "Avvia la serie ColorChecker 24 per vedere i tasselli divisi"); return; }
 
@@ -568,7 +583,7 @@ namespace D65Cal {
             int rows = Math.Max(1, (int)Math.Ceiling(cc.Count / (double)cols));
             double cellW = (w - pad * 2 - (cols - 1) * 6) / cols;
             double cellH = (h - top - pad - (rows - 1) * 6) / rows;
-            double refW = Cfg.Hdr ? 100.0 : Cfg.White;
+            double refW = Cfg.ColorReferenceLevel;
 
             for (int i = 0; i < cc.Count; i++) {
                 var r = cc[i];
@@ -615,7 +630,9 @@ namespace D65Cal {
             double w = ActualWidth, h = ActualHeight;
             if (w < 80 || h < 80) return;
             var cols = Data.Where(r => !r.P.Grey && r.P.Color >= 0 && r.P.Color < 6).ToList();
-            DrawHeader(dc, "CMS 6 Assi · Errore ΔE per Primari e Secondari", cols.Count > 0 ? "Avg " + cols.Average(r => r.Delta).ToString("F2", CultureInfo.InvariantCulture) : "R · G · B · C · M · Y");
+            var colValid = cols.Where(r => r.IsStatisticValid).ToList();
+            var colStat = colValid.Count > 0 ? colValid : cols;
+            DrawHeader(dc, "CMS 6 Assi · Errore ΔE per Primari e Secondari", cols.Count > 0 ? "Avg " + colStat.Average(r => r.Delta).ToString("F2", CultureInfo.InvariantCulture) : "R · G · B · C · M · Y");
             if (cols.Count == 0) { DrawEmpty(dc, "Avvia Primari/Secondari o Saturazioni"); return; }
 
             double padL = 40, padR = 14, padT = 34, padB = 24;

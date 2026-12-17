@@ -108,7 +108,7 @@ namespace D65Cal {
             readings = new List<Reading>(seq.Count);
             double cost = 0.0;
             double noise = 0.0;
-            double hdrMaxOp = Math.Max(205.0, C.HdrDiffuseWhite * 1.05);
+            double hdrMaxOp = Math.Max(205.0, Math.Min(C.Ceiling * 1.05, Math.Max(C.HdrLinearPeak, C.HdrDiffuseWhite * 1.05)));
             foreach (Patch p in seq) {
                 if (C.Hdr && p.Linear.Max > hdrMaxOp) {
                     throw new InvalidOperationException("Fuori regione PQ operativa (>" + hdrMaxOp.ToString("0", CultureInfo.InvariantCulture) + " nit)");
@@ -302,12 +302,14 @@ namespace D65Cal {
                     int lim = opts.RunCms ? capWb20 : C.Limit;
                     double tol = C.Hdr ? 0.55 : 0.25;
                     var activeNodes = new List<Tuple<int, Patch, Reading>>();
+                    // Dynamic HDR WB20 ceiling: bounded by probe Ceiling AND TV linear PQ knee (not hardcoded to 195 nit!)
+                    double hdrWb20Cap = Math.Min(C.Ceiling * 0.92, C.HdrLinearPeak);
                     for (int node = 0; node < 20; node++) {
                         double ire = (node + 1) * 5.0;
                         Patch p = C.Hdr ? Patterns.GrayIre(C, ire) : Patterns.Gray(C, ire);
                         if (p.Target.Y < Math.Max(C.Floor * 1.5, 0.2)) continue;
                         if (p.Target.Y >= C.Ceiling * 0.92) continue;
-                        if (C.Hdr && p.Linear.Max > 195.0) continue;
+                        if (C.Hdr && p.Linear.Max > hdrWb20Cap) continue;
                         List<Reading> rd;
                         Score(new List<Patch> { p }, "Base", out rd);
                         if (rd[0].Delta > tol) activeNodes.Add(Tuple.Create(node, p, rd[0]));

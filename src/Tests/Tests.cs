@@ -87,7 +87,10 @@ namespace D65Cal {
             }
 
             var apl = new Setup { Constant = true, Area = 10, Apl = 20 };
-            Near(apl.Signal(new Patch(apl, "", V.Grey(255)).Back), 1.0 / 9.0, 0.002);
+            var aplPatch = new Patch(apl, "", V.Grey(255));
+            double bgY = apl.Decode(apl.Signal(aplPatch.Back));
+            double meanY = (apl.Area * aplPatch.Target.Y + (100.0 - apl.Area) * bgY) / 100.0;
+            Near(meanY, apl.EffectiveWhite * (apl.Apl / 100.0), 0.5);
             Throws<ArgumentException>(() => new Patch(apl, "", V.Grey(255), true, -1, 100));
             Near(Marshal.SizeOf(typeof(Metadata)), 28);
             var md = Metadata.Make(4000, 3200, 500);
@@ -133,6 +136,39 @@ namespace D65Cal {
             var p50Abs = Patterns.Gray(sdrAbs, 50);
             var rd50Abs = new Reading(sdrAbs, p50Abs, new[] { idealG50, idealG50 });
             Assert(rd50Rel.Gamma > 2.30 && rd50Abs.Gamma < 2.15, "Gamma SDR in Relative Y ancorata al bianco reale del TV");
+
+            // 4) CIE 1931 xy Constant-Luminance Saturation Sweep (25%, 50%, 75%, 100% fractional xy distance!)
+            V xyW = Science.D65.XYy();
+            V xyRed = Science.R709.Apply(Patterns.Axes[0]).XYy();
+            double fullDist = Math.Sqrt(Math.Pow(xyRed.X - xyW.X, 2) + Math.Pow(xyRed.Y - xyW.Y, 2));
+            foreach (double sat in new[] { 0.25, 0.50, 0.75, 1.00 }) {
+                var sp = Patterns.Colour(sdrFull, 0, sat, 100.0);
+                V xyS = sp.Target.XYy();
+                double d = Math.Sqrt(Math.Pow(xyS.X - xyW.X, 2) + Math.Pow(xyS.Y - xyW.Y, 2)) / fullDist;
+                Assert(Math.Abs(d - sat) < 0.015, "Saturazione CIE xy Rec.709 Rosso " + (sat * 100) + "% (trovato " + (d * 100).ToString("F2") + "%)");
+            }
+
+            // 5) BabelColor 24 ColorChecker: ALL 24 patches have grey == false (never pollute grayscale/WB!)
+            var ccSdr = Patterns.Series(sdrFull, 4);
+            Assert(ccSdr.Count == 24 && ccSdr.All(p => !p.Grey), "ColorChecker BabelColor 24 mai classificati come grigi D65");
+
+            // 6) Ohno (2013) CCT + Duv accuracy check on D65, D50, 3000K, green/magenta shift
+            double cct65, duv65, cct50, duv50, cctG, duvG, cctM, duvM;
+            Science.CctDuv(new V(0.3127, 0.3290, 1.0), out cct65, out duv65);
+            Assert(Math.Abs(cct65 - 6504.3) < 2.0 && Math.Abs(duv65 - 0.00321) < 0.00015, "Ohno CCT+Duv su D65");
+            Science.CctDuv(new V(0.34570291, 0.3585386, 1.0), out cct50, out duv50);
+            Assert(Math.Abs(cct50 - 5001.8) < 2.0 && Math.Abs(duv50 - 0.00321) < 0.00015, "Ohno CCT+Duv su D50");
+            Science.CctDuv(new V(0.3100, 0.3400, 1.0), out cctG, out duvG);
+            Science.CctDuv(new V(0.3150, 0.3180, 1.0), out cctM, out duvM);
+            Assert(duvG > 0.008 && duvM < -0.002, "Segno Duv (+verde / -magenta)");
+
+            // 7) HDR Roll-Off separation & IsStatisticValid filtering
+            var hdrKnee = new Setup { Hdr = true, HdrLinearPeak = 500.0, Ceiling = 2000.0 };
+            var pLin = Patterns.Gray(hdrKnee, 200);
+            var pRoll = Patterns.Gray(hdrKnee, 1000);
+            var rLin = new Reading(hdrKnee, pLin, new[] { pLin.Target, pLin.Target });
+            var rRoll = new Reading(hdrKnee, pRoll, new[] { pRoll.Target * 0.7, pRoll.Target * 0.7 });
+            Assert(!rLin.RollOff && rLin.IsStatisticValid && rRoll.RollOff && !rRoll.IsStatisticValid, "Separazione HDR PQ lineare vs Roll-Off");
         }
 
         static void HardwareDriverTests() {
@@ -389,10 +425,81 @@ namespace D65Cal {
             Console.WriteLine("CIEDE2000 · 34 coppie OK");
         }
 
+        static void OracleMode() {
+            var inv = CultureInfo.InvariantCulture;
+            var sdrFull = new Setup { Hdr = false, Limited = false, White = 100.0, Black = 0.01, RelativeSdr = false };
+            var hdr100 = new Setup { Hdr = true, Limited = false, HdrDiffuseWhite = 100.0 };
+            var hdr203 = new Setup { Hdr = true, Limited = false, HdrDiffuseWhite = 203.0 };
+            string line;
+            while ((line = Console.In.ReadLine()) != null) {
+                line = line.Trim();
+                if (line.Length == 0) continue;
+                string[] t = line.Split('\t');
+                string op = t[0];
+                if (op == "RGB2LAB") {
+                    Matrix m = t[1] == "P3" ? Science.P3 : (t[1] == "2020" ? Science.R2020 : Science.R709);
+                    V rgb = new V(double.Parse(t[2], inv), double.Parse(t[3], inv), double.Parse(t[4], inv));
+                    V xyz = m.Apply(rgb);
+                    V lab = Science.Lab(xyz, 1.0);
+                    Console.WriteLine(string.Format(inv, "{0:G17}\t{1:G17}\t{2:G17}\t{3:G17}\t{4:G17}\t{5:G17}", xyz.X, xyz.Y, xyz.Z, lab.X, lab.Y, lab.Z));
+                } else if (op == "DE00") {
+                    V a = new V(double.Parse(t[1], inv), double.Parse(t[2], inv), double.Parse(t[3], inv));
+                    V b = new V(double.Parse(t[4], inv), double.Parse(t[5], inv), double.Parse(t[6], inv));
+                    Console.WriteLine(Science.DE00(a, b).ToString("G17", inv));
+                } else if (op == "ICTCP") {
+                    V xyz = new V(double.Parse(t[1], inv), double.Parse(t[2], inv), double.Parse(t[3], inv));
+                    V ic = Science.ICtCp(Science.From2020.Apply(xyz));
+                    Console.WriteLine(string.Format(inv, "{0:G17}\t{1:G17}\t{2:G17}", ic.X, ic.Y, ic.Z));
+                } else if (op == "ITP") {
+                    V a = new V(double.Parse(t[1], inv), double.Parse(t[2], inv), double.Parse(t[3], inv));
+                    V b = new V(double.Parse(t[4], inv), double.Parse(t[5], inv), double.Parse(t[6], inv));
+                    Console.WriteLine(Science.ITP(a, b).ToString("G17", inv));
+                } else if (op == "PQ") {
+                    int code = int.Parse(t[1], inv);
+                    double e = code / 1023.0;
+                    double nits = Science.Nits(e);
+                    double back = Science.PQ(nits);
+                    Console.WriteLine(string.Format(inv, "{0:G17}\t{1:G17}", nits, back));
+                } else if (op == "SDR") {
+                    int code = int.Parse(t[1], inv);
+                    double gamma = double.Parse(t[2], inv);
+                    double white = double.Parse(t[3], inv);
+                    double black = double.Parse(t[4], inv);
+                    double v = code / 255.0;
+                    double nits = gamma == 0.0 ? Science.BT1886(v, white, black) : white * Math.Pow(v, gamma);
+                    Console.WriteLine(nits.ToString("G17", inv));
+                } else if (op == "CCT") {
+                    double cct, duv;
+                    Science.CctDuv(new V(double.Parse(t[1], inv), double.Parse(t[2], inv), 1.0), out cct, out duv);
+                    Console.WriteLine(string.Format(inv, "{0:G17}\t{1:G17}", cct, duv));
+                } else if (op == "SAT") {
+                    bool hdr = t[1] == "1";
+                    int ax = int.Parse(t[2], inv);
+                    double sat = double.Parse(t[3], inv);
+                    bool stim75 = t[4] == "1";
+                    bool wide = t.Length > 5 && t[5] == "1";
+                    Setup c = hdr ? hdr203 : sdrFull;
+                    Patch p = stim75 ? Patterns.Colour75(c, ax, sat, wide) : Patterns.Colour(c, ax, sat, c.ColorReferenceLevel, wide);
+                    V xyY = p.Target.XYy();
+                    Console.WriteLine(string.Format(inv, "{0}\t{1}\t{2}\t{3:G17}\t{4:G17}\t{5:G17}",
+                        p.Codes.X, p.Codes.Y, p.Codes.Z, xyY.X, xyY.Y, xyY.Z));
+                } else if (op == "CC24") {
+                    bool hdr = t[1] == "1";
+                    int idx = int.Parse(t[2], inv);
+                    Setup c = hdr ? hdr203 : sdrFull;
+                    Patch p = Patterns.ColorCheckerPatch(c, idx, c.ColorReferenceLevel);
+                    V xyY = p.Target.XYy();
+                    Console.WriteLine(string.Format(inv, "{0}\t{1}\t{2}\t{3:G17}\t{4:G17}\t{5:G17}\t{6}",
+                        p.Codes.X, p.Codes.Y, p.Codes.Z, xyY.X, xyY.Y, xyY.Z, p.Grey ? 1 : 0));
+                }
+            }
+        }
+
         [STAThread]
         public static int Main(string[] args) {
             Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
             try {
+                if (args.Length == 1 && args[0] == "--oracle") { OracleMode(); return 0; }
                 if (args.Length == 1 && args[0] == "--de00") { DataSet(Console.In.ReadToEnd()); return 0; }
                 if (args.Length == 1 && args[0] == "--csv") {
                     string val = Spectrum.ConvertCsv(Console.In.ReadToEnd());

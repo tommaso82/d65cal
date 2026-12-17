@@ -50,7 +50,7 @@ namespace D65Cal {
         public ComboBox CbDdcWb20Interval, CbDdcCmsAxis;
         public CheckBox ChkPersistent, ChkConstApl, ChkRelativeSdr;
         public TextBlock TxtOem, TxtTvStatus, TxtTvSafety, TxtDdcMode, TxtSdrAnchor;
-        public TextBox TbTvIp, TbArea, TbDelay, TbRepeat, TbWhite, TbBlack, TbMaster, TbCll, TbFall;
+        public TextBox TbTvIp, TbArea, TbDelay, TbRepeat, TbWhite, TbBlack, TbMaster, TbCll, TbFall, TbHdrKnee;
         public TextBox TbFloor, TbCeiling, TbBg, TbApl, TbLimit, TbInput, TbMode, TbNotes;
         public TextBox TbManR, TbManG, TbManB;
         public Button BtnTvVerify, BtnTvPair, BtnTvRead, BtnTvFullGrids, BtnTvBackup, BtnTvUnlock, BtnTvTestWrite, BtnTvRestore;
@@ -462,6 +462,7 @@ namespace D65Cal {
             TbMaster = AddNum(g2, 0, 0, "Master (nit)", "1000");
             TbCll = AddNum(g2, 0, 1, "MaxCLL", "1000");
             TbFall = AddNum(g2, 1, 0, "MaxFALL", "400");
+            TbHdrKnee = AddNum(g2, 1, 1, "Roll-Off (nit)", "500");
             sp.Children.Add(g2);
 
             sp.Children.Add(Sec("Acquisizione & Soglie Sonda"));
@@ -550,6 +551,7 @@ namespace D65Cal {
                 TbMaster.Text = cfg.Master.ToString(CultureInfo.InvariantCulture);
                 TbCll.Text = cfg.CLL.ToString(CultureInfo.InvariantCulture);
                 TbFall.Text = cfg.Fall.ToString(CultureInfo.InvariantCulture);
+                TbHdrKnee.Text = cfg.HdrLinearPeak.ToString(CultureInfo.InvariantCulture);
                 TbDelay.Text = cfg.Delay.ToString(CultureInfo.InvariantCulture);
                 TbRepeat.Text = cfg.Repeat.ToString(CultureInfo.InvariantCulture);
                 TbFloor.Text = cfg.Floor.ToString(CultureInfo.InvariantCulture);
@@ -598,6 +600,7 @@ namespace D65Cal {
             cfg.Master = PI(TbMaster.Text, cfg.Master, 100, 10000);
             cfg.CLL = PI(TbCll.Text, cfg.CLL, 1, 10000);
             cfg.Fall = PI(TbFall.Text, cfg.Fall, 1, cfg.CLL);
+            cfg.HdrLinearPeak = PD(TbHdrKnee.Text, cfg.HdrLinearPeak, 100, 10000);
             cfg.Delay = PI(TbDelay.Text, cfg.Delay, 100, 10000);
             cfg.Repeat = PI(TbRepeat.Text, cfg.Repeat, 1, 20);
             cfg.Floor = PD(TbFloor.Text, cfg.Floor, 0.001, 20);

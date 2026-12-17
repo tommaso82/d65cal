@@ -30,6 +30,7 @@ namespace D65Cal {
         public double MeasuredWhite;
         public double MeasuredBlack;
         public double HdrDiffuseWhite;
+        public double HdrLinearPeak;
         public double Gamma;
         public double Background;
         public double Apl;
@@ -64,6 +65,7 @@ namespace D65Cal {
             MeasuredWhite = double.NaN;
             MeasuredBlack = double.NaN;
             HdrDiffuseWhite = 100.0; // 100 nit (50.8% PQ Spyder5 conservative) or 203 nit (58% PQ ITU-R BT.2408)
+            HdrLinearPeak = 500.0;   // Linear PQ tracking knee before TV tone mapping roll-off (adjustable per TV)
             Gamma = 0.0; // BT.1886 default for modern TV calibration
             Background = 0.0;
             Apl = 20.0;
@@ -186,11 +188,14 @@ namespace D65Cal {
             Ire = double.IsNaN(ire) ? (grey ? Science.Clamp(signal.Y, 0.0, 1.0) * 100.0 : double.NaN) : ire;
             Back = cfg.Code(cfg.Background / 100.0);
             if (cfg.Constant) {
-                double y = cfg.RGB.Apply(signal).Y;
                 if (Area >= 100.0) throw new ArgumentException("APL fisso incompatibile con campo pieno.");
-                double e = (cfg.Apl - y * Area) / (100.0 - Area);
-                if (e < -1e-8 || e > 1.00000001) throw new ArgumentException("APL irrealizzabile per " + Name);
-                Back = cfg.Code(e);
+                // Physical linear-luminance constant APL: (Area * Y_patch + (100 - Area) * Y_bg) / 100 = APL% * Y_ref
+                double refY = cfg.Hdr ? cfg.HdrDiffuseWhite : cfg.EffectiveWhite;
+                double desiredMeanY = (cfg.Apl / 100.0) * refY;
+                double bgY = (desiredMeanY * 100.0 - Target.Y * Area) / (100.0 - Area);
+                double maxBgY = cfg.Hdr ? 10000.0 : cfg.EffectiveWhite;
+                if (bgY < -1e-6 || bgY > maxBgY + 1e-6) throw new ArgumentException("APL irrealizzabile per " + Name);
+                Back = cfg.Code(cfg.Encode(Math.Max(0.0, bgY)));
             }
         }
 
@@ -217,9 +222,13 @@ namespace D65Cal {
         public double Relative;
         public double Gamma;
         public double Temperature;
+        public double Duv;
+        public bool RollOff;
         public string Flag;
         public string Advice;
         public V[] Raw;
+
+        public bool IsStatisticValid { get { return Flag == "" && !RollOff; } }
 
         public Reading(Setup c, Patch p, V[] raw, string phase = "") {
             P = p;
@@ -228,6 +237,8 @@ namespace D65Cal {
             RadialError = double.NaN;
             Gamma = double.NaN;
             Temperature = double.NaN;
+            Duv = double.NaN;
+            RollOff = c.Hdr && p.Linear.Max > c.HdrLinearPeak;
             Flag = "";
             Advice = "";
 
@@ -260,8 +271,11 @@ namespace D65Cal {
 
             if (p.Grey && XYZ.Y > 0.0) {
                 Balance = c.Inverse.Apply(XYZ) * (100.0 / XYZ.Y);
-                if (!double.IsNaN(xyY.X) && Math.Abs(xyY.X - 0.3127) < 0.05 && Math.Abs(xyY.Y - 0.3290) < 0.05) {
-                    Temperature = Science.CCT(xyY);
+                double cctVal, duvVal;
+                Science.CctDuv(xyY, out cctVal, out duvVal);
+                if (!double.IsNaN(cctVal) && !double.IsNaN(duvVal) && Math.Abs(duvVal) < 0.05) {
+                    Temperature = cctVal;
+                    Duv = duvVal;
                 }
                 double s = c.Signal(p.Codes.Y);
                 if (!c.Hdr && s > 0.0 && s < 1.0 && XYZ.Y > 0.0) {
@@ -274,7 +288,7 @@ namespace D65Cal {
 
         string BuildAdvice(Setup c, Patch p) {
             if (Flag != "") return "Ripetere e verificare sonda/intervallo";
-            if (c.Hdr && p.Linear.Max > 200.0) return "Solo analisi · verificare roll-off tone mapping";
+            if (RollOff) return "Regione tone mapping (>" + c.HdrLinearPeak.ToString("0", System.Globalization.CultureInfo.InvariantCulture) + " nit) · solo analisi roll-off";
             if (Delta <= Math.Max(c.Hdr ? 1.0 : 0.5, 2.0 * Noise)) return "Ottimo · entro soglia";
             if (!p.Grey) {
                 string dir = !double.IsNaN(RadialError) && Math.Abs(RadialError) > 0.004
@@ -327,6 +341,9 @@ namespace D65Cal {
                 { "relPct", Clean(Relative) },
                 { "gamma", Clean(Gamma) },
                 { "cct", Clean(Temperature) },
+                { "duv", Clean(Duv) },
+                { "rollOff", RollOff },
+                { "valid", IsStatisticValid },
                 { "radialUv", Clean(RadialError) },
                 { "flag", Flag },
                 { "advice", Advice }

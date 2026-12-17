@@ -30,6 +30,7 @@ namespace D65Cal {
         public string GPct { get; set; }
         public string BPct { get; set; }
         public string Cct { get; set; }
+        public string Duv { get; set; }
         public string Cx { get; set; }
         public string Cy { get; set; }
         public string Esito { get; set; }
@@ -47,9 +48,10 @@ namespace D65Cal {
                 GPct = r.P.Grey && r.XYZ.Y > 0 ? r.Balance.Y.ToString("F1", inv) : "—",
                 BPct = r.P.Grey && r.XYZ.Y > 0 ? r.Balance.Z.ToString("F1", inv) : "—",
                 Cct = double.IsNaN(r.Temperature) ? "—" : r.Temperature.ToString("F0", inv),
+                Duv = double.IsNaN(r.Duv) ? "—" : r.Duv.ToString("+0.0000;-0.0000", inv),
                 Cx = double.IsNaN(r.xyY.X) ? "—" : r.xyY.X.ToString("F4", inv),
                 Cy = double.IsNaN(r.xyY.Y) ? "—" : r.xyY.Y.ToString("F4", inv),
-                Esito = (r.Flag != "" ? "[" + r.Flag + "] " : "") + r.Advice
+                Esito = (r.Flag != "" ? "[" + r.Flag + "] " : "") + (r.RollOff ? "[Roll-Off] " : "") + r.Advice
             };
         }
     }
@@ -73,6 +75,8 @@ namespace D65Cal {
         SamsungClient tvClient;
         string lastTvBackupPath = "";
         string lastReportPath = "";
+        double preRefWhite = double.NaN;
+        double postRefWhite = double.NaN;
 
         readonly List<Reading> preReadings = new List<Reading>();
         readonly List<Reading> postReadings = new List<Reading>();
@@ -141,8 +145,8 @@ namespace D65Cal {
         ColorCheckerChart ccGrid; DeltaChart ccDe; CieChart ccCie;
 
         // Page 9: Post-Cal & Report
-        TextBlock kpiPostAvg, kpiPostMax, kpiPostImp, kpiPostGamut;
-        CheckBox chkPostOverlay, chkPostUv, chkPostZoom;
+        TextBlock kpiPostAvg, kpiPostMax, kpiPostImp, kpiPostGamut, txtPostWhiteRef;
+        CheckBox chkPostOverlay, chkPostUv, chkPostZoom, chkLockPreWhite;
         CieChart postCie; RgbBalanceChart postRgb; GammaChart postGamma; DeltaChart postDe;
 
         static readonly string[] PageNames = {
@@ -172,7 +176,7 @@ namespace D65Cal {
             sim = new VirtualTv(setup);
             activePatch = Patterns.Gray(setup, 80);
 
-            Title = "D65Cal 0.4.1";
+            Title = "D65Cal 0.5.0";
             Width = 1420;
             Height = 880;
             MinWidth = 1080;
@@ -526,7 +530,8 @@ namespace D65Cal {
                 col("R%", "RPct", 54);
                 col("G%", "GPct", 54);
                 col("B%", "BPct", 54);
-                col("CCT", "Cct", 54);
+                col("CCT", "Cct", 52);
+                col("Duv", "Duv", 66);
             } else {
                 col("x", "Cx", 62);
                 col("y", "Cy", 62);
@@ -905,12 +910,13 @@ namespace D65Cal {
             var opts = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             chkPostOverlay = new CheckBox { Content = "Sovrapponi Prima/Dopo", IsChecked = true, Margin = new Thickness(0, 0, 12, 0) };
             chkPostUv = new CheckBox { Content = "CIE 1976 u'v'", Margin = new Thickness(0, 0, 12, 0) };
-            chkPostZoom = new CheckBox { Content = "Zoom D65" };
+            chkPostZoom = new CheckBox { Content = "Zoom D65", Margin = new Thickness(0, 0, 12, 0) };
+            chkLockPreWhite = new CheckBox { Content = "Blocca W_pre su Post-Cal", IsChecked = false, ToolTip = "Se attivo, la serie Post-Cal usa lo stesso bianco di riferimento W_pre della Pre-Cal invece di riancorarsi al bianco post-calibrazione." };
             RoutedEventHandler chg = (s, e) => RefreshAllCharts();
             chkPostOverlay.Checked += chg; chkPostOverlay.Unchecked += chg;
             chkPostUv.Checked += chg; chkPostUv.Unchecked += chg;
             chkPostZoom.Checked += chg; chkPostZoom.Unchecked += chg;
-            opts.Children.Add(chkPostOverlay); opts.Children.Add(chkPostUv); opts.Children.Add(chkPostZoom);
+            opts.Children.Add(chkPostOverlay); opts.Children.Add(chkPostUv); opts.Children.Add(chkPostZoom); opts.Children.Add(chkLockPreWhite);
 
             var btns = new StackPanel { Orientation = Orientation.Horizontal };
             var bPost = new Button { Content = "Acquisisci Post-Cal (Dopo)", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 0, 6, 0) };
@@ -921,8 +927,14 @@ namespace D65Cal {
             DockPanel.SetDock(btns, Dock.Right);
             bar.Children.Add(btns); bar.Children.Add(opts);
 
+            var barWrap = new StackPanel();
+            barWrap.Children.Add(bar);
+            txtPostWhiteRef = new TextBlock { Text = "Riferimento Bianco SDR: —", FontFamily = StudioTheme.MonoFontFamily, FontSize = 10.8, Margin = new Thickness(0, 4, 0, 0) };
+            txtPostWhiteRef.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+            barWrap.Children.Add(txtPostWhiteRef);
+
             var top = new StackPanel();
-            top.Children.Add(StripBox(bar));
+            top.Children.Add(StripBox(barWrap));
             top.Children.Add(KpiStrip(
                 Tuple.Create<string, Action<TextBlock>>("ΔE Medio (Prima → Dopo)", v => kpiPostAvg = v),
                 Tuple.Create<string, Action<TextBlock>>("ΔE Max (Prima → Dopo)", v => kpiPostMax = v),
@@ -1646,7 +1658,10 @@ namespace D65Cal {
                     OpenSurface(cfg, running);
                     using (var report = new Report(cfg, phase + " · " + Patterns.Names[kind])) {
                         var engine = BuildEngine(cfg, meter, report, ct);
-                        if (!cfg.Hdr && cfg.RelativeSdr && !cfg.PatternOnly && (kind == 1 || kind == 11 || !cfg.HasSdrAnchor)) {
+                        bool lockToPre = phase == "Dopo" && !cfg.Hdr && cfg.RelativeSdr && !double.IsNaN(preRefWhite) && (bool)Dispatcher.Invoke(new Func<bool>(() => chkLockPreWhite.IsChecked == true));
+                        if (lockToPre) {
+                            cfg.MeasuredWhite = preRefWhite;
+                        } else if (!cfg.Hdr && cfg.RelativeSdr && !cfg.PatternOnly && (kind == 1 || kind == 11 || !cfg.HasSdrAnchor)) {
                             engine.AnchorSdr(true);
                             Dispatcher.Invoke(() => {
                                 setup.MeasuredWhite = cfg.MeasuredWhite;
@@ -1654,6 +1669,10 @@ namespace D65Cal {
                                 drawer.UpdateAnchorLabel();
                             });
                         }
+                        if (phase == "Prima") preRefWhite = cfg.EffectiveWhite;
+                        else if (phase == "Dopo") postRefWhite = cfg.EffectiveWhite;
+                        report.PreRefWhite = preRefWhite;
+                        report.PostRefWhite = postRefWhite;
                         var seq = Patterns.Series(cfg, kind);
                         totalPatches = seq.Count;
                         int n = 0;
@@ -1754,6 +1773,10 @@ namespace D65Cal {
                         }));
                         try {
                             engine.Auto(controls, report.FileName("backup.json"), opts);
+                            preRefWhite = cfg.EffectiveWhite;
+                            postRefWhite = cfg.EffectiveWhite;
+                            report.PreRefWhite = preRefWhite;
+                            report.PostRefWhite = postRefWhite;
                             report.Complete(engine.Accepted ? "Completata · accettata" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato"));
                             lastReportPath = report.FileName("report.html");
                             Dispatcher.Invoke(() => {
@@ -1803,6 +1826,8 @@ namespace D65Cal {
                 return;
             }
             using (var rep = new Report(setup.Clone(), "Report Comparativo Pre / Post")) {
+                rep.PreRefWhite = preRefWhite;
+                rep.PostRefWhite = postRefWhite;
                 foreach (var r in preReadings) rep.Record("Prima", r);
                 foreach (var r in postReadings) rep.Record("Dopo", r);
                 rep.Complete("Report Comparativo Completo");
@@ -1816,9 +1841,10 @@ namespace D65Cal {
             var inv = CultureInfo.InvariantCulture;
             UpdatePatchSwatch(r.P);
             txtLivePatch.Text = r.P.Name;
+            string cctTxt = double.IsNaN(r.Temperature) ? "—"
+                : r.Temperature.ToString("F0", inv) + " K" + (double.IsNaN(r.Duv) ? "" : " (" + r.Duv.ToString("+0.0000;-0.0000", inv) + ")");
             txtLiveMetrics.Text = string.Format(inv, "Y: {0:F2} nit ({1:F2})  ·  CCT: {2}  ·  xy: {3}",
-                r.XYZ.Y, r.P.Target.Y,
-                double.IsNaN(r.Temperature) ? "—" : r.Temperature.ToString("F0", inv) + " K",
+                r.XYZ.Y, r.P.Target.Y, cctTxt,
                 double.IsNaN(r.xyY.X) ? "—" : r.xyY.X.ToString("F4", inv) + "/" + r.xyY.Y.ToString("F4", inv));
             txtLiveDelta.Text = "ΔE " + r.Delta.ToString("F2", inv);
             var dBrush = r.Delta <= (setup.Hdr ? 2.0 : 1.5) ? StudioTheme.Good : r.Delta <= (setup.Hdr ? 4.0 : 3.0) ? StudioTheme.Warn : StudioTheme.Bad;
@@ -1856,8 +1882,11 @@ namespace D65Cal {
             preGamma.SetData(preReadings, null, setup);
             preDe.SetData(preReadings, null, setup);
             if (preReadings.Count > 0) {
-                kpiPreAvg.Text = preReadings.Average(r => r.Delta).ToString("F2", inv);
-                kpiPreMax.Text = preReadings.Max(r => r.Delta).ToString("F2", inv);
+                var pv = preReadings.Where(r => r.IsStatisticValid).ToList();
+                var pu = pv.Count > 0 ? pv : preReadings;
+                string suf = pv.Count < preReadings.Count ? string.Format(inv, " ({0}/{1})", pv.Count, preReadings.Count) : "";
+                kpiPreAvg.Text = pu.Average(r => r.Delta).ToString("F2", inv) + suf;
+                kpiPreMax.Text = pu.Max(r => r.Delta).ToString("F2", inv);
                 kpiPrePeak.Text = preReadings.Max(r => r.XYZ.Y).ToString("F1", inv);
                 kpiPreGamut.Text = FormatGamut(preReadings);
             }
@@ -1913,9 +1942,13 @@ namespace D65Cal {
             postDe.SetData(resData, overlay, setup);
 
             if (postReadings.Count > 0) {
-                double pAvg = postReadings.Average(r => r.Delta), pMax = postReadings.Max(r => r.Delta);
+                var postV = postReadings.Where(r => r.IsStatisticValid).ToList();
+                var postU = postV.Count > 0 ? postV : postReadings;
+                double pAvg = postU.Average(r => r.Delta), pMax = postU.Max(r => r.Delta);
                 if (preReadings.Count > 0) {
-                    double bAvg = preReadings.Average(r => r.Delta), bMax = preReadings.Max(r => r.Delta);
+                    var preV = preReadings.Where(r => r.IsStatisticValid).ToList();
+                    var preU = preV.Count > 0 ? preV : preReadings;
+                    double bAvg = preU.Average(r => r.Delta), bMax = preU.Max(r => r.Delta);
                     double imp = bAvg > 0 ? 100.0 * (bAvg - pAvg) / bAvg : 0;
                     kpiPostAvg.Text = string.Format(inv, "{0:F2} → {1:F2}", bAvg, pAvg);
                     kpiPostMax.Text = string.Format(inv, "{0:F2} → {1:F2}", bMax, pMax);
@@ -1927,6 +1960,18 @@ namespace D65Cal {
                     kpiPostImp.Text = "—";
                 }
                 kpiPostGamut.Text = FormatGamut(postReadings);
+            }
+            if (txtPostWhiteRef != null) {
+                if (setup.Hdr) {
+                    txtPostWhiteRef.Text = string.Format(inv, "HDR10 PQ (Absolute Y) · Bianco diffuso {0:0} nit · Ginocchio Roll-Off {1:0} nit", setup.HdrDiffuseWhite, setup.HdrLinearPeak);
+                } else if (!double.IsNaN(preRefWhite) || !double.IsNaN(postRefWhite)) {
+                    double wp = double.IsNaN(preRefWhite) ? setup.EffectiveWhite : preRefWhite;
+                    double wa = double.IsNaN(postRefWhite) ? setup.EffectiveWhite : postRefWhite;
+                    double diff = Math.Abs(wa - wp) / Math.Max(1.0, wp) * 100.0;
+                    txtPostWhiteRef.Text = string.Format(inv, "Riferimento Bianco SDR ({0}): W_pre = {1:F2} nit → W_post = {2:F2} nit{3}",
+                        setup.RelativeSdr ? "Relative Y" : "Absolute Y", wp, wa,
+                        diff > 2.0 ? string.Format(inv, "  ⚠ scarto {0:F1}%", diff) : "  (coerente)");
+                }
             }
         }
 

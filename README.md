@@ -17,7 +17,10 @@ No browser wrapper, no local web server, no external installer dependencies — 
 - **Perceptual Metrics:**
   - **CIEDE2000** (validated in unit tests against Sharma, Wu & Dalal 2005 reference pairs within `≤ 0.00006`).
   - **ITU-R BT.2100 ICtCp** & **BT.2124 ΔE ITP** for HDR10.
-  - **McCamy CCT**, **CIE 1976 u'v'**, and **Sutherland–Hodgman Gamut Coverage %**.
+  - **Ohno (2013/2014) Planckian CCT & Duv** (CIE 1960 UCS), **CIE 1976 u'v'**, **Bradford D50 → D65** chromatic adaptation, and **Sutherland–Hodgman Gamut Coverage %**.
+  - **CIE 1931 xy Constant-Luminance Saturation Sweeps** (`25/50/75/100%` linear distance along D65 → Primary/Secondary at `75%` or `100%` stimulus, matching HCFR/Calman conventions).
+  - **Documented BabelColor Average ColorChecker 24** (D50 `xyY` → Bradford D50→D65 → target space, strictly separated from grayscale statistics).
+  - **HDR10 Linear PQ vs Roll-Off Separation:** Configurable TV linear knee (`Roll-Off (nit)`) excludes tone-mapped highlights and flagged readings from ΔE averages while preserving full roll-off analysis.
 
 ### Guided Desktop UI (`src/WpfUi/`)
 - **4-Zone Studio Layout (Dark & Light Themes):**
@@ -58,7 +61,17 @@ No Visual Studio or NuGet packages required. Run:
 build.cmd
 ```
 
-This compiles `D65Cal.exe` and `Test.exe` with zero warnings and executes the full automated metrology, hardware protocol, backup/restore, and staged calibration test suite (`620+` assertions).
+This compiles `D65Cal.exe` and `Test.exe` with zero warnings and executes the full automated metrology, hardware protocol, backup/restore, and staged calibration test suite (`646` assertions).
+
+### Independent Metrological Certification (`colour-science`)
+
+D65Cal's colorimetry and target generators are independently cross-verified (zero shared code) against [`colour-science`](https://github.com/colour-science/colour) across `10,000` RGB→XYZ→Lab triplets, all `1,024` 10-bit PQ levels, all `256` 8-bit SDR levels, all `34` official Sharma (2005) CIEDE2000 pairs, ITU-R BT.2100/2124 ICtCp & ΔE ITP, Ohno (2013) CCT + Duv, BabelColor 24, and CIE xy saturation sweeps.
+
+See [`validation/METROLOGY-REPORT.md`](validation/METROLOGY-REPORT.md), or reproduce locally:
+
+```cmd
+uv run --with colour-science --with scipy python validation/verify_metrology.py
+```
 
 To regenerate offline WPF UI snapshots into `.temp\d65-*.png`:
 

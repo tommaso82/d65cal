@@ -98,6 +98,34 @@ namespace D65Cal {
         public static readonly Matrix FromP3 = P3.Invert();
 
         public static readonly V D65 = new V(0.3127, 0.3290, 1.0).ToXYZ();
+        public static readonly V D50 = new V(0.34570291, 0.3585386, 1.0).ToXYZ();
+
+        // Canonical Bradford cone-response chromatic adaptation matrix (CIE / ICC / colour-science)
+        static readonly Matrix MBradford = new Matrix(
+            0.8951,  0.2664, -0.1614,
+           -0.7502,  1.7135,  0.0367,
+            0.0389, -0.0685,  1.0296
+        );
+        static readonly Matrix MBradfordInv = MBradford.Invert();
+
+        public static Matrix AdaptBradfordMatrix(V srcWhite, V dstWhite) {
+            V s = MBradford.Apply(srcWhite);
+            V d = MBradford.Apply(dstWhite);
+            double r0 = d.X / s.X, r1 = d.Y / s.Y, r2 = d.Z / s.Z;
+            var cols = new V[3];
+            V[] basis = { new V(1, 0, 0), new V(0, 1, 0), new V(0, 0, 1) };
+            for (int i = 0; i < 3; i++) {
+                V cone = MBradford.Apply(basis[i]);
+                cols[i] = MBradfordInv.Apply(new V(cone.X * r0, cone.Y * r1, cone.Z * r2));
+            }
+            return new Matrix(
+                cols[0].X, cols[1].X, cols[2].X,
+                cols[0].Y, cols[1].Y, cols[2].Y,
+                cols[0].Z, cols[1].Z, cols[2].Z
+            );
+        }
+
+        public static readonly Matrix BradfordD50ToD65 = AdaptBradfordMatrix(D50, D65);
 
         // SMPTE ST.2084 / ITU-R BT.2100 PQ constants
         const double M1 = 2610.0 / 16384.0;
@@ -153,9 +181,117 @@ namespace D65Cal {
             return new V(116.0 * y - 16.0, 500.0 * (LabF(a.X / D65.X) - y), 200.0 * (y - LabF(a.Z / D65.Z)));
         }
 
+        // CIE 1960 UCS (u, v) — note v = 2/3 * v' (used for Ohno Planckian CCT & Duv)
+        public static V UV1960(V xyz) {
+            double d = xyz.X + 15.0 * xyz.Y + 3.0 * xyz.Z;
+            if (d <= 0.0) return new V(double.NaN, double.NaN, 0.0);
+            return new V(4.0 * xyz.X / d, 6.0 * xyz.Y / d, 0.0);
+        }
+
+        // 62-point CIE 1931 2-deg Planckian locus (T, u, v) in CIE 1960 UCS (1000 K .. 26205 K, c2 = 1.4388e-2 m·K)
+        static readonly double[,] PlanckTable = {
+            {1000.00,0.44796288,0.35462962},{1055.00,0.43546307,0.35568941},{1113.02,0.42305995,0.35668610},
+            {1174.24,0.41080722,0.35760354},{1238.82,0.39875305,0.35842522},{1306.96,0.38694008,0.35913461},
+            {1378.84,0.37540554,0.35971536},{1454.68,0.36418142,0.36015172},{1534.69,0.35329484,0.36042889},
+            {1619.09,0.34276833,0.36053344},{1708.14,0.33262022,0.36045365},{1802.09,0.32286496,0.36017989},
+            {1901.21,0.31351342,0.35970493},{2005.77,0.30457324,0.35902418},{2116.09,0.29604898,0.35813583},
+            {2232.48,0.28794248,0.35704096},{2355.26,0.28025296,0.35574346},{2484.80,0.27297729,0.35424997},
+            {2621.47,0.26611019,0.35256967},{2765.65,0.25964440,0.35071400},{2917.76,0.25357092,0.34869637},
+            {3078.23,0.24787919,0.34653183},{3247.54,0.24255732,0.34423669},{3426.15,0.23759230,0.34182815},
+            {3614.59,0.23297019,0.33932397},{3813.39,0.22867635,0.33674215},{4023.13,0.22469557,0.33410057},
+            {4244.40,0.22101229,0.33141681},{4477.84,0.21761073,0.32870785},{4724.12,0.21447506,0.32598987},
+            {4983.95,0.21158948,0.32327811},{5258.07,0.20893838,0.32058671},{5547.26,0.20650642,0.31792862},
+            {5852.36,0.20427861,0.31531550},{6174.24,0.20224043,0.31275766},{6513.83,0.20037785,0.31026408},
+            {6872.09,0.19867744,0.30784235},{7250.05,0.19712636,0.30549875},{7648.80,0.19571246,0.30323825},
+            {8069.49,0.19442427,0.30106461},{8513.31,0.19325100,0.29898043},{8981.54,0.19218261,0.29698728},
+            {9475.53,0.19120974,0.29508576},{9996.68,0.19032374,0.29327564},{10546.50,0.18951664,0.29155596},
+            {11126.55,0.18878112,0.28992514},{11738.51,0.18811048,0.28838106},{12384.13,0.18749860,0.28692121},
+            {13065.26,0.18693993,0.28554273},{13783.85,0.18642943,0.28424252},{14541.96,0.18596253,0.28301732},
+            {15341.77,0.18553510,0.28186372},{16185.57,0.18514341,0.28077831},{17075.77,0.18478411,0.27975764},
+            {18014.94,0.18445416,0.27879829},{19005.76,0.18415084,0.27789692},{20051.08,0.18387170,0.27705027},
+            {21153.89,0.18361453,0.27625517},{22317.35,0.18337735,0.27550859},{23544.81,0.18315836,0.27480763},
+            {24839.77,0.18295595,0.27414951},{26205.96,0.18276867,0.27353160}
+        };
+
+        // Ohno (2013/2014) parabolic + triangular Planckian CCT & Duv in CIE 1960 UCS (accurate to ~0.1 K & 1e-5 Duv)
+        public static void CctDuv(V xy, out double cct, out double duv) {
+            cct = double.NaN;
+            duv = double.NaN;
+            if (double.IsNaN(xy.X) || double.IsNaN(xy.Y) || xy.Y <= 0.0) return;
+            double denom = -2.0 * xy.X + 12.0 * xy.Y + 3.0;
+            if (denom <= 0.0) return;
+            double u = 4.0 * xy.X / denom;
+            double v = 6.0 * xy.Y / denom;
+
+            int n = PlanckTable.GetLength(0);
+            int m = 0;
+            double minD2 = double.MaxValue;
+            for (int i = 0; i < n; i++) {
+                double du = u - PlanckTable[i, 1];
+                double dv = v - PlanckTable[i, 2];
+                double d2 = du * du + dv * dv;
+                if (d2 < minD2) { minD2 = d2; m = i; }
+            }
+            if (m == 0) m = 1;
+            else if (m == n - 1) m = n - 2;
+
+            double tPrev = PlanckTable[m - 1, 0], uPrev = PlanckTable[m - 1, 1], vPrev = PlanckTable[m - 1, 2];
+            double tCurr = PlanckTable[m, 0],     uCurr = PlanckTable[m, 1],     vCurr = PlanckTable[m, 2];
+            double tNext = PlanckTable[m + 1, 0], uNext = PlanckTable[m + 1, 1], vNext = PlanckTable[m + 1, 2];
+
+            // Fit quadratic parametric locus (u(M), v(M)) in mired space M = 1e6 / T (uniform speed along Planckian locus)
+            double m0 = 1e6 / tPrev, m1 = 1e6 / tCurr, m2 = 1e6 / tNext;
+            Func<double, double, double, double, double> lagr = (x, y0, y1, y2) =>
+                y0 * (x - m1) * (x - m2) / ((m0 - m1) * (m0 - m2)) +
+                y1 * (x - m0) * (x - m2) / ((m1 - m0) * (m1 - m2)) +
+                y2 * (x - m0) * (x - m1) / ((m2 - m0) * (m2 - m1));
+
+            // Initial minimum from exact quadratic fit of squared distance d^2(M), refined by 4 Newton-Raphson steps
+            double f0 = Sq(u - uPrev) + Sq(v - vPrev);
+            double f1 = Sq(u - uCurr) + Sq(v - vCurr);
+            double f2 = Sq(u - uNext) + Sq(v - vNext);
+            double den = (m0 - m1) * (m0 - m2) * (m1 - m2);
+            double qa = (m2 * (f1 - f0) + m1 * (f0 - f2) + m0 * (f2 - f1)) / den;
+            double qb = (m2 * m2 * (f0 - f1) + m1 * m1 * (f2 - f0) + m0 * m0 * (f1 - f2)) / den;
+            double mBest = (Math.Abs(qa) > 1e-24) ? (-qb / (2.0 * qa)) : m1;
+            double mLo = Math.Min(m0, m2), mHi = Math.Max(m0, m2);
+            mBest = Clamp(mBest, mLo, mHi);
+
+            // Refine exact closest point on the quadratic curve (u(M), v(M)) via golden-section / secant refinement
+            double h = (mHi - mLo) * 1e-4;
+            for (int iter = 0; iter < 6; iter++) {
+                double um = lagr(mBest, uPrev, uCurr, uNext), vm = lagr(mBest, vPrev, vCurr, vNext);
+                double up = lagr(mBest + h, uPrev, uCurr, uNext), vp = lagr(mBest + h, vPrev, vCurr, vNext);
+                double un = lagr(mBest - h, uPrev, uCurr, uNext), vn = lagr(mBest - h, vPrev, vCurr, vNext);
+                double fp = Sq(u - up) + Sq(v - vp);
+                double fm = Sq(u - um) + Sq(v - vm);
+                double fn = Sq(u - un) + Sq(v - vn);
+                double d1 = (fp - fn) / (2.0 * h);
+                double d2 = (fp - 2.0 * fm + fn) / (h * h);
+                if (d2 <= 1e-24) break;
+                double step = Clamp(d1 / d2, -(mHi - mLo) * 0.25, (mHi - mLo) * 0.25);
+                mBest = Clamp(mBest - step, mLo, mHi);
+                if (Math.Abs(step) < 1e-7) break;
+            }
+
+            double uL = lagr(mBest, uPrev, uCurr, uNext);
+            double vL = lagr(mBest, vPrev, vCurr, vNext);
+            double duL = lagr(mBest + h, uPrev, uCurr, uNext) - lagr(mBest - h, uPrev, uCurr, uNext);
+            double dvL = lagr(mBest + h, vPrev, vCurr, vNext) - lagr(mBest - h, vPrev, vCurr, vNext);
+            // Cross product with increasing-T tangent (-duL, -dvL): positive v above locus => Duv > 0
+            double cross = (-duL) * (v - vL) - (-dvL) * (u - uL);
+            double sign = cross >= 0.0 ? 1.0 : -1.0;
+            // In CIE 1960 UCS, increasing T moves left (du < 0), so above locus has cross > 0 when (-du)*dv_err > 0
+            if (Math.Abs(duL) > 1e-12) sign = ((v - vL) - (dvL / duL) * (u - uL)) >= 0.0 ? 1.0 : -1.0;
+
+            cct = 1e6 / mBest;
+            duv = sign * Math.Sqrt(Sq(u - uL) + Sq(v - vL));
+        }
+
         public static double CCT(V xy) {
-            double n = (xy.X - 0.3320) / (0.1858 - xy.Y);
-            return 449.0 * n * n * n + 3525.0 * n * n + 6823.3 * n + 5520.33;
+            double t, d;
+            CctDuv(xy, out t, out d);
+            return t;
         }
 
         public static V ICtCp(V rgb2020) {

@@ -10,7 +10,7 @@ namespace D65Cal {
             "Scala dei grigi",
             "Primari e secondari",
             "Saturazioni (100% stimolo)",
-            "ColorChecker · 24 sRGB",
+            "ColorChecker · 24 BabelColor",
             "Clipping nero e bianco",
             "Finestre FALD",
             "Mastering 1000 / 4000",
@@ -32,22 +32,62 @@ namespace D65Cal {
             new V(1, 1, 0)
         };
 
-        // Approximate classic 24-patch sRGB encodings (illustrative, non-certified chart metrology)
-        static readonly string[] Chart = (
-            "735244 c29682 627a9d 576c43 8580b1 67bdaa " +
-            "d67e2c 505ba6 c15a63 5e3c6c 9dbc40 e0a32e " +
-            "383d96 469449 af363c e7c71f bb5695 0885a1 " +
-            "f3f3f2 c8c8c8 a0a0a0 7a7a79 555555 343434"
-        ).Split(' ');
+        // Documented BabelColor Average ColorChecker 24 dataset (CIE 1931 2-deg xyY under Illuminant D50: 0.34570291, 0.3585386).
+        // Adapted analytically to D65 via Bradford chromatic adaptation before encoding into Rec.709 / BT.2020.
+        public static readonly double[,] BabelColorD50 = {
+            { 0.432500, 0.378800, 0.103400 }, //  1 Dark Skin
+            { 0.419100, 0.374800, 0.352500 }, //  2 Light Skin
+            { 0.276100, 0.300400, 0.184700 }, //  3 Blue Sky
+            { 0.370000, 0.450100, 0.133500 }, //  4 Foliage
+            { 0.302000, 0.287700, 0.232400 }, //  5 Blue Flower
+            { 0.285600, 0.391000, 0.417400 }, //  6 Bluish Green
+            { 0.529100, 0.407500, 0.311700 }, //  7 Orange
+            { 0.233900, 0.215500, 0.114000 }, //  8 Purplish Blue
+            { 0.500800, 0.329300, 0.197900 }, //  9 Moderate Red
+            { 0.332600, 0.255600, 0.064400 }, // 10 Purple
+            { 0.398900, 0.499800, 0.443500 }, // 11 Yellow Green
+            { 0.496200, 0.442800, 0.435800 }, // 12 Orange Yellow
+            { 0.204000, 0.169600, 0.057900 }, // 13 Blue
+            { 0.327000, 0.503300, 0.230700 }, // 14 Green
+            { 0.570900, 0.329800, 0.126800 }, // 15 Red
+            { 0.469400, 0.473200, 0.608100 }, // 16 Yellow
+            { 0.417700, 0.270400, 0.200700 }, // 17 Magenta
+            { 0.215100, 0.303700, 0.190300 }, // 18 Cyan (slightly out-of-gamut in Rec.709, clamped cleanly)
+            { 0.348800, 0.362800, 0.912900 }, // 19 White 9.5 (.05 D)
+            { 0.345100, 0.359600, 0.588500 }, // 20 Neutral 8 (.23 D)
+            { 0.344600, 0.359000, 0.359500 }, // 21 Neutral 6.5 (.44 D)
+            { 0.343800, 0.358900, 0.191200 }, // 22 Neutral 5 (.70 D)
+            { 0.342300, 0.357600, 0.089300 }, // 23 Neutral 3.5 (1.05 D)
+            { 0.343900, 0.356500, 0.032000 }  // 24 Black 2 (1.5 D)
+        };
 
-        static double SrgbToLinear(double c) {
-            c /= 255.0;
-            return c <= 0.04045 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4);
+        public static readonly string[] ColorCheckerNames = {
+            "Dark Skin", "Light Skin", "Blue Sky", "Foliage", "Blue Flower", "Bluish Green",
+            "Orange", "Purplish Blue", "Moderate Red", "Purple", "Yellow Green", "Orange Yellow",
+            "Blue", "Green", "Red", "Yellow", "Magenta", "Cyan",
+            "White 9.5", "Neutral 8", "Neutral 6.5", "Neutral 5", "Neutral 3.5", "Black 2"
+        };
+
+        // Creates a ColorChecker patch from BabelColor D50 xyY -> Bradford D50->D65 -> target RGB space.
+        // Note: grey is ALWAYS false (even on patches 19..24, which have slight paper chromaticity offsets vs pure D65).
+        public static Patch ColorCheckerPatch(Setup c, int index, double refWhite) {
+            V xyzD50 = new V(BabelColorD50[index, 0], BabelColorD50[index, 1], BabelColorD50[index, 2]).ToXYZ();
+            V xyzD65 = Science.BradfordD50ToD65.Apply(xyzD50) * refWhite;
+            V rgbLin = c.Inverse.Apply(xyzD65).Map(v => Math.Max(0.0, v));
+            return new Patch(c, "CC " + (index + 1), rgbLin.Map(c.Encode).Map(c.Code), false);
         }
 
+        // Standard HCFR/Calman CIE 1931 xy linear saturation sweep at constant luminance Y = Y_primary(level):
+        // x(s) = x_D65 + s * (x_P - x_D65), y(s) = y_D65 + s * (y_P - y_D65), Y(s) = Y_P(level).
         public static Patch Colour(Setup c, int i, double sat, double level, bool wide = false, string levelTag = null) {
-            V rgb = (Axes[i] * sat + V.Grey(1.0 - sat)) * level;
-            if (c.Hdr && !wide) rgb = Science.From2020.Apply(Science.P3.Apply(rgb));
+            Matrix gamutM = wide ? Science.R2020 : (c.Hdr ? Science.P3 : Science.R709);
+            V xyz100 = gamutM.Apply(Axes[i] * level);
+            V xyP = xyz100.XYy();
+            V xyW = Science.D65.XYy();
+            double xs = xyW.X + sat * (xyP.X - xyW.X);
+            double ys = xyW.Y + sat * (xyP.Y - xyW.Y);
+            V xyzTarget = new V(xs, ys, xyz100.Y).ToXYZ();
+            V rgb = c.Inverse.Apply(xyzTarget).Map(v => Math.Max(0.0, v));
             string space = wide ? "2020 " : (c.Hdr ? "P3 " : "709 ");
             string lvlText = !string.IsNullOrEmpty(levelTag) ? levelTag : level.ToString("0.#", CultureInfo.InvariantCulture) + "n";
             string label = space + Six[i] + " " + Math.Round(sat * 100.0).ToString(CultureInfo.InvariantCulture) + "% · " + lvlText;
@@ -125,11 +165,8 @@ namespace D65Cal {
                     break;
                 }
                 case 4:
-                    for (int i = 0; i < Chart.Length; i++) {
-                        int hex = Convert.ToInt32(Chart[i], 16);
-                        V r = new V(hex >> 16, (hex >> 8) & 255, hex & 255).Map(SrgbToLinear) * lev;
-                        if (c.Hdr) r = Science.From2020.Apply(Science.R709.Apply(r));
-                        list.Add(new Patch(c, "CC " + (i + 1), r.Map(c.Encode).Map(c.Code), i >= 18));
+                    for (int i = 0; i < BabelColorD50.GetLength(0); i++) {
+                        list.Add(ColorCheckerPatch(c, i, lev));
                     }
                     break;
                 case 5: {
@@ -172,13 +209,10 @@ namespace D65Cal {
                         for (int i = 0; i < 6; i++) list.Add(Colour75(c, i, 0.75, false));
                         for (int i = 0; i < 6; i++) list.Add(Colour(c, i, 1.0, lev));
                     }
-                    // Representative skin tones + primaries from ColorChecker
+                    // Representative skin tones + primaries from BabelColor ColorChecker
                     int[] ccIdx = { 0, 1, 2, 3, 6, 8, 12, 13, 14, 15 };
                     foreach (int idx in ccIdx) {
-                        int hex = Convert.ToInt32(Chart[idx], 16);
-                        V r = new V(hex >> 16, (hex >> 8) & 255, hex & 255).Map(SrgbToLinear) * lev;
-                        if (c.Hdr) r = Science.From2020.Apply(Science.R709.Apply(r));
-                        list.Add(new Patch(c, "CC " + (idx + 1), r.Map(c.Encode).Map(c.Code), false));
+                        list.Add(ColorCheckerPatch(c, idx, lev));
                     }
                     break;
                 }

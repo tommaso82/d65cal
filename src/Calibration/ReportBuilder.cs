@@ -19,6 +19,8 @@ namespace D65Cal {
         public readonly string Name;
         readonly string folder;
         public Action<string, Reading> Notify;
+        public double PreRefWhite = double.NaN;
+        public double PostRefWhite = double.NaN;
         int id;
 
         // Approximate CIE 1931 2-deg spectral locus horseshoe (380nm..700nm) for offline SVG diagram
@@ -41,7 +43,7 @@ namespace D65Cal {
             table = Writer("risultati.csv");
             raw = Writer("campioni.csv");
             raw.WriteLine("id,replica,X,Y,Z");
-            table.WriteLine("id,fase,stimolo,R,G,B,area_pct,sfondo,master_nit,MaxCLL,MaxFALL,Xrif,Yrif,Zrif,X,Y,Z,x,y,sdX,sdY,sdZ,deltaE,rumoreDE,errore_nit,errore_pct,gamma,CCT_K,R_pct,G_pct,B_pct,delta_raggio_uv,stato,consiglio");
+            table.WriteLine("id,fase,stimolo,R,G,B,area_pct,sfondo,master_nit,MaxCLL,MaxFALL,Xrif,Yrif,Zrif,X,Y,Z,x,y,sdX,sdY,sdZ,deltaE,rumoreDE,errore_nit,errore_pct,gamma,CCT_K,Duv,roll_off,valido,R_pct,G_pct,B_pct,delta_raggio_uv,stato,consiglio");
             Log(job + " | " + c.Context + " | " + Name);
         }
 
@@ -77,7 +79,8 @@ namespace D65Cal {
                 c.Hdr ? p.Master : 0, c.Hdr ? p.CLL : 0, c.Hdr ? c.Fall : 0,
                 p.Target.X, p.Target.Y, p.Target.Z, r.XYZ.X, r.XYZ.Y, r.XYZ.Z, r.xyY.X, r.xyY.Y,
                 r.Deviation.X, r.Sigma, r.Deviation.Z, r.Delta, r.Noise, r.XYZ.Y - p.Target.Y,
-                r.Relative, r.Gamma, r.Temperature, r.Balance.X, r.Balance.Y, r.Balance.Z,
+                r.Relative, r.Gamma, r.Temperature, r.Duv, r.RollOff ? 1 : 0, r.IsStatisticValid ? 1 : 0,
+                r.Balance.X, r.Balance.Y, r.Balance.Z,
                 r.RadialError, r.Flag, r.Advice));
 
             if (phase.StartsWith("Prova") || phase == "Base" || phase == "Conferma") return;
@@ -120,29 +123,45 @@ namespace D65Cal {
                 c.Repeat, c.Delay, c.Floor, c.Ceiling, string.IsNullOrEmpty(c.Correction) ? "assente" : Html(c.Correction));
             b.Append("</div>");
 
-            // Pre vs Post comparison summary when both Prima and Finale/Dopo exist
+            // Pre vs Post comparison summary (strictly over valid in-range readings; explicitly reports W_pre vs W_post)
             List<Reading> pre = series.ContainsKey("Prima") ? series["Prima"] : null;
             List<Reading> post = series.ContainsKey("Finale") ? series["Finale"] : (series.ContainsKey("Dopo") ? series["Dopo"] : null);
             if (pre != null && post != null && pre.Count > 0 && post.Count > 0) {
-                double preAvg = pre.Average(r => r.Delta), postAvg = post.Average(r => r.Delta);
-                double preMax = pre.Max(r => r.Delta), postMax = post.Max(r => r.Delta);
+                var preVal = pre.Where(r => r.IsStatisticValid).ToList();
+                var postVal = post.Where(r => r.IsStatisticValid).ToList();
+                var preUse = preVal.Count > 0 ? preVal : pre;
+                var postUse = postVal.Count > 0 ? postVal : post;
+                double preAvg = preUse.Average(r => r.Delta), postAvg = postUse.Average(r => r.Delta);
+                double preMax = preUse.Max(r => r.Delta), postMax = postUse.Max(r => r.Delta);
                 double imp = preAvg > 0 ? 100.0 * (preAvg - postAvg) / preAvg : 0.0;
-                b.Append("<div class='card'><h2>Confronto Pre vs Post Calibrazione</h2><div class='kpis'>");
-                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Medio Prima</div><div class='val'>{0:F2}</div></div>", preAvg);
-                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Medio Dopo</div><div class='val {1}'>{0:F2}</div></div>", postAvg, postAvg <= 1.5 ? "good" : postAvg <= 3.0 ? "warn" : "bad");
+                b.Append("<div class='card'><h2>Confronto Pre vs Post Calibrazione (patch validi)</h2><div class='kpis'>");
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Medio Prima ({0}/{1})</div><div class='val'>{2:F2}</div></div>", preVal.Count, pre.Count, preAvg);
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Medio Dopo ({0}/{1})</div><div class='val {3}'>{2:F2}</div></div>", postVal.Count, post.Count, postAvg, postAvg <= 1.5 ? "good" : postAvg <= 3.0 ? "warn" : "bad");
                 b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Riduzione Errore</div><div class='val {1}'>{0:+0.0;-0.0}%</div></div>", -imp, imp > 0 ? "good" : "warn");
                 b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Massimo</div><div class='val'>{0:F2} → {1:F2}</div></div>", preMax, postMax);
-                b.Append("</div></div>");
+                b.Append("</div>");
+                if (!c.Hdr && !double.IsNaN(PreRefWhite) && !double.IsNaN(PostRefWhite)) {
+                    double wDiff = Math.Abs(PostRefWhite - PreRefWhite) / Math.Max(1.0, PreRefWhite) * 100.0;
+                    string wNote = wDiff > 2.0 ? " ⚠ (riferimenti bianco diversi del " + wDiff.ToString("F1", inv) + "%)" : " (riferimento coerente)";
+                    b.AppendFormat(inv, "<p style='color:#95aac0;font-size:12.5px;margin:4px 0 0'>Riferimento Bianco SDR ({0}): W_pre = <strong>{1:F2} nit</strong> → W_post = <strong>{2:F2} nit</strong>{3}</p>",
+                        c.RelativeSdr ? "Relative Y" : "Absolute Y", PreRefWhite, PostRefWhite, Html(wNote));
+                }
+                b.Append("</div>");
             }
 
             foreach (var pair in series) {
                 var rows = pair.Value;
                 if (rows.Count == 0) continue;
-                double avg = rows.Average(r => r.Delta);
-                double max = rows.Max(r => r.Delta);
+                var valid = rows.Where(r => r.IsStatisticValid).ToList();
+                var statRows = valid.Count > 0 ? valid : rows;
+                double avg = statRows.Average(r => r.Delta);
+                double max = statRows.Max(r => r.Delta);
+                int rollCnt = rows.Count(r => r.RollOff);
+                int flagCnt = rows.Count(r => r.Flag != "");
+                string extraStat = rollCnt > 0 ? string.Format(inv, " · {0} roll-off HDR", rollCnt) : "";
                 b.Append("<div class='card'>");
-                b.AppendFormat(inv, "<h2>{0} · ΔE medio {1:F2} · massimo {2:F2} · {3}/{4} avvisi</h2>",
-                    Html(pair.Key), avg, max, rows.Count(r => r.Flag != ""), rows.Count);
+                b.AppendFormat(inv, "<h2>{0} · ΔE medio {1:F2} · massimo {2:F2} · {3}/{4} validi ({5} avvisi{6})</h2>",
+                    Html(pair.Key), avg, max, valid.Count, rows.Count, flagCnt, extraStat);
                 b.Append("<div class='charts'>");
                 AppendDeltaSvg(b, rows, inv);
                 AppendCieSvg(b, rows, inv);
@@ -161,16 +180,17 @@ namespace D65Cal {
                     }
                 }
 
-                b.Append("<table><tr><th>Stimolo</th><th>Y rif.</th><th>Y nit</th><th>ΔE</th><th>σ Y</th><th>x</th><th>y</th><th>R/G/B %</th><th>CCT K</th><th>Gamma</th><th>Note</th></tr>");
+                b.Append("<table><tr><th>Stimolo</th><th>Y rif.</th><th>Y nit</th><th>ΔE</th><th>σ Y</th><th>x</th><th>y</th><th>R/G/B %</th><th>CCT K</th><th>Duv</th><th>Gamma</th><th>Note</th></tr>");
                 foreach (var r in rows) {
                     string rgbCol = r.P.Grey && r.XYZ.Y > 0
                         ? string.Format(inv, "{0:F1}/{1:F1}/{2:F1}", r.Balance.X, r.Balance.Y, r.Balance.Z)
                         : "—";
-                    b.AppendFormat(inv, "<tr><td>{0}</td><td>{1:F3}</td><td>{2:F3}</td><td>{3:F2}</td><td>{4:F4}</td><td>{5:F4}</td><td>{6:F4}</td><td>{7}</td><td>{8}</td><td>{9}</td><td style='text-align:left'>{10}</td></tr>",
+                    b.AppendFormat(inv, "<tr><td>{0}</td><td>{1:F3}</td><td>{2:F3}</td><td>{3:F2}</td><td>{4:F4}</td><td>{5:F4}</td><td>{6:F4}</td><td>{7}</td><td>{8}</td><td>{9}</td><td>{10}</td><td style='text-align:left'>{11}</td></tr>",
                         Html(r.P.Name), r.P.Target.Y, r.XYZ.Y, r.Delta, r.Sigma, r.xyY.X, r.xyY.Y, rgbCol,
                         double.IsNaN(r.Temperature) ? "—" : r.Temperature.ToString("F0", inv),
+                        double.IsNaN(r.Duv) ? "—" : r.Duv.ToString("+0.0000;-0.0000", inv),
                         double.IsNaN(r.Gamma) ? "—" : r.Gamma.ToString("F2", inv),
-                        Html((r.Flag == "" ? "" : "[" + r.Flag + "] ") + r.Advice));
+                        Html((r.Flag == "" ? "" : "[" + r.Flag + "] ") + (r.RollOff ? "[Roll-Off] " : "") + r.Advice));
                 }
                 b.Append("</table></div>");
             }
