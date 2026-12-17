@@ -9,6 +9,7 @@ namespace D65Cal {
         bool IsRealHardware { get; }
         int[] Snapshot();
         void Change(int index, int value);
+        void RestoreState(int[] targetValues, Action<string> log);
         int MinBound(int index);
         int MaxBound(int index);
         int Bound(int index);
@@ -50,6 +51,17 @@ namespace D65Cal {
             if (!Connected) throw new IOException("Connessione persa");
             if (value < MinBound(index) || value > MaxBound(index)) throw new ArgumentOutOfRangeException("value");
             values[index] = value;
+        }
+
+        public void RestoreState(int[] targetValues, Action<string> log) {
+            if (!Connected) throw new IOException("Connessione persa");
+            if (targetValues == null || targetValues.Length != values.Length) throw new InvalidDataException("Backup incompatibile");
+            for (int i = 0; i < values.Length; i++) {
+                if (values[i] != targetValues[i]) {
+                    if (log != null) log("SIM · ripristino " + Label(i) + " " + values[i] + " → " + targetValues[i]);
+                    Change(i, targetValues[i]);
+                }
+            }
         }
 
         public static string Label(int i) {

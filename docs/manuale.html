@@ -2,7 +2,7 @@
 <html lang="it">
 <head>
 <meta charset="utf-8">
-<title>D65Cal 0.5.1 — Manuale Completo For Dummies</title>
+<title>D65Cal 0.5.2 — Manuale Completo For Dummies</title>
 <style>
   @page {
     size: A4;
@@ -249,7 +249,7 @@
 <section class="cover">
   <div class="cover-top">
     <div class="cover-brand">D65Cal · STUDIO DI CALIBRAZIONE DISPLAY</div>
-    <div class="cover-ver">VERSIONE 0.5.1 · GPL-3.0</div>
+    <div class="cover-ver">VERSIONE 0.5.2 · GPL-3.0</div>
   </div>
   <div class="cover-hero">
     <div class="cover-kicker">Guida Completa “For Dummies” — Dalla A alla Z</div>
@@ -265,7 +265,7 @@
       <div class="cover-badge">Validazione colour-science 0.4.7 (12/12 PASS)</div>
     </div>
     <div class="cover-shot">
-      <img src="../.temp/d65-dark-grayscale-ddc.png" alt="Schermata principale D65Cal 0.5.1">
+      <img src="../.temp/d65-dark-grayscale-ddc.png" alt="Schermata principale D65Cal 0.5.2">
     </div>
   </div>
   <div class="cover-foot">
@@ -517,7 +517,7 @@
   <table>
     <thead><tr><th style="width:31%">Controllo</th><th style="width:69%">Spiegazione completa</th></tr></thead>
     <tbody>
-      <tr><td><strong>Indirizzo IPv4 LAN del TV</strong></td><td>Inserisci l'IP privato locale del tuo TV Samsung (es. <code>192.168.2.5</code>). Viene ricordato automaticamente nel file locale <code>config-local.json</code> (mai condiviso su GitHub).</td></tr>
+      <tr><td><strong>Indirizzo IPv4 LAN del TV</strong></td><td>Inserisci l'IP privato locale del tuo TV Samsung (es. <code>192.168.1.100</code>). Viene ricordato automaticamente nel file locale <code>config-local.json</code> (mai condiviso su GitHub).</td></tr>
       <tr><td><span class="btn-chip">Verifica</span></td><td>Controlla velocemente che il TV risponda in rete locale e ne legge modello e stato accensione senza associare nulla.</td></tr>
       <tr><td><span class="btn-chip btn-primary">Associa e Leggi</span></td><td>Avvia il pairing TLS diretto su porta <code>1516</code>: ti mostra l'impronta SHA-256 del certificato del TV da confermare, poi dovrai premere <strong>Consenti</strong> sul popup che appare sullo schermo del TV. Subito dopo legge i parametri base e compila l'<strong>Audit Impostazioni Q90T</strong> (segnalando in giallo eventuali filtri accesi come <em>Ottimizzazione contrasto</em>, <em>Nitidezza &gt; 0</em>, <em>Digital Clean View</em>).</td></tr>
       <tr><td><span class="btn-chip">Rileggi</span></td><td>Aggiorna la lettura veloce dei parametri base del TV già associato.</td></tr>
@@ -718,7 +718,7 @@
       <ul>
         <li><strong>Whitelist rigorosa:</strong> D65Cal ammette <em>solo</em> comandi immagine documentati; blocca a livello di codice <code>factoryReset</code>, <code>powerControl</code>, rete o menu di servizio.</li>
         <li><strong>Verifica contesto continua:</strong> se durante una lettura o scrittura cambia ingresso HDMI, modalità immagine o curva gamma, D65Cal blocca immediatamente l'operazione.</li>
-        <li><strong>Readback su ogni scrittura:</strong> ogni valore scritto sul TV viene riletto e confrontato subito.</li>
+        <li><strong>Readback &amp; Rollback atomico su token indipendente:</strong> ogni valore scritto sul TV viene riletto e confrontato subito; se premi <kbd>Esc</kbd> o scatta un errore durante AutoCal, il rollback usa un token fresco dedicato (mai annullato!), ripristina solo i controlli realmente toccati e riporta allo stato originale anche <code>colorSpace</code> (es. <code>Auto</code>), <code>WB20PointMode</code> (es. <code>Off</code>) e i selettori menu.</li>
         <li><strong>Backup 20 punti senza modifiche RGB:</strong> sfoglia solo la tendina selettore (<code>WB20P.Interval</code> / <code>colorSpace.Color</code>) e la riporta sempre al valore iniziale nel blocco <code>finally</code>.</li>
       </ul>
     </div>
@@ -777,7 +777,7 @@
   </table>
 
   <h2>10.2 Validazione Numerica Indipendente (<code>colour-science 0.4.7</code>)</h2>
-  <p>Tutti i calcoli colorimetrici e i generatori di target di D65Cal 0.5.1 sono verificati numericamente senza codice condiviso tramite lo script riproducibile <code>validation/verify_metrology.py</code> (dipendenze bloccate in <code>validation/requirements.txt</code>) contro la libreria scientifica <strong>colour-science 0.4.7</strong> (<strong>12/12 suite PASS</strong> — validazione numerica indipendente, distinta da una certificazione formale di laboratorio accreditato):</p>
+  <p>Tutti i calcoli colorimetrici e i generatori di target di D65Cal 0.5.2 sono verificati numericamente senza codice condiviso tramite lo script riproducibile <code>validation/verify_metrology.py</code> (dipendenze bloccate in <code>validation/requirements.txt</code>) contro la libreria scientifica <strong>colour-science 0.4.7</strong> (<strong>12/12 suite PASS</strong> — validazione numerica indipendente, distinta da una certificazione formale di laboratorio accreditato):</p>
   <table>
     <thead><tr><th>Verifica Indipendente</th><th>Campioni</th><th>Scarto Massimo Misurato</th><th>Esito</th></tr></thead>
     <tbody>
@@ -811,7 +811,7 @@
   </p>
 
   <div class="footer-note">
-    <strong>D65Cal 0.5.1</strong> — Copyright © 2026 <strong>tommaso82</strong> · Software libero rilasciato sotto licenza <strong>GNU GPL-3.0</strong> · https://github.com/tommaso82/d65cal
+    <strong>D65Cal 0.5.2</strong> — Copyright © 2026 <strong>tommaso82</strong> · Software libero rilasciato sotto licenza <strong>GNU GPL-3.0</strong> · https://github.com/tommaso82/d65cal
   </div>
 </section>
 

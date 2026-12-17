@@ -386,6 +386,7 @@ namespace D65Cal {
         public double PostAvg;
         public double PostMax;
         public double ImprovementPct;
+        public bool ReferenceShifted;
         public bool HasCommon { get { return CommonValidCount > 0; } }
     }
 
@@ -402,7 +403,16 @@ namespace D65Cal {
             return s;
         }
 
-        // Strict Pre vs Post comparison on the exact intersection of patches valid in BOTH sessions.
+        // Physical patch identity: combines stimulus name, quantized RGB codes, window area, background code, and mastering level
+        // so Pre/Post comparisons never match patches measured under different signal/window settings.
+        public static string PatchKey(Patch p) {
+            if (p == null) return "";
+            return string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                "{0}|{1:0},{2:0},{3:0}|a={4:0.##}|bg={5:0}|m={6}|g={7}",
+                p.Name ?? "", p.Codes.X, p.Codes.Y, p.Codes.Z, p.Area, p.Back, p.Master, p.Grey ? 1 : 0);
+        }
+
+        // Strict Pre vs Post comparison on the exact intersection of physically identical patches valid in BOTH sessions.
         public static PairedComparison ComparePaired(IEnumerable<Reading> preRows, IEnumerable<Reading> postRows) {
             var pre = preRows == null ? new List<Reading>() : preRows.Where(r => r != null).ToList();
             var post = postRows == null ? new List<Reading>() : postRows.Where(r => r != null).ToList();
@@ -421,10 +431,10 @@ namespace D65Cal {
                 ImprovementPct = double.NaN
             };
 
-            // Group valid post patches by exact patch name (preserving order if duplicated)
+            // Group valid post patches by exact physical patch key (preserving order if duplicated)
             var postQueues = new Dictionary<string, Queue<Reading>>(StringComparer.OrdinalIgnoreCase);
             foreach (var r in postValid) {
-                string key = r.P != null ? (r.P.Name ?? "") : "";
+                string key = PatchKey(r.P);
                 Queue<Reading> q;
                 if (!postQueues.TryGetValue(key, out q)) { q = new Queue<Reading>(); postQueues[key] = q; }
                 q.Enqueue(r);
@@ -433,11 +443,16 @@ namespace D65Cal {
             var commonPre = new List<Reading>();
             var commonPost = new List<Reading>();
             foreach (var r in preValid) {
-                string key = r.P != null ? (r.P.Name ?? "") : "";
+                string key = PatchKey(r.P);
                 Queue<Reading> q;
                 if (postQueues.TryGetValue(key, out q) && q.Count > 0) {
+                    var pr = q.Dequeue();
                     commonPre.Add(r);
-                    commonPost.Add(q.Dequeue());
+                    commonPost.Add(pr);
+                    if (r.P != null && pr.P != null && r.P.Target.Y > 1.0) {
+                        double relDiff = Math.Abs(pr.P.Target.Y - r.P.Target.Y) / r.P.Target.Y;
+                        if (relDiff > 0.02) res.ReferenceShifted = true;
+                    }
                 }
             }
 
@@ -453,30 +468,41 @@ namespace D65Cal {
         }
 
         // Advisory estimator of the HDR10 tone-mapping roll-off knee (in nit) from measured PQ grayscale.
-        // Returns NaN if no compression (<92% tracking above 200 nit) is observed.
+        // Normalizes against linear mid-luminance tracking (50..220 nit) AND requires local slope < 0.65
+        // so a uniform EOTF tracking offset is never misidentified as tone-mapping roll-off.
         public static double EstimateHdrRollOff(IEnumerable<Reading> rows) {
             if (rows == null) return double.NaN;
             var greys = rows
-                .Where(r => r != null && r.P != null && r.P.Grey && r.Flag == "" && r.P.Target.Y >= 150.0 && r.XYZ.Y > 0.0)
+                .Where(r => r != null && r.P != null && r.P.Grey && r.Flag == "" && r.P.Target.Y >= 50.0 && r.XYZ.Y > 0.0)
                 .OrderBy(r => r.P.Target.Y)
                 .ToList();
-            if (greys.Count < 2) return double.NaN;
+            if (greys.Count < 3) return double.NaN;
+
+            var basePts = greys.Where(r => r.P.Target.Y >= 50.0 && r.P.Target.Y <= 220.0).Select(r => r.XYZ.Y / r.P.Target.Y).ToList();
+            double baselineRatio = basePts.Count > 0 ? Science.Clamp(basePts.Average(), 0.70, 1.30) : 1.0;
+
             double prevT = greys[0].P.Target.Y;
-            double prevR = greys[0].XYZ.Y / prevT;
+            double prevY = greys[0].XYZ.Y;
+            double prevRel = (prevY / prevT) / baselineRatio;
             for (int i = 1; i < greys.Count; i++) {
                 double curT = greys[i].P.Target.Y;
-                double curR = greys[i].XYZ.Y / curT;
-                if (curT >= 200.0 && curR < 0.90) {
+                double curY = greys[i].XYZ.Y;
+                double dT = curT - prevT;
+                if (dT < 10.0) continue;
+                double curRel = (curY / curT) / baselineRatio;
+                double localSlope = ((curY - prevY) / dT) / baselineRatio;
+                if (curT >= 200.0 && curRel < 0.90 && localSlope < 0.65) {
                     double knee = curT;
-                    if (prevR > 0.92 && prevR > curR) {
-                        double frac = (prevR - 0.92) / (prevR - curR);
-                        knee = prevT + Science.Clamp(frac, 0.0, 1.0) * (curT - prevT);
+                    if (prevRel > 0.92 && prevRel > curRel) {
+                        double frac = (prevRel - 0.92) / (prevRel - curRel);
+                        knee = prevT + Science.Clamp(frac, 0.0, 1.0) * dT;
                     }
                     knee = Math.Round(Science.Clamp(knee, 200.0, 4000.0) / 10.0) * 10.0;
                     return knee;
                 }
                 prevT = curT;
-                prevR = curR;
+                prevY = curY;
+                prevRel = curRel;
             }
             return double.NaN;
         }

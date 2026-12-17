@@ -72,19 +72,27 @@ namespace D65Cal {
         }
 
         public void Restore(int[] values) {
-            Check();
-            if (values.Length != last.Length ||
+            if (values == null || values.Length != last.Length ||
                 values.Where((v, i) => v < tv.MinBound(i) || v > tv.MaxBound(i)).Any()) {
                 throw new InvalidDataException("Backup incompatibile con i controlli attivi");
             }
-            for (int i = 0; i < values.Length; i++) Set(i, values[i]);
-            Check();
+            if (!tv.IsRealHardware) {
+                Check();
+                for (int i = 0; i < values.Length; i++) Set(i, values[i]);
+                Check();
+                return;
+            }
+            // Real hardware: delegate to RestoreState which uses a fresh independent cancellation token
+            // (so ESC/cancel during AutoCal never aborts rollback!) and restores colorSpace/WB20PointMode/selectors too.
+            tv.RestoreState(values, log);
+            last = (int[])tv.Snapshot().Clone();
         }
 
-        // Safe restore for catch blocks: logs restore errors without masking the original root exception.
+        // Safe restore for catch blocks: uses hardware-safe fresh token and logs errors without masking root exception.
         public void TryRestoreSafe(int[] values) {
             try {
                 Restore(values);
+                if (log != null) log("Ripristino automatico dello stato TV originale completato e verificato.");
             } catch (Exception ex) {
                 if (log != null) log("ATTENZIONE · ripristino automatico fallito: " + ex.Message);
             }

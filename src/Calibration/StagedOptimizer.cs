@@ -141,11 +141,33 @@ namespace D65Cal {
 
             int nW = C.RepeatsFor(C.EffectiveWhite);
             Patch whitePatch = Patterns.Gray(C, 100);
-            if (Display != null) Display(whitePatch);
-            var wRaw = CaptureRaw(whitePatch, nW);
-            V wXyz = wRaw.Aggregate(new V(), (a, b) => a + b) * (1.0 / wRaw.Length);
-            if (wXyz.Y > 5.0 && !double.IsNaN(wXyz.Y) && !double.IsInfinity(wXyz.Y)) {
-                C.MeasuredWhite = wXyz.Y;
+            Reading wRead = null;
+            int wRetries = 0;
+            while (true) {
+                if (Display != null) Display(whitePatch);
+                var wRaw = CaptureRaw(whitePatch, nW);
+                Stop.ThrowIfCancellationRequested();
+                wRead = new Reading(C, whitePatch, wRaw, "Ancoraggio");
+                if (wRead.Flag != "Instabile") break;
+                if (wRetries < MaxInstabilityRetries) {
+                    wRetries++;
+                    InstabilityRetries++;
+                    if (Log != null) {
+                        Log(string.Format(CultureInfo.InvariantCulture,
+                            "Ancoraggio Bianco 100% instabile (σ={0:F3} nit, noise={1:F2} ΔE) · nuovo tentativo {2}/{3}…",
+                            wRead.Sigma, wRead.Noise, wRetries, MaxInstabilityRetries));
+                    }
+                    if (C.Hardware && Stop.WaitHandle.WaitOne(Math.Max(600, C.Delay))) Stop.ThrowIfCancellationRequested();
+                    continue;
+                }
+                throw new InvalidDataException(string.Format(CultureInfo.InvariantCulture,
+                    "Ancoraggio SDR fallito: Bianco 100% persistentemente instabile dopo {0} tentativi (σ={1:F3} nit, noise={2:F2} ΔE). Verifica sonda/FALD o aumenta Attesa (ms).",
+                    MaxInstabilityRetries, wRead.Sigma, wRead.Noise));
+            }
+            if (wRead.XYZ.Y > 5.0 && !double.IsNaN(wRead.XYZ.Y) && !double.IsInfinity(wRead.XYZ.Y)) {
+                C.MeasuredWhite = wRead.XYZ.Y;
+            } else {
+                throw new InvalidDataException("Ancoraggio SDR fallito: luminanza Bianco 100% non valida (" + wRead.XYZ.Y.ToString("F3", CultureInfo.InvariantCulture) + " nit).");
             }
 
             int nB = 0;
@@ -171,8 +193,8 @@ namespace D65Cal {
             }
             if (Log != null) {
                 Log(string.Format(CultureInfo.InvariantCulture,
-                    "Ancoraggio SDR Relative Y · Bianco = {0:F2} nit ({1}x) · Nero = {2:F4} nit ({3}x)",
-                    C.EffectiveWhite, nW, C.EffectiveBlack, nB));
+                    "Ancoraggio SDR Relative Y · Bianco = {0:F2} nit ({1}x, σ={2:F3}) · Nero = {3:F4} nit ({4}x)",
+                    C.EffectiveWhite, nW, wRead.Sigma, C.EffectiveBlack, nB));
             }
         }
 
@@ -309,14 +331,13 @@ namespace D65Cal {
             PatchReads = 0;
             Accepted = false;
 
+            string expectedContext = tv.IsRealHardware ? tv.Context : C.Context;
+            var tx = new Transaction(tv, expectedContext, file, Log);
             if (!C.Hdr && C.RelativeSdr) {
                 EmitProgress("Ancoraggio SDR", "Misura bianco 100% e nero 0% reali (Relative Y)", 0, 5, 0);
                 AnchorSdr(true);
             }
-
-            string expectedContext = tv.IsRealHardware ? tv.Context : C.Context;
             var independent = Patterns.Fit(C, true);
-            var tx = new Transaction(tv, expectedContext, file, Log);
             int[] state = tv.Snapshot();
             bool doWb20 = opts.RunWb20 && state.Length > 26;
             int totalStages = (opts.RunEotf ? 1 : 0) + (opts.RunWb2 ? 1 : 0) +

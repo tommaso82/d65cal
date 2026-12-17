@@ -530,6 +530,134 @@ namespace D65Cal {
             Throws<InvalidOperationException>(() => eng.Sample(Patterns.Gray(eng.C, 80), "AbortBad"));
         }
 
+        static void Hardening052Tests() {
+            // 1) P0 Samsung Rollback under ALREADY-CANCELLED CancellationToken + restoration of colorSpace=Auto & WB20PointMode=Off + real hidden values
+            const string tok = "rollback_test_token";
+            var wb20Store = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
+            for (int step = 5; step <= 100; step += 5) {
+                wb20Store[step + "%"] = step == 10 ? new[] { 2, -1, 3 } : new[] { 0, 0, 0 };
+            }
+            var cmsStore = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase) {
+                { "Red", new[] { 48, 51, 49 } }, { "Green", new[] { 50, 50, 50 } }, { "Blue", new[] { 50, 50, 50 } },
+                { "Cyan", new[] { 50, 50, 50 } }, { "Magenta", new[] { 50, 50, 50 } }, { "Yellow", new[] { 50, 50, 50 } }
+            };
+            var store = new Fields {
+                { "inputSource", "HDMI1" }, { "pictureMode", "Movie" }, { "pictureSize", "16:9" },
+                { "brightness", 0 }, { "contrast", 45 }, { "sharpness", 0 }, { "color", 25 }, { "tint", 0 },
+                { "backlight", 13 }, { "localDimming", "Standard" }, { "contrastEnhancer", "Off" },
+                { "colorTone", "Warm2" }, { "gammaMode", "BT.1886" }, { "gamma.BT1886", 0 },
+                { "R-Gain", 10 }, { "G-Gain", 0 }, { "B-Gain", -2 },
+                { "R-Offset", 1 }, { "G-Offset", 0 }, { "B-Offset", -1 },
+                { "WB20PointMode", "Off" }, { "WB20P.Interval", "5%" },
+                { "RGBOnlyMode", "Off" }, { "colorSpace", "Auto" }, { "colorSpace.Color", "Red" },
+                { "digitalCleanView", "Off" }, { "filmMode", "Off" }, { "autoMotionPlus", "Off" }
+            };
+            Func<string, Fields, Fields> mock = (method, packet) => {
+                var p = packet.ContainsKey("params") ? packet["params"] as Fields : new Fields();
+                string curInt = Convert.ToString(store["WB20P.Interval"]);
+                string curAx = Convert.ToString(store["colorSpace.Color"]);
+                if (p != null && p.Count > 1) {
+                    foreach (var kv in p) {
+                        if (kv.Key == "AccessToken") continue;
+                        if (kv.Key == "WB20P.Red") wb20Store[curInt][0] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "WB20P.Green") wb20Store[curInt][1] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "WB20P.Blue") wb20Store[curInt][2] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "colorSpace.Red") cmsStore[curAx][0] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "colorSpace.Green") cmsStore[curAx][1] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "colorSpace.Blue") cmsStore[curAx][2] = Convert.ToInt32(kv.Value);
+                        else store[kv.Key] = kv.Value;
+                    }
+                    return new Fields { { "status", "ok" } };
+                }
+                if (method == "getTVStates") return new Fields { { "inputSource", store["inputSource"] }, { "pictureMode", store["pictureMode"] }, { "pictureSize", store["pictureSize"] } };
+                if (method == "getVideoStates") return new Fields { { "brightness", store["brightness"] }, { "contrast", store["contrast"] }, { "sharpness", store["sharpness"] }, { "color", store["color"] }, { "tint", store["tint"] } };
+                if (method == "WB2PointControl") return new Fields { { "R-Gain", store["R-Gain"] }, { "G-Gain", store["G-Gain"] }, { "B-Gain", store["B-Gain"] }, { "R-Offset", store["R-Offset"] }, { "G-Offset", store["G-Offset"] }, { "B-Offset", store["B-Offset"] } };
+                if (method == "WB20P.RedControl") return new Fields { { "WB20P.Red", wb20Store[curInt][0] } };
+                if (method == "WB20P.GreenControl") return new Fields { { "WB20P.Green", wb20Store[curInt][1] } };
+                if (method == "WB20P.BlueControl") return new Fields { { "WB20P.Blue", wb20Store[curInt][2] } };
+                if (method == "colorSpace.RedControl") return new Fields { { "colorSpace.Red", cmsStore[curAx][0] } };
+                if (method == "colorSpace.GreenControl") return new Fields { { "colorSpace.Green", cmsStore[curAx][1] } };
+                if (method == "colorSpace.BlueControl") return new Fields { { "colorSpace.Blue", cmsStore[curAx][2] } };
+                string key = method.EndsWith("Control") ? method.Substring(0, method.Length - 7) : method;
+                return store.ContainsKey(key) ? new Fields { { key, store[key] } } : new Fields();
+            };
+
+            var tv = new SamsungClient(mock, tok);
+            tv.SetWriteUnlocked(true);
+            var cfg = new Setup { Hdr = false, Multipoint = true };
+
+            using (var runCts = new CancellationTokenSource()) {
+                var ctrl = new SamsungTvControls(tv, cfg, runCts.Token);
+                using (var rep = new Report(cfg, "Test P0 Rollback")) {
+                    var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                    tx.Set(0, 14);  // R-Gain 10 -> 14
+                    tx.Set(8, 60);  // CMS Red (activates colorSpace=Custom, captures real 48 first, writes 60)
+                    tx.Set(29, 9);  // WB20 10% Red (activates WB20PointMode=On, captures real 2 first, writes 9)
+                    Assert(Convert.ToInt32(store["R-Gain"]) == 14, "P0 setup R-Gain modificato");
+                    Assert(Convert.ToString(store["colorSpace"]) == "Custom" && cmsStore["Red"][0] == 60, "P0 setup CMS attivato");
+                    Assert(Convert.ToString(store["WB20PointMode"]) == "On" && wb20Store["10%"][0] == 9, "P0 setup WB20 attivato");
+
+                    // Simulate user slamming ESC (cancelling the run token BEFORE rollback!)
+                    runCts.Cancel();
+                    tx.TryRestoreSafe(tx.Original);
+
+                    Assert(Convert.ToInt32(store["R-Gain"]) == 10, "P0 rollback R-Gain riuscito con token cancellato");
+                    Assert(Convert.ToString(store["colorSpace"]) == "Auto", "P0 rollback colorSpace ripristinato ad Auto");
+                    Assert(cmsStore["Red"][0] == 48, "P0 rollback CMS ripristinato al valore reale 48 (non 50 presunto)");
+                    Assert(Convert.ToString(store["WB20PointMode"]) == "Off", "P0 rollback WB20PointMode ripristinato a Off");
+                    Assert(Convert.ToString(store["WB20P.Interval"]) == "5%", "P0 rollback selettore WB20P.Interval ripristinato");
+                    Assert(wb20Store["10%"][0] == 2, "P0 rollback WB20 10% ripristinato al valore reale 2 (non 0 presunto)");
+                    rep.Complete("OK");
+                }
+            }
+
+            // 2) P0 Live Snapshot() detects external remote edit on real TV
+            using (var runCts2 = new CancellationTokenSource()) {
+                var ctrl2 = new SamsungTvControls(tv, new Setup { Hdr = false, Multipoint = false }, runCts2.Token);
+                using (var rep2 = new Report(cfg, "Test P0 Live Divergence")) {
+                    var tx2 = new Transaction(ctrl2, ctrl2.InitialTvContext, rep2.FileName("backup.json"), rep2.Log);
+                    store["R-Gain"] = 25; // External remote control change!
+                    Throws<IOException>(() => tx2.Set(1, 2));
+                    store["R-Gain"] = 10;
+                    rep2.Complete("OK");
+                }
+            }
+
+            // 3) P0 Missing mandatory base control throws instead of silently defaulting to 0
+            var savedRGain = store["R-Gain"];
+            store["R-Gain"] = null;
+            Throws<IOException>(() => new SamsungTvControls(tv, new Setup { Hdr = false }, CancellationToken.None));
+            store["R-Gain"] = savedRGain;
+
+            // 4) P1 Physical patch key rejects mismatched Area / Full-vs-Limited patches sharing the same Name ("50%")
+            var sdrFull = new Setup { Hdr = false, Limited = false, Area = 10, White = 100.0, Black = 0.01, RelativeSdr = false };
+            var sdrLim  = new Setup { Hdr = false, Limited = true,  Area = 10, White = 100.0, Black = 0.01, RelativeSdr = false };
+            var sdrA25  = new Setup { Hdr = false, Limited = false, Area = 25, White = 100.0, Black = 0.01, RelativeSdr = false };
+            var rFull = new Reading(sdrFull, Patterns.Gray(sdrFull, 50), new[] { Patterns.Gray(sdrFull, 50).Target, Patterns.Gray(sdrFull, 50).Target }, "Prima");
+            var rLim  = new Reading(sdrLim,  Patterns.Gray(sdrLim,  50), new[] { Patterns.Gray(sdrLim,  50).Target, Patterns.Gray(sdrLim,  50).Target }, "Dopo");
+            var rA25  = new Reading(sdrA25,  Patterns.Gray(sdrA25,  50), new[] { Patterns.Gray(sdrA25,  50).Target, Patterns.Gray(sdrA25,  50).Target }, "Dopo");
+            Assert(Metrics.ComparePaired(new[] { rFull }, new[] { rLim }).CommonValidCount == 0, "P1 ComparePaired non abbina Full vs Limited con stesso nome");
+            Assert(Metrics.ComparePaired(new[] { rFull }, new[] { rA25 }).CommonValidCount == 0, "P1 ComparePaired non abbina Area 10% vs 25% con stesso nome");
+
+            // 5) P1 AnchorSdr White 100% stability verification (recovers transient burst, throws on persistent instability)
+            var cm = new CountingFlakyMeter { UnstableCallsRemaining = 3 };
+            var engA = new Engine { C = new Setup { Hdr = false, RelativeSdr = true, Repeat = 3, DarkRepeat = 5, DarkThreshold = 5.0 }, Meter = cm };
+            engA.AnchorSdr(true);
+            Assert(engA.InstabilityRetries == 1 && engA.C.MeasuredWhite > 90.0, "P1 AnchorSdr recupera Bianco 100% instabile con retry");
+            cm.UnstableCallsRemaining = 50;
+            Throws<InvalidDataException>(() => engA.AnchorSdr(true));
+
+            // 6) P2 HDR Roll-Off estimator ignores uniform -15% EOTF tracking offset (no false tone-mapping knee!)
+            var hdr = new Setup { Hdr = true, HdrDiffuseWhite = 203.0, Ceiling = 2000.0 };
+            var uniformLow = new List<Reading>();
+            foreach (double nits in new[] { 60.0, 120.0, 200.0, 350.0, 500.0, 750.0, 1000.0 }) {
+                var gp = Patterns.Gray(hdr, nits);
+                double meas = nits * 0.85; // Constant -15% offset, slope = 0.85 (NO compression knee!)
+                uniformLow.Add(new Reading(hdr, gp, new[] { Science.D65 * meas, Science.D65 * meas }, "HDR"));
+            }
+            Assert(double.IsNaN(Metrics.EstimateHdrRollOff(uniformLow)), "P2 EstimateHdrRollOff ignora offset uniforme -15%");
+        }
+
         static void RenderWpfPreviews() {
             var app = new System.Windows.Application();
             var win = new MainWindow();
@@ -637,6 +765,7 @@ namespace D65Cal {
                 SamsungReadWriteTests();
                 GuardsAndExposureTests();
                 Hardening051Tests();
+                Hardening052Tests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
                     foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {

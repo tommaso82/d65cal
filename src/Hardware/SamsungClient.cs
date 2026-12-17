@@ -807,8 +807,16 @@ namespace D65Cal {
         }
     }
 
-    // Adapter exposing a real paired & unlocked Samsung TV to the Staged Calibration Engine (IControls)
+    // Adapter exposing a real paired & unlocked Samsung TV to the Staged Calibration Engine (IControls).
+    // Hardened rollback: uses an independent fresh timeout token during RestoreState (never the cancelled run token!),
+    // tracks exact pre-calibration mode toggles (colorSpace, WB20PointMode, selectors), never fabricates missing base values,
+    // and reads real CMS/WB20 values before first activation so rollback leaves the TV in its exact original state.
     public sealed class SamsungTvControls : IControls {
+        static readonly string[] Wb2Keys = { "R-Gain", "G-Gain", "B-Gain", "R-Offset", "G-Offset", "B-Offset" };
+        static readonly string[] CmsAxes = { "Red", "Green", "Blue", "Cyan", "Magenta", "Yellow" };
+        static readonly string[] CmsChKeys = { "colorSpace.Red", "colorSpace.Green", "colorSpace.Blue" };
+        static readonly string[] Wb20ChKeys = { "WB20P.Red", "WB20P.Green", "WB20P.Blue" };
+
         readonly SamsungClient tv;
         readonly Setup cfg;
         readonly CancellationToken ct;
@@ -816,6 +824,16 @@ namespace D65Cal {
         readonly string gammaKey;
         readonly bool multipoint;
         readonly int[] cache;
+        readonly int[] initialOnActivate;
+        readonly bool[] known;
+        readonly bool[] touched;
+
+        string initialColorSpace = "";
+        string initialCmsAxis = "";
+        string initialWb20Mode = "";
+        string initialWb20Interval = "";
+        bool cmsModeActivated;
+        bool wb20ModeActivated;
         string activeWbInterval = "";
         string activeCmsAxis = "";
 
@@ -836,48 +854,91 @@ namespace D65Cal {
             multipoint = setup.Multipoint;
             tvContext = tv.ReadActiveContext(ct);
             gammaKey = cfg.Hdr ? "gamma.ST2084" : "gamma.BT1886";
-            cache = new int[multipoint ? 86 : 26];
+            int len = multipoint ? 86 : 26;
+            cache = new int[len];
+            initialOnActivate = new int[len];
+            known = new bool[len];
+            touched = new bool[len];
             RefreshFromTv();
+        }
+
+        static bool TryParseInt(string s, out int v) {
+            return int.TryParse(s ?? "", NumberStyles.Integer, CultureInfo.InvariantCulture, out v);
         }
 
         void RefreshFromTv() {
             var snap = tv.CaptureFullWithGrids(false, ct, null);
-            string[] wbKeys = { "R-Gain", "G-Gain", "B-Gain", "R-Offset", "G-Offset", "B-Offset" };
+            if (!snap.ContextVerified) {
+                throw new IOException("Contesto TV instabile durante lo snapshot iniziale.");
+            }
+
+            // Capture exact pre-calibration mode flags & menu selectors so rollback restores them faithfully
+            snap.Values.TryGetValue("colorSpace", out initialColorSpace);
+            snap.Values.TryGetValue("colorSpace.Color", out initialCmsAxis);
+            snap.Values.TryGetValue("WB20PointMode", out initialWb20Mode);
+            snap.Values.TryGetValue("WB20P.Interval", out initialWb20Interval);
+            initialColorSpace = initialColorSpace ?? "";
+            initialCmsAxis = initialCmsAxis ?? "";
+            initialWb20Mode = initialWb20Mode ?? "";
+            initialWb20Interval = initialWb20Interval ?? "";
+
+            // Base WB 2pt controls MUST be genuinely read from TV (never defaulted to 0!)
             for (int i = 0; i < 6; i++) {
                 string v; int iv;
-                if (snap.Values.TryGetValue(wbKeys[i], out v) && int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv)) {
-                    cache[i] = iv;
+                if (!snap.Values.TryGetValue(Wb2Keys[i], out v) || !TryParseInt(v, out iv)) {
+                    throw new IOException("Lettura incompleta dal TV: parametro obbligatorio mancante (" + Wb2Keys[i] + ").");
                 }
+                cache[i] = iv;
+                initialOnActivate[i] = iv;
+                known[i] = true;
             }
             string gv; int giv;
-            if (snap.Values.TryGetValue(gammaKey, out gv) && int.TryParse(gv, NumberStyles.Integer, CultureInfo.InvariantCulture, out giv)) cache[6] = giv;
-            string shv; int shiv;
-            if (snap.Values.TryGetValue("brightness", out shv) && int.TryParse(shv, NumberStyles.Integer, CultureInfo.InvariantCulture, out shiv)) cache[7] = shiv;
+            if (!snap.Values.TryGetValue(gammaKey, out gv) || !TryParseInt(gv, out giv)) {
+                throw new IOException("Lettura incompleta dal TV: parametro gamma mancante (" + gammaKey + ").");
+            }
+            cache[6] = giv;
+            initialOnActivate[6] = giv;
+            known[6] = true;
 
-            // Populate real CMS values if colorSpace == Custom, else neutral 50
-            string[] axes = { "Red", "Green", "Blue", "Cyan", "Magenta", "Yellow" };
+            string shv; int shiv;
+            if (snap.Values.TryGetValue("brightness", out shv) && TryParseInt(shv, out shiv)) {
+                cache[7] = shiv;
+                initialOnActivate[7] = shiv;
+                known[7] = true;
+            }
+
+            // Populate real CMS values ONLY if actually read (colorSpace == Custom); otherwise keep known=false until activated!
             for (int ax = 0; ax < 6; ax++) {
                 int[] rgb;
-                if (snap.CmsGrid.TryGetValue(axes[ax], out rgb) && rgb != null && rgb.Length == 3) {
-                    cache[8 + ax * 3 + 0] = rgb[0];
-                    cache[8 + ax * 3 + 1] = rgb[1];
-                    cache[8 + ax * 3 + 2] = rgb[2];
+                if (snap.CmsGrid.TryGetValue(CmsAxes[ax], out rgb) && rgb != null && rgb.Length == 3) {
+                    for (int ch = 0; ch < 3; ch++) {
+                        int idx = 8 + ax * 3 + ch;
+                        cache[idx] = rgb[ch];
+                        initialOnActivate[idx] = rgb[ch];
+                        known[idx] = true;
+                    }
                 } else {
-                    cache[8 + ax * 3 + 0] = 50;
-                    cache[8 + ax * 3 + 1] = 50;
-                    cache[8 + ax * 3 + 2] = 50;
+                    for (int ch = 0; ch < 3; ch++) {
+                        int idx = 8 + ax * 3 + ch;
+                        cache[idx] = 50; // placeholder only for Transaction range validation; known[idx] stays false!
+                        initialOnActivate[idx] = 50;
+                        known[idx] = false;
+                    }
                 }
             }
 
-            // Populate real 20-point WB values (all 60 channels) when multipoint is active!
+            // Populate real 20-point WB values ONLY if actually read (WB20PointMode == On)
             if (cache.Length > 26) {
                 for (int node = 0; node < 20; node++) {
                     string interval = ((node + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
                     int[] rgb;
                     if (snap.Wb20Grid.TryGetValue(interval, out rgb) && rgb != null && rgb.Length == 3) {
-                        cache[26 + node * 3 + 0] = rgb[0];
-                        cache[26 + node * 3 + 1] = rgb[1];
-                        cache[26 + node * 3 + 2] = rgb[2];
+                        for (int ch = 0; ch < 3; ch++) {
+                            int idx = 26 + node * 3 + ch;
+                            cache[idx] = rgb[ch];
+                            initialOnActivate[idx] = rgb[ch];
+                            known[idx] = true;
+                        }
                     }
                 }
             }
@@ -899,43 +960,237 @@ namespace D65Cal {
 
         public int Bound(int index) { return MaxBound(index); }
 
+        // Performs a fast live read of WB2pt directly from the TV (1 single RPC) so Transaction.Check() detects
+        // external remote-control edits on real hardware instead of blindly trusting the in-memory cache.
         public int[] Snapshot() {
-            return (int[])cache.Clone();
+            var snap = (int[])cache.Clone();
+            if (!ct.IsCancellationRequested) {
+                var wb = tv.ReadMethod("WB2PointControl", ct);
+                for (int i = 0; i < 6; i++) {
+                    object val; int iv;
+                    if (wb != null && wb.TryGetValue(Wb2Keys[i], out val) && TryParseInt(Convert.ToString(val, CultureInfo.InvariantCulture), out iv)) {
+                        snap[i] = iv;
+                    }
+                }
+            }
+            return snap;
+        }
+
+        void EnsureCmsAxisKnown(int ax, CancellationToken token) {
+            string axis = CmsAxes[ax];
+            if (activeCmsAxis != axis) {
+                if (!string.Equals(initialColorSpace, "Custom", StringComparison.OrdinalIgnoreCase)) cmsModeActivated = true;
+                tv.WriteVerified("colorSpace", "Custom", tvContext, token);
+                if (string.IsNullOrEmpty(initialCmsAxis)) {
+                    initialCmsAxis = tv.ReadSingleValue("colorSpace.Color", token) ?? "";
+                }
+                tv.WriteVerified("colorSpace.Color", axis, tvContext, token);
+                activeCmsAxis = axis;
+            }
+            // If CMS started in Auto/Native, read the TV's real stored Custom RGB values into initialOnActivate
+            // BEFORE overwriting them (without mutating cache[] of untouched channels tracked by Transaction.last!).
+            for (int ch = 0; ch < 3; ch++) {
+                int idx = 8 + ax * 3 + ch;
+                if (!known[idx]) {
+                    int iv;
+                    if (TryParseInt(tv.ReadSingleValue(CmsChKeys[ch], token), out iv)) {
+                        initialOnActivate[idx] = iv;
+                        known[idx] = true;
+                    }
+                }
+            }
+        }
+
+        void EnsureWb20NodeKnown(int node, CancellationToken token) {
+            string interval = ((node + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
+            if (activeWbInterval != interval) {
+                if (!string.Equals(initialWb20Mode, "On", StringComparison.OrdinalIgnoreCase)) wb20ModeActivated = true;
+                tv.WriteVerified("WB20PointMode", "On", tvContext, token);
+                if (string.IsNullOrEmpty(initialWb20Interval)) {
+                    initialWb20Interval = tv.ReadSingleValue("WB20P.Interval", token) ?? "";
+                }
+                tv.WriteVerified("WB20P.Interval", interval, tvContext, token);
+                activeWbInterval = interval;
+            }
+            for (int ch = 0; ch < 3; ch++) {
+                int idx = 26 + node * 3 + ch;
+                if (!known[idx]) {
+                    int iv;
+                    if (TryParseInt(tv.ReadSingleValue(Wb20ChKeys[ch], token), out iv)) {
+                        initialOnActivate[idx] = iv;
+                        known[idx] = true;
+                    }
+                }
+            }
         }
 
         public void Change(int index, int value) {
             if (value < MinBound(index) || value > MaxBound(index)) throw new ArgumentOutOfRangeException("value");
-            if (cache[index] == value) return;
+            if (index == 7 && !known[7]) throw new IOException("Controllo Dettaglio ombre (brightness) non esposto dal TV.");
+            if (touched[index] && cache[index] == value) return;
 
             if (index < 6) {
-                string[] keys = { "R-Gain", "G-Gain", "B-Gain", "R-Offset", "G-Offset", "B-Offset" };
-                tv.WriteVerified(keys[index], value, tvContext, ct);
+                if (cache[index] == value) return;
+                tv.WriteVerified(Wb2Keys[index], value, tvContext, ct);
             } else if (index == 6) {
+                if (cache[index] == value) return;
                 tv.WriteVerified(gammaKey, value, tvContext, ct);
             } else if (index == 7) {
+                if (cache[index] == value) return;
                 tv.WriteVerified("brightness", value, tvContext, ct);
             } else if (index < 26) {
-                string[] axes = { "Red", "Green", "Blue", "Cyan", "Magenta", "Yellow" };
-                string[] channels = { "colorSpace.Red", "colorSpace.Green", "colorSpace.Blue" };
-                string axis = axes[(index - 8) / 3];
-                if (activeCmsAxis != axis) {
-                    tv.WriteVerified("colorSpace", "Custom", tvContext, ct);
-                    tv.WriteVerified("colorSpace.Color", axis, tvContext, ct);
-                    activeCmsAxis = axis;
-                }
-                tv.WriteVerified(channels[(index - 8) % 3], value, tvContext, ct);
+                int ax = (index - 8) / 3;
+                EnsureCmsAxisKnown(ax, ct);
+                int liveCur = touched[index] ? cache[index] : initialOnActivate[index];
+                if (liveCur != value) tv.WriteVerified(CmsChKeys[(index - 8) % 3], value, tvContext, ct);
             } else {
                 int node = (index - 26) / 3; // 0..19 => 5%..100%
-                string interval = ((node + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
-                string[] channels = { "WB20P.Red", "WB20P.Green", "WB20P.Blue" };
-                if (activeWbInterval != interval) {
-                    tv.WriteVerified("WB20PointMode", "On", tvContext, ct);
-                    tv.WriteVerified("WB20P.Interval", interval, tvContext, ct);
-                    activeWbInterval = interval;
-                }
-                tv.WriteVerified(channels[(index - 26) % 3], value, tvContext, ct);
+                EnsureWb20NodeKnown(node, ct);
+                int liveCur = touched[index] ? cache[index] : initialOnActivate[index];
+                if (liveCur != value) tv.WriteVerified(Wb20ChKeys[(index - 26) % 3], value, tvContext, ct);
             }
             cache[index] = value;
+            known[index] = true;
+            touched[index] = true;
+        }
+
+        // Hardware-safe atomic rollback using a FRESH independent timeout CancellationToken (never `this.ct`!).
+        // Restores ONLY controls actually touched (never writes guessed values!), restores original CMS & WB20 mode toggles
+        // (e.g. colorSpace back to Auto, WB20PointMode back to Off), and restores original menu selectors.
+        public void RestoreState(int[] targetValues, Action<string> log) {
+            using (var restoreCts = new CancellationTokenSource(25000)) {
+                CancellationToken rct = restoreCts.Token;
+                string liveCtx = tv.ReadActiveContext(rct);
+                if (!string.Equals(liveCtx, tvContext, StringComparison.OrdinalIgnoreCase)) {
+                    throw new IOException("Contesto TV cambiato prima del ripristino (" + tvContext + " → " + liveCtx + "). Ripristino interrotto per sicurezza.");
+                }
+
+                var errors = new List<string>();
+                Action<string, Action> safeStep = (label, op) => {
+                    try { op(); }
+                    catch (Exception ex) {
+                        string msg = label + ": " + ex.Message;
+                        errors.Add(msg);
+                        if (log != null) log("Ripristino avviso · " + msg);
+                    }
+                };
+
+                // 1) Base WB 2pt, EOTF & Shadow Detail (only controls actually touched)
+                for (int i = 0; i < 6; i++) {
+                    if (!touched[i] || !known[i]) continue;
+                    int tgt = targetValues[i];
+                    int idx = i;
+                    safeStep(Wb2Keys[idx], () => {
+                        if (cache[idx] != tgt) {
+                            tv.WriteVerified(Wb2Keys[idx], tgt, tvContext, rct);
+                            cache[idx] = tgt;
+                            if (log != null) log("TV · ripristino " + Wb2Keys[idx] + " → " + tgt);
+                        }
+                    });
+                }
+                if (touched[6] && known[6] && cache[6] != targetValues[6]) {
+                    int tgt = targetValues[6];
+                    safeStep(gammaKey, () => {
+                        tv.WriteVerified(gammaKey, tgt, tvContext, rct);
+                        cache[6] = tgt;
+                        if (log != null) log("TV · ripristino " + gammaKey + " → " + tgt);
+                    });
+                }
+                if (touched[7] && known[7] && cache[7] != targetValues[7]) {
+                    int tgt = targetValues[7];
+                    safeStep("brightness", () => {
+                        tv.WriteVerified("brightness", tgt, tvContext, rct);
+                        cache[7] = tgt;
+                        if (log != null) log("TV · ripristino brightness → " + tgt);
+                    });
+                }
+
+                // 2) CMS 6-Axis touched channels + restore original colorSpace.Color & colorSpace mode (e.g. Auto/Native!)
+                bool anyCmsTouched = cmsModeActivated;
+                for (int i = 8; i < 26; i++) if (touched[i]) anyCmsTouched = true;
+                if (anyCmsTouched) {
+                    for (int ax = 0; ax < 6; ax++) {
+                        bool axTouched = false;
+                        for (int ch = 0; ch < 3; ch++) if (touched[8 + ax * 3 + ch]) axTouched = true;
+                        if (!axTouched) continue;
+                        int axisIdx = ax;
+                        safeStep("CMS " + CmsAxes[axisIdx], () => {
+                            tv.WriteVerified("colorSpace", "Custom", tvContext, rct);
+                            tv.WriteVerified("colorSpace.Color", CmsAxes[axisIdx], tvContext, rct);
+                            activeCmsAxis = CmsAxes[axisIdx];
+                            for (int ch = 0; ch < 3; ch++) {
+                                int idx = 8 + axisIdx * 3 + ch;
+                                if (!touched[idx] || !known[idx]) continue;
+                                // If CMS started as Custom, restore targetValues; if started Auto/Native, restore real value captured on first activate!
+                                int tgt = string.Equals(initialColorSpace, "Custom", StringComparison.OrdinalIgnoreCase) ? targetValues[idx] : initialOnActivate[idx];
+                                if (cache[idx] != tgt) {
+                                    tv.WriteVerified(CmsChKeys[ch], tgt, tvContext, rct);
+                                    cache[idx] = tgt;
+                                    if (log != null) log("TV · ripristino CMS " + CmsAxes[axisIdx] + " " + CmsChKeys[ch] + " → " + tgt);
+                                }
+                            }
+                        });
+                    }
+                    if (!string.IsNullOrEmpty(initialCmsAxis) && CmsAxes.Any(a => string.Equals(a, initialCmsAxis, StringComparison.OrdinalIgnoreCase))) {
+                        safeStep("colorSpace.Color", () => {
+                            tv.WriteVerified("colorSpace.Color", initialCmsAxis, tvContext, rct);
+                            activeCmsAxis = initialCmsAxis;
+                        });
+                    }
+                    if (!string.IsNullOrEmpty(initialColorSpace) && !string.Equals(initialColorSpace, "Custom", StringComparison.OrdinalIgnoreCase)) {
+                        safeStep("colorSpace", () => {
+                            tv.WriteVerified("colorSpace", initialColorSpace, tvContext, rct);
+                            cmsModeActivated = false;
+                            if (log != null) log("TV · ripristino colorSpace → " + initialColorSpace);
+                        });
+                    }
+                }
+
+                // 3) WB 20-Point touched nodes + restore original WB20P.Interval & WB20PointMode (e.g. Off!)
+                bool anyWb20Touched = wb20ModeActivated;
+                for (int i = 26; i < cache.Length; i++) if (touched[i]) anyWb20Touched = true;
+                if (anyWb20Touched) {
+                    for (int node = 0; node < 20 && 26 + node * 3 + 2 < cache.Length; node++) {
+                        bool nTouched = false;
+                        for (int ch = 0; ch < 3; ch++) if (touched[26 + node * 3 + ch]) nTouched = true;
+                        if (!nTouched) continue;
+                        int nodeIdx = node;
+                        string interval = ((nodeIdx + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
+                        safeStep("WB20 " + interval, () => {
+                            tv.WriteVerified("WB20PointMode", "On", tvContext, rct);
+                            tv.WriteVerified("WB20P.Interval", interval, tvContext, rct);
+                            activeWbInterval = interval;
+                            for (int ch = 0; ch < 3; ch++) {
+                                int idx = 26 + nodeIdx * 3 + ch;
+                                if (!touched[idx] || !known[idx]) continue;
+                                int tgt = string.Equals(initialWb20Mode, "On", StringComparison.OrdinalIgnoreCase) ? targetValues[idx] : initialOnActivate[idx];
+                                if (cache[idx] != tgt) {
+                                    tv.WriteVerified(Wb20ChKeys[ch], tgt, tvContext, rct);
+                                    cache[idx] = tgt;
+                                    if (log != null) log("TV · ripristino WB20 " + interval + " " + Wb20ChKeys[ch] + " → " + tgt);
+                                }
+                            }
+                        });
+                    }
+                    if (!string.IsNullOrEmpty(initialWb20Interval) && SamsungProtocol.IsValidWb20Interval(initialWb20Interval)) {
+                        safeStep("WB20P.Interval", () => {
+                            tv.WriteVerified("WB20P.Interval", initialWb20Interval, tvContext, rct);
+                            activeWbInterval = initialWb20Interval;
+                        });
+                    }
+                    if (!string.IsNullOrEmpty(initialWb20Mode) && !string.Equals(initialWb20Mode, "On", StringComparison.OrdinalIgnoreCase)) {
+                        safeStep("WB20PointMode", () => {
+                            tv.WriteVerified("WB20PointMode", initialWb20Mode, tvContext, rct);
+                            wb20ModeActivated = false;
+                            if (log != null) log("TV · ripristino WB20PointMode → " + initialWb20Mode);
+                        });
+                    }
+                }
+
+                if (errors.Count > 0) {
+                    throw new IOException("Ripristino completato con " + errors.Count + " avvisi: " + string.Join(" | ", errors));
+                }
+            }
         }
     }
 }
