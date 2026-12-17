@@ -2,7 +2,7 @@
 <html lang="it">
 <head>
 <meta charset="utf-8">
-<title>D65Cal 0.5.3 — Manuale Completo For Dummies</title>
+<title>D65Cal 0.5.4 — Manuale Completo For Dummies</title>
 <style>
   @page {
     size: A4;
@@ -249,7 +249,7 @@
 <section class="cover">
   <div class="cover-top">
     <div class="cover-brand">D65Cal · STUDIO DI CALIBRAZIONE DISPLAY</div>
-    <div class="cover-ver">VERSIONE 0.5.3 · GPL-3.0</div>
+    <div class="cover-ver">VERSIONE 0.5.4 · GPL-3.0</div>
   </div>
   <div class="cover-hero">
     <div class="cover-kicker">Guida Completa “For Dummies” — Dalla A alla Z</div>
@@ -265,7 +265,7 @@
       <div class="cover-badge">Validazione colour-science 0.4.7 (12/12 PASS)</div>
     </div>
     <div class="cover-shot">
-      <img src="../.temp/d65-dark-grayscale-ddc.png" alt="Schermata principale D65Cal 0.5.3">
+      <img src="../.temp/d65-dark-grayscale-ddc.png" alt="Schermata principale D65Cal 0.5.4">
     </div>
   </div>
   <div class="cover-foot">
@@ -718,7 +718,7 @@
       <ul>
         <li><strong>Whitelist rigorosa:</strong> D65Cal ammette <em>solo</em> comandi immagine documentati; blocca a livello di codice <code>factoryReset</code>, <code>powerControl</code>, rete o menu di servizio.</li>
         <li><strong>Verifica contesto continua:</strong> se durante una lettura o scrittura cambia ingresso HDMI, modalità immagine o curva gamma, D65Cal blocca immediatamente l'operazione.</li>
-        <li><strong>Write-Intent, Journal SHA-256 &amp; Rollback verificato live:</strong> prima di ogni scrittura registra l'intenzione di modifica e aggiorna su disco il journal <code>tv-journal.json</code> (compatibile con <em>Ripristina da File Backup…</em>). Se premi <kbd>Esc</kbd> o cade la connessione prima della conferma, il rollback usa un token fresco dedicato, <strong>rilegge dal TV</strong> il valore reale (senza fidarsi della cache) e ripristina anche <code>colorSpace</code> (es. <code>Auto</code>), <code>WB20PointMode</code> (es. <code>Off</code>) e selettori menu.</li>
+        <li><strong>Journal fail-closed atomico (SHA-256 + <code>.prev</code>) &amp; Recovery post-crash:</strong> prima di ogni scrittura registra l'intenzione e sostituisce atomicamente (<code>File.Replace</code>, conservando <code>.prev</code>) il journal <code>tv-journal.json</code> — se il salvataggio fallisce, <strong>blocca la scrittura sul TV</strong>. Anche dopo un crash totale, <em>Ripristina da File Backup…</em> riattiva temporaneamente le griglie, ripristina tutti i valori e torna infine a <code>colorSpace</code> / <code>WB20PointMode</code> originali.</li>
         <li><strong>Backup 20 punti senza modifiche RGB:</strong> sfoglia solo la tendina selettore (<code>WB20P.Interval</code> / <code>colorSpace.Color</code>) e la riporta sempre al valore iniziale nel blocco <code>finally</code>.</li>
       </ul>
     </div>
@@ -777,7 +777,7 @@
   </table>
 
   <h2>10.2 Validazione Numerica Indipendente (<code>colour-science 0.4.7</code>)</h2>
-  <p>Tutti i calcoli colorimetrici e i generatori di target di D65Cal 0.5.3 sono verificati numericamente senza codice condiviso tramite lo script riproducibile <code>validation/verify_metrology.py</code> (dipendenze bloccate in <code>validation/requirements.txt</code>) contro la libreria scientifica <strong>colour-science 0.4.7</strong> (<strong>12/12 suite PASS</strong> — validazione numerica indipendente, distinta da una certificazione formale di laboratorio accreditato):</p>
+  <p>Tutti i calcoli colorimetrici e i generatori di target di D65Cal 0.5.4 sono verificati numericamente senza codice condiviso tramite lo script riproducibile <code>validation/verify_metrology.py</code> (dipendenze bloccate in <code>validation/requirements.txt</code>) contro la libreria scientifica <strong>colour-science 0.4.7</strong> (<strong>12/12 suite PASS</strong> — validazione numerica indipendente, distinta da una certificazione formale di laboratorio accreditato):</p>
   <table>
     <thead><tr><th>Verifica Indipendente</th><th>Campioni</th><th>Scarto Massimo Misurato</th><th>Esito</th></tr></thead>
     <tbody>
@@ -811,7 +811,7 @@
   </p>
 
   <div class="footer-note">
-    <strong>D65Cal 0.5.3</strong> — Copyright © 2026 <strong>tommaso82</strong> · Software libero rilasciato sotto licenza <strong>GNU GPL-3.0</strong> · https://github.com/tommaso82/d65cal
+    <strong>D65Cal 0.5.4</strong> — Copyright © 2026 <strong>tommaso82</strong> · Software libero rilasciato sotto licenza <strong>GNU GPL-3.0</strong> · https://github.com/tommaso82/d65cal
   </div>
 </section>
 

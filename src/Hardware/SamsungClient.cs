@@ -727,7 +727,7 @@ namespace D65Cal {
                 "backlight", "brightness", "contrast", "sharpness", "color", "tint",
                 "localDimming", "contrastEnhancer", "colorTone", "gamma.BT1886", "gamma.ST2084", "gamma.HLG",
                 "R-Gain", "G-Gain", "B-Gain", "R-Offset", "G-Offset", "B-Offset",
-                "WB20PointMode", "colorSpace", "digitalCleanView", "autoMotionPlus"
+                "digitalCleanView", "autoMotionPlus"
             };
             foreach (string key in order) {
                 string targetVal;
@@ -744,8 +744,12 @@ namespace D65Cal {
                 if (log != null) log("Ripristinato " + key + ": " + currentVal + " → " + targetVal);
             }
 
-            // Restore full 20-point WB grid (all 60 values!) if present in backup
+            // Restore full 20-point WB grid (all 60 values!) BEFORE restoring WB20PointMode (so Off never blocks grid access!)
             if (b.Wb20Grid != null && b.Wb20Grid.Count > 0) {
+                string curWb20Mode = ReadSingleValue("WB20PointMode", cancel);
+                if (!IsEq(curWb20Mode, "On")) {
+                    WriteVerified("WB20PointMode", "On", b.Context, cancel);
+                }
                 string origInt;
                 b.Values.TryGetValue("WB20P.Interval", out origInt);
                 string[] chKeys = { "WB20P.Red", "WB20P.Green", "WB20P.Blue" };
@@ -771,9 +775,22 @@ namespace D65Cal {
                     }
                 }
             }
+            string targetWb20Mode;
+            if (b.Values.TryGetValue("WB20PointMode", out targetWb20Mode) && !string.IsNullOrEmpty(targetWb20Mode)) {
+                string curWb20 = ReadSingleValue("WB20PointMode", cancel);
+                if (!IsEq(curWb20, targetWb20Mode)) {
+                    WriteVerified("WB20PointMode", targetWb20Mode, b.Context, cancel);
+                    restored++;
+                    if (log != null) log("Ripristinato WB20PointMode: " + curWb20 + " → " + targetWb20Mode);
+                }
+            }
 
-            // Restore full 6-axis CMS grid (all 18 values!) if present in backup
+            // Restore full 6-axis CMS grid (all 18 values!) BEFORE restoring colorSpace (so Auto/Native never blocks CMS access!)
             if (b.CmsGrid != null && b.CmsGrid.Count > 0) {
+                string curCsMode = ReadSingleValue("colorSpace", cancel);
+                if (!IsEq(curCsMode, "Custom")) {
+                    WriteVerified("colorSpace", "Custom", b.Context, cancel);
+                }
                 string origAx;
                 b.Values.TryGetValue("colorSpace.Color", out origAx);
                 string[] chKeys = { "colorSpace.Red", "colorSpace.Green", "colorSpace.Blue" };
@@ -797,6 +814,15 @@ namespace D65Cal {
                     if (!string.IsNullOrEmpty(origAx)) {
                         try { SelectGridCursor("colorSpace.Color", origAx, null, CancellationToken.None); } catch { }
                     }
+                }
+            }
+            string targetCsMode;
+            if (b.Values.TryGetValue("colorSpace", out targetCsMode) && !string.IsNullOrEmpty(targetCsMode)) {
+                string curCs = ReadSingleValue("colorSpace", cancel);
+                if (!IsEq(curCs, targetCsMode)) {
+                    WriteVerified("colorSpace", targetCsMode, b.Context, cancel);
+                    restored++;
+                    if (log != null) log("Ripristinato colorSpace: " + curCs + " → " + targetCsMode);
                 }
             }
             return restored;
@@ -973,27 +999,30 @@ namespace D65Cal {
             PersistJournal();
         }
 
-        // Write-ahead persistent SHA-256 journal (100% compatible with SamsungClient.LoadBackup / RestoreBackup).
-        // Persisted BEFORE any mode switch or slider mutation so even a hard crash leaves a complete recovery file.
+        // Fail-closed write-ahead persistent SHA-256 journal (100% compatible with SamsungClient.LoadBackup / RestoreBackup).
+        // Never swallows I/O exceptions: if the original TV state cannot be safely persisted and verified on disk,
+        // calibration MUST abort before modifying the TV.
         void PersistJournal() {
             if (string.IsNullOrEmpty(journalPath)) return;
-            try {
-                if (!string.IsNullOrEmpty(initialColorSpace)) journalValues["colorSpace"] = initialColorSpace;
-                if (!string.IsNullOrEmpty(initialCmsAxis)) journalValues["colorSpace.Color"] = initialCmsAxis;
-                if (!string.IsNullOrEmpty(initialWb20Mode)) journalValues["WB20PointMode"] = initialWb20Mode;
-                if (!string.IsNullOrEmpty(initialWb20Interval)) journalValues["WB20P.Interval"] = initialWb20Interval;
+            if (!string.IsNullOrEmpty(initialColorSpace)) journalValues["colorSpace"] = initialColorSpace;
+            if (!string.IsNullOrEmpty(initialCmsAxis)) journalValues["colorSpace.Color"] = initialCmsAxis;
+            if (!string.IsNullOrEmpty(initialWb20Mode)) journalValues["WB20PointMode"] = initialWb20Mode;
+            if (!string.IsNullOrEmpty(initialWb20Interval)) journalValues["WB20P.Interval"] = initialWb20Interval;
 
-                var rec = new TvBackupRecord {
-                    Timestamp = DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture),
-                    Ip = tv.Ip,
-                    Context = tvContext,
-                    Values = new Dictionary<string, string>(journalValues, StringComparer.Ordinal),
-                    Wb20Grid = journalWb20.ToDictionary(kv => kv.Key, kv => (int[])kv.Value.Clone(), StringComparer.Ordinal),
-                    CmsGrid = journalCms.ToDictionary(kv => kv.Key, kv => (int[])kv.Value.Clone(), StringComparer.Ordinal),
-                    Digest = TvBackupRecord.ComputeDigest(tvContext, journalValues, journalWb20, journalCms)
-                };
-                Local.VerifiedOverwrite(journalPath, new JavaScriptSerializer().Serialize(rec));
-            } catch { /* Never mask calibration exceptions, but attempt atomic write before every mutation */ }
+            var rec = new TvBackupRecord {
+                Timestamp = DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture),
+                Ip = tv.Ip,
+                Context = tvContext,
+                Values = new Dictionary<string, string>(journalValues, StringComparer.Ordinal),
+                Wb20Grid = journalWb20.ToDictionary(kv => kv.Key, kv => (int[])kv.Value.Clone(), StringComparer.Ordinal),
+                CmsGrid = journalCms.ToDictionary(kv => kv.Key, kv => (int[])kv.Value.Clone(), StringComparer.Ordinal),
+                Digest = TvBackupRecord.ComputeDigest(tvContext, journalValues, journalWb20, journalCms)
+            };
+            Local.VerifiedOverwrite(journalPath, new JavaScriptSerializer().Serialize(rec));
+            var verify = tv.LoadBackup(journalPath);
+            if (verify.Digest != rec.Digest) {
+                throw new IOException("Verifica SHA-256 del journal TV fallita: modifica TV bloccata per sicurezza.");
+            }
         }
 
         // Activates WB20 or CMS mode BEFORE optimizing those stages, reads all real stored TV values into

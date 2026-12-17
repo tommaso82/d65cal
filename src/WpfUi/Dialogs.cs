@@ -15,7 +15,7 @@ namespace D65Cal {
             FontSize = 12.2;
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
-            Title = "D65Cal 0.5.3 · Guida & Riferimenti Metrologici";
+            Title = "D65Cal 0.5.4 · Guida & Riferimenti Metrologici";
             Width = 720;
             Height = 560;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;

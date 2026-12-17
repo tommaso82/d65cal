@@ -93,16 +93,24 @@ namespace D65Cal {
         public static void VerifiedOverwrite(string path, string content) {
             byte[] bytes = new UTF8Encoding(false).GetBytes(content);
             string tmp = path + ".tmp-" + Guid.NewGuid().ToString("N").Substring(0, 6);
-            using (var f = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
-                f.Write(bytes, 0, bytes.Length);
-                f.Flush(true);
+            try {
+                using (var f = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+                    f.Write(bytes, 0, bytes.Length);
+                    f.Flush(true);
+                }
+                if (!bytes.SequenceEqual(File.ReadAllBytes(tmp))) {
+                    throw new IOException("Verifica temporaneo su disco non riuscita");
+                }
+                if (File.Exists(path)) {
+                    // Atomic file swap (Win32 ReplaceFileW): never deletes target before replacement and keeps previous valid copy in .prev
+                    File.Replace(tmp, path, path + ".prev", true);
+                } else {
+                    File.Move(tmp, path);
+                }
+            } catch {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
             }
-            if (!bytes.SequenceEqual(File.ReadAllBytes(tmp))) {
-                File.Delete(tmp);
-                throw new IOException("Verifica temporaneo su disco non riuscita");
-            }
-            if (File.Exists(path)) File.Delete(path);
-            File.Move(tmp, path);
         }
     }
 

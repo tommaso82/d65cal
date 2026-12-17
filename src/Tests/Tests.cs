@@ -812,6 +812,129 @@ namespace D65Cal {
             Assert(cmpShift.CommonValidCount == 1 && cmpShift.ReferenceShifted, "P2 ComparePaired rileva ReferenceShifted quando target bianco varia >2%");
         }
 
+        static void Hardening054Tests() {
+            // 1) P0 Atomic VerifiedOverwrite via File.Replace keeps valid .prev copy
+            string atomDir = Local.Folder(@"verifiche\atomic-" + Guid.NewGuid().ToString("N").Substring(0, 6));
+            string atomFile = Path.Combine(atomDir, "journal.json");
+            Local.VerifiedOverwrite(atomFile, "{\"v\":1}");
+            Assert(File.ReadAllText(atomFile) == "{\"v\":1}", "Atomic write iniziale v1");
+            Local.VerifiedOverwrite(atomFile, "{\"v\":2}");
+            Assert(File.ReadAllText(atomFile) == "{\"v\":2}", "Atomic replace v2");
+            Assert(File.Exists(atomFile + ".prev") && File.ReadAllText(atomFile + ".prev") == "{\"v\":1}", "Atomic replace conserva .prev=v1");
+
+            // Strict mock Samsung TV: REFUSES any WB20P.* access when WB20PointMode != "On"
+            // and REFUSES any colorSpace.Color/Red/Green/Blue access when colorSpace != "Custom"!
+            const string tok = "crash_recovery_token";
+            var wb20Store = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
+            for (int step = 5; step <= 100; step += 5) {
+                wb20Store[step + "%"] = step == 10 ? new[] { 4, -2, 1 } : new[] { 0, 0, 0 };
+            }
+            var cmsStore = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase) {
+                { "Red", new[] { 35, 52, 47 } }, { "Green", new[] { 50, 50, 50 } }, { "Blue", new[] { 50, 50, 50 } },
+                { "Cyan", new[] { 50, 50, 50 } }, { "Magenta", new[] { 50, 50, 50 } }, { "Yellow", new[] { 50, 50, 50 } }
+            };
+            var store = new Fields {
+                { "inputSource", "HDMI1" }, { "pictureMode", "Movie" }, { "pictureSize", "16:9" },
+                { "brightness", 0 }, { "contrast", 45 }, { "sharpness", 0 }, { "color", 25 }, { "tint", 0 },
+                { "backlight", 13 }, { "localDimming", "Standard" }, { "contrastEnhancer", "Off" },
+                { "colorTone", "Warm2" }, { "gammaMode", "BT.1886" }, { "gamma.BT1886", 0 },
+                { "R-Gain", 10 }, { "G-Gain", 0 }, { "B-Gain", -2 },
+                { "R-Offset", 1 }, { "G-Offset", 0 }, { "B-Offset", -1 },
+                { "WB20PointMode", "Off" }, { "WB20P.Interval", "5%" },
+                { "RGBOnlyMode", "Off" }, { "colorSpace", "Auto" }, { "colorSpace.Color", "Red" },
+                { "digitalCleanView", "Off" }, { "filmMode", "Off" }, { "autoMotionPlus", "Off" }
+            };
+
+            Func<string, Fields, Fields> strictMock = (method, packet) => {
+                bool wb20On = string.Equals(Convert.ToString(store["WB20PointMode"]), "On", StringComparison.OrdinalIgnoreCase);
+                bool cmsCustom = string.Equals(Convert.ToString(store["colorSpace"]), "Custom", StringComparison.OrdinalIgnoreCase);
+                if (method.StartsWith("WB20P.", StringComparison.OrdinalIgnoreCase) && !wb20On) {
+                    throw new IOException("TV REALE: impossibile accedere a " + method + " con WB20PointMode=Off!");
+                }
+                if (method.StartsWith("colorSpace.", StringComparison.OrdinalIgnoreCase) && !cmsCustom) {
+                    throw new IOException("TV REALE: impossibile accedere a " + method + " con colorSpace=" + store["colorSpace"] + "!");
+                }
+                var p = packet.ContainsKey("params") ? packet["params"] as Fields : new Fields();
+                string curInt = Convert.ToString(store["WB20P.Interval"]);
+                string curAx = Convert.ToString(store["colorSpace.Color"]);
+                if (p != null && p.Count > 1) {
+                    foreach (var kv in p) {
+                        if (kv.Key == "AccessToken") continue;
+                        if (kv.Key == "WB20P.Red") wb20Store[curInt][0] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "WB20P.Green") wb20Store[curInt][1] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "WB20P.Blue") wb20Store[curInt][2] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "colorSpace.Red") cmsStore[curAx][0] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "colorSpace.Green") cmsStore[curAx][1] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "colorSpace.Blue") cmsStore[curAx][2] = Convert.ToInt32(kv.Value);
+                        else store[kv.Key] = kv.Value;
+                    }
+                    return new Fields { { "status", "ok" } };
+                }
+                if (method == "getTVStates") return new Fields { { "inputSource", store["inputSource"] }, { "pictureMode", store["pictureMode"] }, { "pictureSize", store["pictureSize"] } };
+                if (method == "getVideoStates") return new Fields { { "brightness", store["brightness"] }, { "contrast", store["contrast"] }, { "sharpness", store["sharpness"] }, { "color", store["color"] }, { "tint", store["tint"] } };
+                if (method == "WB2PointControl") return new Fields { { "R-Gain", store["R-Gain"] }, { "G-Gain", store["G-Gain"] }, { "B-Gain", store["B-Gain"] }, { "R-Offset", store["R-Offset"] }, { "G-Offset", store["G-Offset"] }, { "B-Offset", store["B-Offset"] } };
+                if (method == "WB20P.RedControl") return new Fields { { "WB20P.Red", wb20Store[curInt][0] } };
+                if (method == "WB20P.GreenControl") return new Fields { { "WB20P.Green", wb20Store[curInt][1] } };
+                if (method == "WB20P.BlueControl") return new Fields { { "WB20P.Blue", wb20Store[curInt][2] } };
+                if (method == "colorSpace.RedControl") return new Fields { { "colorSpace.Red", cmsStore[curAx][0] } };
+                if (method == "colorSpace.GreenControl") return new Fields { { "colorSpace.Green", cmsStore[curAx][1] } };
+                if (method == "colorSpace.BlueControl") return new Fields { { "colorSpace.Blue", cmsStore[curAx][2] } };
+                string key = method.EndsWith("Control") ? method.Substring(0, method.Length - 7) : method;
+                return store.ContainsKey(key) ? new Fields { { key, store[key] } } : new Fields();
+            };
+
+            // 2) P0 Fail-Closed Journal: if tv-journal.json cannot be written (locked exclusively), calibration MUST abort BEFORE touching the TV!
+            var tvLock = new SamsungClient(strictMock, tok);
+            tvLock.SetWriteUnlocked(true);
+            var cfg = new Setup { Hdr = false, Multipoint = true };
+            string lockedDir = Local.Folder(@"verifiche\jlock-" + Guid.NewGuid().ToString("N").Substring(0, 6));
+            string lockedJournal = Path.Combine(lockedDir, "tv-journal.json");
+            using (var lockStream = new FileStream(lockedJournal, FileMode.Create, FileAccess.ReadWrite, FileShare.None)) {
+                var ctrlLock = new SamsungTvControls(tvLock, cfg, CancellationToken.None);
+                Throws<IOException>(() => ctrlLock.SetJournalPath(lockedJournal));
+                Assert(Convert.ToString(store["colorSpace"]) == "Auto" && Convert.ToString(store["WB20PointMode"]) == "Off",
+                    "P0 Journal bloccato impedisce qualsiasi modifica al TV");
+            }
+
+            // 3) P0 Full Post-Crash Recovery strictly from disk (destroy crashed instance, restore with brand-new SamsungClient on strict TV!)
+            string crashJournalPath;
+            using (var rep = new Report(cfg, "Test P0 Crash Recovery")) {
+                var crashedTv = new SamsungClient(strictMock, tok);
+                crashedTv.SetWriteUnlocked(true);
+                var crashedCtrl = new SamsungTvControls(crashedTv, cfg, CancellationToken.None);
+                var crashedTx = new Transaction(crashedCtrl, crashedCtrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                crashJournalPath = rep.FileName("tv-journal.json");
+
+                crashedTx.PrepareStage(true, true);
+                crashedTx.Set(0, 17);   // R-Gain 10 -> 17
+                crashedTx.Set(29, 12);  // WB20 10% Red 4 -> 12
+                crashedTx.Set(8, 44);   // CMS Red 35 -> 44
+
+                Assert(Convert.ToInt32(store["R-Gain"]) == 17, "Crash setup: R-Gain=17");
+                Assert(Convert.ToString(store["WB20PointMode"]) == "On" && wb20Store["10%"][0] == 12, "Crash setup: WB20 On + 10%=12");
+                Assert(Convert.ToString(store["colorSpace"]) == "Custom" && cmsStore["Red"][0] == 44, "Crash setup: CMS Custom + Red=44");
+
+                // SIMULATE HARD CRASH: do NOT call TryRestoreSafe; drop references completely!
+                crashedTx = null;
+                crashedCtrl = null;
+                crashedTv = null;
+                rep.Complete("Crash simulato");
+            }
+
+            // Fresh process / brand-new SamsungClient with ZERO in-memory state from the crashed run!
+            var freshTv = new SamsungClient(strictMock, tok);
+            freshTv.SetWriteUnlocked(true);
+            int restoredCnt = freshTv.RestoreBackup(crashJournalPath, CancellationToken.None, null);
+            Assert(restoredCnt >= 5, "P0 RestoreBackup da tv-journal.json ha ripristinato tutti i controlli modificati");
+            Assert(Convert.ToInt32(store["R-Gain"]) == 10, "P0 Crash-recovery R-Gain=10");
+            Assert(Convert.ToString(store["WB20PointMode"]) == "Off", "P0 Crash-recovery WB20PointMode=Off");
+            Assert(Convert.ToString(store["WB20P.Interval"]) == "5%", "P0 Crash-recovery WB20P.Interval=5%");
+            Assert(wb20Store["10%"][0] == 4, "P0 Crash-recovery WB20 10% Red=4 (ripristinato PRIMA di spegnere WB20)");
+            Assert(Convert.ToString(store["colorSpace"]) == "Auto", "P0 Crash-recovery colorSpace=Auto");
+            Assert(Convert.ToString(store["colorSpace.Color"]) == "Red", "P0 Crash-recovery colorSpace.Color=Red");
+            Assert(cmsStore["Red"][0] == 35, "P0 Crash-recovery CMS Red=35 (ripristinato PRIMA di tornare ad Auto)");
+        }
+
         static void RenderWpfPreviews() {
             var app = new System.Windows.Application();
             var win = new MainWindow();
@@ -921,6 +1044,7 @@ namespace D65Cal {
                 Hardening051Tests();
                 Hardening052Tests();
                 Hardening053Tests();
+                Hardening054Tests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
                     foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {

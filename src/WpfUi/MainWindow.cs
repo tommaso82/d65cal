@@ -179,7 +179,7 @@ namespace D65Cal {
             sim = new VirtualTv(setup);
             activePatch = Patterns.Gray(setup, 80);
 
-            Title = "D65Cal 0.5.3";
+            Title = "D65Cal 0.5.4";
             Width = 1420;
             Height = 880;
             MinWidth = 1080;
