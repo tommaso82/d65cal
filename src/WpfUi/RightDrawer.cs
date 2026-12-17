@@ -54,7 +54,7 @@ namespace D65Cal {
         public TextBox TbTvIp, TbArea, TbDelay, TbRepeat, TbDarkRepeat, TbDarkThreshold, TbPatchTimeout, TbWhite, TbBlack, TbCustomGamma, TbMaster, TbCll, TbFall, TbHdrKnee;
         public TextBox TbFloor, TbCeiling, TbBg, TbApl, TbLimit, TbInput, TbMode, TbNotes;
         public TextBox TbManR, TbManG, TbManB;
-        public Button BtnTvVerify, BtnTvPair, BtnTvRead, BtnTvFullGrids, BtnTvBackup, BtnTvUnlock, BtnTvTestWrite, BtnTvRestore;
+        public Button BtnTvVerify, BtnTvPair, BtnTvRead, BtnTvFullGrids, BtnTvBackup, BtnTvUnlock, BtnTvTestWrite, BtnTvRestore, BtnApplyTargets;
         public StackPanel SpTvAudit, SpDdcBody, SpSignalAudit, SpCustomGamma;
         public double LastCustomGamma = Setup.DefaultCustomGamma;
 
@@ -567,10 +567,17 @@ namespace D65Cal {
             TbNotes = new TextBox { Text = "" };
             sp.Children.Add(TbNotes);
 
-            var bApply = new Button { Content = "Applica Target", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 10, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
-            bApply.Click += (s, e) => ApplyNumericFields();
-            sp.Children.Add(bApply);
+            BtnApplyTargets = new Button { Content = "Applica Target", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 10, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
+            BtnApplyTargets.Click += (s, e) => ApplyNumericFields();
+            sp.Children.Add(BtnApplyTargets);
             return sp;
+        }
+
+        public void SetSessionLocked(bool locked) {
+            bool en = !locked;
+            if (CbGamma != null) CbGamma.IsEnabled = en;
+            if (SpCustomGamma != null) SpCustomGamma.IsEnabled = en;
+            if (BtnApplyTargets != null) BtnApplyTargets.IsEnabled = en;
         }
 
         static Grid TwoCol(int rowCount = 3) {

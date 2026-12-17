@@ -47,7 +47,7 @@ namespace D65Cal {
             table = Writer("risultati.csv");
             raw = Writer("campioni.csv");
             raw.WriteLine("id,replica,X,Y,Z");
-            table.WriteLine("id,fase,stimolo,R,G,B,area_pct,sfondo,master_nit,MaxCLL,MaxFALL,Xrif,Yrif,Zrif,X,Y,Z,x,y,sdX,sdY,sdZ,deltaE,rumoreDE,errore_nit,errore_pct,gamma,CCT_K,Duv,roll_off,gamut_clip,valido,R_pct,G_pct,B_pct,delta_raggio_uv,stato,consiglio,qualita,foto_valido,croma_valido");
+            table.WriteLine("id,fase,stimolo,R,G,B,area_pct,sfondo,master_nit,MaxCLL,MaxFALL,Xrif,Yrif,Zrif,X,Y,Z,x,y,sdX,sdY,sdZ,deltaE,rumoreDE,errore_nit,errore_pct,gamma,CCT_K,Duv,roll_off,gamut_clip,valido,R_pct,G_pct,B_pct,delta_raggio_uv,stato,consiglio,qualita,foto_valido,croma_valido,gamma_target");
             Log(job + " | " + c.Context + (c.Hdr ? "" : " | " + c.GammaShortLabel) + " | " + Name);
         }
 
@@ -86,7 +86,8 @@ namespace D65Cal {
                 r.Relative, r.Gamma, r.Temperature, r.Duv, r.RollOff ? 1 : 0, r.GamutClipped ? 1 : 0, r.IsStatisticValid ? 1 : 0,
                 r.Balance.X, r.Balance.Y, r.Balance.Z,
                 r.RadialError, r.Flag, r.Advice,
-                r.Quality.ToString(), r.IsPhotometricValid ? 1 : 0, r.IsChromaticValid ? 1 : 0));
+                r.Quality.ToString(), r.IsPhotometricValid ? 1 : 0, r.IsChromaticValid ? 1 : 0,
+                c.Hdr ? "PQ" : (c.IsBt1886 ? "BT.1886" : c.EffectiveGamma.ToString("F2", CultureInfo.InvariantCulture))));
 
             if (phase.StartsWith("Prova") || phase == "Base" || phase == "Conferma") return;
             if (!series.ContainsKey(phase)) series[phase] = new List<Reading>();

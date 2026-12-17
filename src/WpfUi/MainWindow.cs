@@ -1029,11 +1029,21 @@ namespace D65Cal {
         void WireDrawer() {
             drawer.OnCloseRequested = UpdateDrawerButtons;
             drawer.OnSdrGammaChanged = (g, cust) => {
+                if (running != null) {
+                    setup.Gamma = lastEffectiveGamma;
+                    drawer.SyncFromSetup();
+                    return;
+                }
                 InvalidateGammaDependentState(true, cust);
                 UpdateHardwareLeds();
                 RefreshAllCharts();
             };
             drawer.OnSetupChanged = () => {
+                if (running != null) {
+                    setup.Gamma = lastEffectiveGamma;
+                    drawer.SyncFromSetup();
+                    return;
+                }
                 if (sim.C.Hdr != setup.Hdr || sim.C.Multipoint != setup.Multipoint) {
                     sim = new VirtualTv(setup);
                     preReadings.Clear(); postReadings.Clear(); liveReadings.Clear(); ccReadings.Clear();
@@ -1078,7 +1088,7 @@ namespace D65Cal {
         }
 
         void OnWorkflowChanged() {
-            if (suppressingWorkflowEvent) return;
+            if (suppressingWorkflowEvent || running != null) return;
             int i = cbWorkflow.SelectedIndex;
             if (i == 0) { setup.Hdr = false; }
             else if (i == 1) { setup.Hdr = true; }
@@ -1712,6 +1722,8 @@ namespace D65Cal {
             btnReadSingle.IsEnabled = !isBusy;
             btnReadSeries.IsEnabled = !isBusy;
             btnBottomAuto.IsEnabled = !isBusy;
+            if (cbWorkflow != null) cbWorkflow.IsEnabled = !isBusy;
+            if (drawer != null) drawer.SetSessionLocked(isBusy);
             drawer.BtnTvVerify.IsEnabled = !isBusy;
             drawer.BtnTvPair.IsEnabled = !isBusy;
             UpdateHardwareLeds();

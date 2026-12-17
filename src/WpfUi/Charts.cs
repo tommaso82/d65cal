@@ -360,10 +360,11 @@ namespace D65Cal {
                 step = 0.2;
                 return;
             }
-            gMin = Math.Max(1.2, Math.Min(1.8, Math.Floor((lo - 0.15) * 5.0) / 5.0));
-            gMax = Math.Min(3.4, Math.Max(2.8, Math.Ceiling((hi + 0.15) * 5.0) / 5.0));
+            gMin = Math.Max(0.4, Math.Min(1.8, Math.Floor((lo - 0.15) * 5.0) / 5.0));
+            gMax = Math.Min(4.6, Math.Max(2.8, Math.Ceiling((hi + 0.15) * 5.0) / 5.0));
             if (gMax - gMin < 0.6) gMax = gMin + 0.6;
-            step = (gMax - gMin) > 1.41 ? 0.4 : 0.2;
+            double span = gMax - gMin;
+            step = span <= 1.41 ? 0.2 : (span <= 2.61 ? 0.4 : 0.5);
         }
 
         protected override void OnRender(DrawingContext dc) {

@@ -1483,10 +1483,29 @@ namespace D65Cal {
                 Assert(File.ReadAllText(htmlPath).Contains("γ " + gStr), "report.html esporta gamma " + gStr);
                 Assert(File.ReadAllText(logPath).Contains("γ " + gStr), "registro.txt logga gamma " + gStr);
                 Assert(File.ReadAllText(cfgPath).Contains("\"Gamma\":" + gStr), "condizioni.json serializza Gamma=" + gStr);
-                Assert(File.ReadAllText(csvPath).Length > 200, "risultati.csv generato per gamma " + gStr);
+                string csvText = File.ReadAllText(csvPath);
+                Assert(csvText.Contains(",gamma_target") && csvText.Contains("\"" + gStr + "\""),
+                       "risultati.csv contiene colonna gamma_target con esponente " + gStr);
             }
+            // Verify CSV gamma_target for BT.1886 and HDR10 PQ too
+            string btCsvPath, pqCsvPath;
+            using (var rBt = new Report(btCfg, "Test CSV BT.1886")) {
+                var p50 = Patterns.Gray(btCfg, 50);
+                rBt.Record("Prima", new Reading(btCfg, p50, new[] { p50.Target, p50.Target }, "Prima"));
+                rBt.Complete("OK");
+                btCsvPath = rBt.FileName("risultati.csv");
+            }
+            var pqCfg = new Setup { Hdr = true, HdrDiffuseWhite = 100.0 };
+            using (var rPq = new Report(pqCfg, "Test CSV PQ")) {
+                var pPq = Patterns.Gray(pqCfg, 100);
+                rPq.Record("Prima", new Reading(pqCfg, pPq, new[] { pPq.Target, pPq.Target }, "Prima"));
+                rPq.Complete("OK");
+                pqCsvPath = rPq.FileName("risultati.csv");
+            }
+            Assert(File.ReadAllText(btCsvPath).Contains("\"BT.1886\""), "risultati.csv esporta BT.1886 in gamma_target");
+            Assert(File.ReadAllText(pqCsvPath).Contains("\"PQ\""), "risultati.csv esporta PQ in gamma_target in HDR10");
 
-            // 5) GammaChart dynamic axis scaling across full 1.60..3.00 range
+            // 5) GammaChart dynamic axis scaling across 1.60..3.00 AND extreme measured values (<1.2 / >3.4)
             double gMin, gMax, gStep;
             GammaChart.ComputeAxisBounds(0.0, new[] { 2.25, 2.38 }, out gMin, out gMax, out gStep);
             Near(gMin, 1.8, 1e-9); Near(gMax, 2.8, 1e-9);
@@ -1494,6 +1513,19 @@ namespace D65Cal {
             Assert(gMin <= 1.50 && gMax >= 2.8, "GammaChart espande asse inferiore per gamma 1.60");
             GammaChart.ComputeAxisBounds(3.00, new[] { 2.96, 3.04 }, out gMin, out gMax, out gStep);
             Assert(gMin <= 1.8 && gMax >= 3.2, "GammaChart espande asse superiore per gamma 3.00");
+            GammaChart.ComputeAxisBounds(2.20, new[] { 0.95, 3.85 }, out gMin, out gMax, out gStep);
+            Assert(gMin <= 0.90 && gMax >= 3.90 && gStep >= 0.4,
+                   "GammaChart non clippa valori misurati estremi sotto 1.2 o sopra 3.4");
+
+            // RightDrawer gamma controls explicitly lock/unlock during active measurement sessions
+            var testTheme = StudioTheme.BuildStyles();
+            var testDrawer = new RightDrawer(new Setup(), testTheme);
+            testDrawer.SetSessionLocked(true);
+            Assert(!testDrawer.CbGamma.IsEnabled && !testDrawer.SpCustomGamma.IsEnabled && !testDrawer.BtnApplyTargets.IsEnabled,
+                   "RightDrawer blocca selettore gamma e controlli target durante una misurazione");
+            testDrawer.SetSessionLocked(false);
+            Assert(testDrawer.CbGamma.IsEnabled && testDrawer.SpCustomGamma.IsEnabled && testDrawer.BtnApplyTargets.IsEnabled,
+                   "RightDrawer sblocca selettore gamma e controlli target al termine");
 
             // 6) Cache invalidation & PatchKey separation on gamma change
             Assert(Metrics.PatchKey(Patterns.Gray(c195, 50)) != Metrics.PatchKey(Patterns.Gray(c215, 50)) &&
