@@ -1,13 +1,58 @@
 // D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: GPL-3.0-or-later
 using System;
+using System.IO;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Markup;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 namespace D65Cal {
     public static class StudioTheme {
         public static readonly FontFamily UiFontFamily = new FontFamily("Inter, Segoe UI");
         public static readonly FontFamily MonoFontFamily = new FontFamily("JetBrains Mono, Cascadia Mono, Consolas");
+        static ImageSource cachedAppIcon;
+        static bool appIconLoaded;
+
+        public static ImageSource AppIcon {
+            get {
+                if (!appIconLoaded) {
+                    appIconLoaded = true;
+                    cachedAppIcon = LoadAppIcon();
+                }
+                return cachedAppIcon;
+            }
+        }
+
+        static ImageSource LoadAppIcon() {
+            try {
+                var asm = Assembly.GetExecutingAssembly();
+                using (var s = asm.GetManifestResourceStream("D65Cal.icon.ico")) {
+                    if (s != null) {
+                        var ms = new MemoryStream();
+                        s.CopyTo(ms);
+                        ms.Position = 0;
+                        var frame = BitmapFrame.Create(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+                        frame.Freeze();
+                        return frame;
+                    }
+                }
+            } catch { }
+            try {
+                string file = Local.PathOf(@"assets\d65cal.ico");
+                if (File.Exists(file)) {
+                    using (var fs = File.OpenRead(file)) {
+                        var ms = new MemoryStream();
+                        fs.CopyTo(ms);
+                        ms.Position = 0;
+                        var frame = BitmapFrame.Create(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+                        frame.Freeze();
+                        return frame;
+                    }
+                }
+            } catch { }
+            return null;
+        }
 
         public static bool IsDark { get; private set; }
         public static event Action ThemeChanged;

@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="512" height="512">
+  <defs>
+    <!-- Deep studio obsidian squircle background -->
+    <radialGradient id="bgGrad" cx="50%" cy="32%" r="72%">
+      <stop offset="0%" stop-color="#222E40"/>
+      <stop offset="55%" stop-color="#131924"/>
+      <stop offset="100%" stop-color="#0A0E14"/>
+    </radialGradient>
+    <!-- Subtle metallic bezel gradient -->
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#607898" stop-opacity="0.85"/>
+      <stop offset="45%" stop-color="#2A374A" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#4A607D" stop-opacity="0.9"/>
+    </linearGradient>
+    <!-- Spectral RGB gamut glow inside triangle -->
+    <radialGradient id="glowG" cx="50%" cy="22%" r="58%">
+      <stop offset="0%" stop-color="#2ECC71" stop-opacity="0.92"/>
+      <stop offset="55%" stop-color="#2ECC71" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#2ECC71" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowR" cx="80%" cy="76%" r="56%">
+      <stop offset="0%" stop-color="#FF4757" stop-opacity="0.92"/>
+      <stop offset="55%" stop-color="#FF4757" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#FF4757" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowB" cx="20%" cy="76%" r="56%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.92"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowW" cx="50%" cy="56%" r="32%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.65"/>
+      <stop offset="55%" stop-color="#E2F1FF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Gamut edge gradients -->
+    <linearGradient id="edgeGB" x1="50%" y1="18%" x2="18%" y2="78%">
+      <stop offset="0%" stop-color="#34E583"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="edgeGR" x1="50%" y1="18%" x2="82%" y2="78%">
+      <stop offset="0%" stop-color="#34E583"/>
+      <stop offset="55%" stop-color="#FACC15"/>
+      <stop offset="100%" stop-color="#FF5252"/>
+    </linearGradient>
+    <linearGradient id="edgeBR" x1="18%" y1="78%" x2="82%" y2="78%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#C084FC"/>
+      <stop offset="100%" stop-color="#FF5252"/>
+    </linearGradient>
+    <!-- Clip path for CIE gamut triangle -->
+    <clipPath id="triClip">
+      <polygon points="128,44 206,190 50,190"/>
+    </clipPath>
+    <!-- Subtle top glass sheen -->
+    <linearGradient id="sheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.11"/>
+      <stop offset="38%" stop-color="#FFFFFF" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer squircle tile -->
+  <rect x="10" y="10" width="236" height="236" rx="52" ry="52" fill="url(#bgGrad)" stroke="url(#rimGrad)" stroke-width="5"/>
+  <!-- Top subtle sheen -->
+  <rect x="13" y="13" width="230" height="118" rx="49" ry="49" fill="url(#sheen)"/>
+
+  <!-- Precision metrology calibration dial ring -->
+  <circle cx="128" cy="134" r="94" fill="none" stroke="#2D3D54" stroke-width="2.5" stroke-dasharray="6 6" opacity="0.65"/>
+
+  <!-- Filled RGB spectral gamut triangle -->
+  <g clip-path="url(#triClip)">
+    <rect x="44" y="40" width="168" height="156" fill="#121A26"/>
+    <rect x="44" y="40" width="168" height="156" fill="url(#glowG)"/>
+    <rect x="44" y="40" width="168" height="156" fill="url(#glowR)"/>
+    <rect x="44" y="40" width="168" height="156" fill="url(#glowB)"/>
+    <rect x="44" y="40" width="168" height="156" fill="url(#glowW)"/>
+  </g>
+
+  <!-- Crisp spectral gamut triangle edges -->
+  <line x1="128" y1="44" x2="50" y2="190" stroke="url(#edgeGB)" stroke-width="8.5" stroke-linecap="round"/>
+  <line x1="128" y1="44" x2="206" y2="190" stroke="url(#edgeGR)" stroke-width="8.5" stroke-linecap="round"/>
+  <line x1="50" y1="190" x2="206" y2="190" stroke="url(#edgeBR)" stroke-width="8.5" stroke-linecap="round"/>
+
+  <!-- Primary RGB corner anchor nodes -->
+  <circle cx="128" cy="44" r="14" fill="#2ECC71" stroke="#0C1118" stroke-width="4.5"/>
+  <circle cx="50" cy="190" r="14" fill="#38BDF8" stroke="#0C1118" stroke-width="4.5"/>
+  <circle cx="206" cy="190" r="14" fill="#FF5252" stroke="#0C1118" stroke-width="4.5"/>
+
+  <!-- Central D65 precision white-point reticle (centered at triangle centroid 128, 141) -->
+  <!-- Dark halo for high contrast at small 16px/32px icon sizes -->
+  <circle cx="128" cy="141" r="24" fill="#0B1018" fill-opacity="0.72"/>
+  <circle cx="128" cy="141" r="20" fill="none" stroke="#FFFFFF" stroke-width="6.5"/>
+  <!-- Reticle crosshair ticks -->
+  <line x1="128" y1="103" x2="128" y2="117" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round"/>
+  <line x1="128" y1="165" x2="128" y2="179" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round"/>
+  <line x1="90" y1="141" x2="104" y2="141" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round"/>
+  <line x1="152" y1="141" x2="166" y2="141" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round"/>
+  <!-- Pure D65 center dot -->
+  <circle cx="128" cy="141" r="6.5" fill="#FFFFFF"/>
+</svg>

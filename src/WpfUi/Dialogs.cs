@@ -16,6 +16,7 @@ namespace D65Cal {
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
             Title = "D65Cal 0.6.0 · Guida & Riferimenti Metrologici";
+            if (StudioTheme.AppIcon != null) Icon = StudioTheme.AppIcon;
             Width = 720;
             Height = 560;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;

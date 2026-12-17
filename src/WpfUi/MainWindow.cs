@@ -184,6 +184,7 @@ namespace D65Cal {
             activePatch = Patterns.Gray(setup, 80);
 
             Title = "D65Cal 0.6.0";
+            if (StudioTheme.AppIcon != null) Icon = StudioTheme.AppIcon;
             Width = 1420;
             Height = 880;
             MinWidth = 1080;

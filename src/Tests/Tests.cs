@@ -1135,6 +1135,9 @@ namespace D65Cal {
             } finally {
                 GpuLutGuard.DiscardPendingRecovery(lutTmp);
             }
+
+            // 8) Embedded multi-resolution application icon resource
+            Assert(StudioTheme.AppIcon != null && StudioTheme.AppIcon.Width >= 16, "icona embedded D65Cal.icon.ico caricata correttamente");
         }
 
         static void RenderWpfPreviews() {
