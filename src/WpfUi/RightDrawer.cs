@@ -23,7 +23,7 @@ namespace D65Cal {
         public Action OnSetupChanged;
         public Action OnProbeMeter;
         public Action OnBrowseCcss;
-        public Action OnConvertCsv;
+        public Action<string> OnSelectSpectral;
         public Action OnRefreshDisplays;
         public Action<V> OnManualRgb;
         public Action OnResetSim;
@@ -49,7 +49,7 @@ namespace D65Cal {
         public ComboBox CbMeter, CbCcss, CbSignal, CbDisplay, CbRange, CbGamma, CbHdrDiffuse;
         public ComboBox CbDdcWb20Interval, CbDdcCmsAxis;
         public CheckBox ChkPersistent, ChkConstApl, ChkRelativeSdr;
-        public TextBlock TxtOem, TxtTvStatus, TxtTvSafety, TxtDdcMode, TxtSdrAnchor;
+        public TextBlock TxtOem, TxtCcssStatus, TxtTvStatus, TxtTvSafety, TxtDdcMode, TxtSdrAnchor;
         public TextBox TbTvIp, TbArea, TbDelay, TbRepeat, TbDarkRepeat, TbDarkThreshold, TbWhite, TbBlack, TbMaster, TbCll, TbFall, TbHdrKnee;
         public TextBox TbFloor, TbCeiling, TbBg, TbApl, TbLimit, TbInput, TbMode, TbNotes;
         public TextBox TbManR, TbManG, TbManB;
@@ -165,23 +165,23 @@ namespace D65Cal {
             ChkPersistent.Unchecked += (s, e) => { cfg.PersistentMeter = false; };
             sp.Children.Add(ChkPersistent);
 
-            sp.Children.Add(Sec("Correzione Spettrale (CCSS)"));
+            sp.Children.Add(Sec("Correzione Spettrale (Display)"));
             CbCcss = new ComboBox();
             CbCcss.SelectionChanged += (s, e) => {
                 if (suppressingEvents) return;
                 var it = CbCcss.SelectedItem as ComboBoxItem;
-                cfg.Correction = it != null && it.Tag is string ? (string)it.Tag : "";
-                if (OnSetupChanged != null) OnSetupChanged();
+                string selected = it != null && it.Tag is string ? (string)it.Tag : "";
+                if (OnSelectSpectral != null) OnSelectSpectral(selected);
             };
             sp.Children.Add(CbCcss);
 
-            var cBtns = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
-            var bBr = new Button { Content = "Sfoglia .ccss…", Margin = new Thickness(0, 0, 6, 0) };
+            TxtCcssStatus = new TextBlock { Text = "Nessuna correzione (matrice interna sonda)", TextWrapping = TextWrapping.Wrap, FontSize = 11, Margin = new Thickness(0, 4, 0, 0) };
+            TxtCcssStatus.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+            sp.Children.Add(TxtCcssStatus);
+
+            var bBr = new Button { Content = "Carica file (.ccss / .csv)…", Margin = new Thickness(0, 6, 0, 0), HorizontalAlignment = HorizontalAlignment.Left, ToolTip = "Seleziona un file .ccss ArgyllCMS oppure un .csv spettrale a 401 bande (convertito automaticamente in .ccss)." };
             bBr.Click += (s, e) => { if (OnBrowseCcss != null) OnBrowseCcss(); };
-            var bCsv = new Button { Content = "Converti Q90T.csv" };
-            bCsv.Click += (s, e) => { if (OnConvertCsv != null) OnConvertCsv(); };
-            cBtns.Children.Add(bBr); cBtns.Children.Add(bCsv);
-            sp.Children.Add(cBtns);
+            sp.Children.Add(bBr);
 
             sp.Children.Add(Sec("Dati OEM Spyder4/5"));
             TxtOem = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 11.5 };

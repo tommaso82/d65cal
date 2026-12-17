@@ -656,6 +656,16 @@ namespace D65Cal {
                 uniformLow.Add(new Reading(hdr, gp, new[] { Science.D65 * meas, Science.D65 * meas }, "HDR"));
             }
             Assert(double.IsNaN(Metrics.EstimateHdrRollOff(uniformLow)), "P2 EstimateHdrRollOff ignora offset uniforme -15%");
+
+            // 7) Transparent CSV -> CCSS auto-conversion preserving model name (no overwrite!)
+            string tmpCsvDir = Local.Folder(@"verifiche\csv-test-" + Guid.NewGuid().ToString("N").Substring(0, 6));
+            string tmpCsv = Path.Combine(tmpCsvDir, "Test_OLED_Model.csv");
+            string sampleRow = string.Join(",", Enumerable.Repeat("1.250000E-03", 401));
+            File.WriteAllText(tmpCsv, string.Join("\n", Enumerable.Repeat(sampleRow, 4)));
+            string converted = Spectrum.EnsureCcss(tmpCsv);
+            Assert(converted.EndsWith("Test_OLED_Model.ccss", StringComparison.OrdinalIgnoreCase) && File.Exists(converted), "EnsureCcss converte CSV mantenendo nome modello");
+            Assert(Spectrum.DescribeCcss(converted).Contains("401 bande"), "DescribeCcss riporta 401 bande");
+            try { File.Delete(converted); } catch { }
         }
 
         static void RenderWpfPreviews() {

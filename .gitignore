@@ -13,6 +13,8 @@ config-local.json
 
 # External binaries & user spectral files (licensed separately)
 argyll/
+ccss/
+spectral-csv/
 *.csv
 *.ccss
 *.bin

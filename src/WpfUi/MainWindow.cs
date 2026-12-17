@@ -970,8 +970,8 @@ namespace D65Cal {
                 RefreshAllCharts();
             };
             drawer.OnProbeMeter = ProbeMetersAsync;
-            drawer.OnBrowseCcss = BrowseCcssFile;
-            drawer.OnConvertCsv = ConvertQ90tCsv;
+            drawer.OnBrowseCcss = BrowseSpectralFile;
+            drawer.OnSelectSpectral = path => ActivateSpectralProfile(path, true);
             drawer.OnRefreshDisplays = RefreshDisplays;
             drawer.OnManualRgb = rgb => RunSinglePatchAsync(new Patch(setup, "RGB " + rgb.X + "/" + rgb.Y + "/" + rgb.Z, rgb, rgb.Min == rgb.Max));
             drawer.OnResetSim = ResetSimulator;
@@ -1171,15 +1171,63 @@ namespace D65Cal {
             if (drawer.CbDisplay.Items.Count > 0) drawer.CbDisplay.SelectedIndex = sel;
         }
 
-        void RefreshCcssList() {
-            drawer.CbCcss.Items.Clear();
-            drawer.CbCcss.Items.Add(new ComboBoxItem { Content = "Nessuna CCSS", Tag = "" });
-            int sel = 0;
-            foreach (string f in Spectrum.DiscoverCcssFiles()) {
-                drawer.CbCcss.Items.Add(new ComboBoxItem { Content = Path.GetFileName(f), Tag = f, ToolTip = f });
-                if (Path.GetFileName(f).IndexOf("Q90T", StringComparison.OrdinalIgnoreCase) >= 0) sel = drawer.CbCcss.Items.Count - 1;
+        void UpdateSpectralStatus() {
+            if (drawer.TxtCcssStatus == null) return;
+            if (string.IsNullOrEmpty(setup.Correction)) {
+                drawer.TxtCcssStatus.Text = "Nessuna correzione (matrice interna sonda)";
+                drawer.TxtCcssStatus.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+            } else {
+                drawer.TxtCcssStatus.Text = "✓ Attiva: " + Spectrum.DescribeCcss(setup.Correction);
+                drawer.TxtCcssStatus.Foreground = StudioTheme.Good;
             }
-            drawer.CbCcss.SelectedIndex = sel;
+        }
+
+        void RefreshCcssList(string preferPath = null) {
+            string target = preferPath != null ? preferPath : LocalPrefs.Load().CorrectionPath;
+            bool suppressPrev = false;
+            var prevHandler = drawer.OnSelectSpectral;
+            drawer.OnSelectSpectral = null;
+            try {
+                drawer.CbCcss.Items.Clear();
+                drawer.CbCcss.Items.Add(new ComboBoxItem { Content = "Nessuna correzione (matrice interna)", Tag = "" });
+                int sel = 0;
+                int q90Fallback = -1;
+                bool matchedTarget = false;
+                foreach (string f in Spectrum.DiscoverCcssFiles()) {
+                    bool isCsv = string.Equals(Path.GetExtension(f), ".csv", StringComparison.OrdinalIgnoreCase);
+                    string label = Path.GetFileNameWithoutExtension(f) + (isCsv ? "  [CSV → auto CCSS]" : "  [.ccss]");
+                    drawer.CbCcss.Items.Add(new ComboBoxItem { Content = label, Tag = f, ToolTip = f });
+                    int idx = drawer.CbCcss.Items.Count - 1;
+                    if (!string.IsNullOrEmpty(target) && string.Equals(f, target, StringComparison.OrdinalIgnoreCase)) {
+                        sel = idx; matchedTarget = true;
+                    }
+                    if (q90Fallback < 0 && Path.GetFileName(f).IndexOf("Q90T", StringComparison.OrdinalIgnoreCase) >= 0) {
+                        q90Fallback = idx;
+                    }
+                }
+                if (!matchedTarget && !string.IsNullOrEmpty(target) && File.Exists(target)) {
+                    drawer.CbCcss.Items.Add(new ComboBoxItem { Content = Path.GetFileNameWithoutExtension(target) + "  [.ccss]", Tag = target, ToolTip = target });
+                    sel = drawer.CbCcss.Items.Count - 1;
+                    matchedTarget = true;
+                }
+                if (!matchedTarget && string.IsNullOrEmpty(target) && preferPath == null && q90Fallback > 0) {
+                    sel = q90Fallback;
+                }
+                drawer.CbCcss.SelectedIndex = sel;
+                var selItem = drawer.CbCcss.SelectedItem as ComboBoxItem;
+                string selPath = selItem != null && selItem.Tag is string ? (string)selItem.Tag : "";
+                if (!string.IsNullOrEmpty(selPath)) {
+                    try {
+                        setup.Correction = Spectrum.EnsureCcss(selPath);
+                        if (selItem != null) selItem.Tag = setup.Correction;
+                    } catch { setup.Correction = ""; }
+                } else {
+                    setup.Correction = "";
+                }
+                UpdateSpectralStatus();
+            } finally {
+                if (!suppressPrev) drawer.OnSelectSpectral = prevHandler;
+            }
         }
 
         void RefreshOemStatus() {
@@ -1188,34 +1236,43 @@ namespace D65Cal {
             drawer.TxtOem.Foreground = oem.Found ? StudioTheme.Good : StudioTheme.Warn;
         }
 
-        void BrowseCcssFile() {
-            var dlg = new OpenFileDialog { Filter = "ArgyllCMS CCSS (*.ccss)|*.ccss|Tutti (*.*)|*.*", Title = "Seleziona correzione spettrale CCSS" };
-            if (dlg.ShowDialog(this) != true) return;
+        void ActivateSpectralProfile(string path, bool persist) {
             try {
-                Spectrum.ValidateAnyCcss(File.ReadAllText(dlg.FileName));
-                setup.Correction = dlg.FileName;
-                var item = new ComboBoxItem { Content = Path.GetFileName(dlg.FileName), Tag = dlg.FileName, ToolTip = dlg.FileName };
-                drawer.CbCcss.Items.Add(item);
-                drawer.CbCcss.SelectedItem = item;
-                AddLog("CCSS verificato: " + dlg.FileName);
-            } catch (Exception ex) { MessageBox.Show(this, ex.Message, "CCSS"); }
+                if (string.IsNullOrWhiteSpace(path)) {
+                    setup.Correction = "";
+                    if (persist) LocalPrefs.SaveCorrection("");
+                    UpdateSpectralStatus();
+                    AddLog("Correzione spettrale disattivata (matrice interna sonda).");
+                    return;
+                }
+                bool wasCsv = string.Equals(Path.GetExtension(path), ".csv", StringComparison.OrdinalIgnoreCase);
+                string activeCcss = Spectrum.EnsureCcss(path);
+                setup.Correction = activeCcss;
+                if (persist) LocalPrefs.SaveCorrection(activeCcss);
+                UpdateSpectralStatus();
+                if (wasCsv) {
+                    RefreshCcssList(activeCcss);
+                    AddLog("CSV spettrale convertito e attivato automaticamente: " + Path.GetFileName(activeCcss));
+                } else {
+                    AddLog("Correzione spettrale attiva: " + Path.GetFileName(activeCcss));
+                }
+            } catch (Exception ex) {
+                MessageBox.Show(this, ex.Message, "Profilo Spettrale");
+                RefreshCcssList(setup.Correction);
+            }
         }
 
-        void ConvertQ90tCsv() {
-            try {
-                string input = Local.PathOf("Q90T.csv");
-                if (!File.Exists(input)) {
-                    var dlg = new OpenFileDialog { Filter = "CSV 401 bande (*.csv)|*.csv", Title = "Seleziona CSV spettrale Q90T" };
-                    if (dlg.ShowDialog(this) != true) return;
-                    input = dlg.FileName;
-                }
-                string output = Local.PathOf("Q90T.ccss");
-                Local.VerifiedOverwrite(output, Spectrum.ConvertCsv(File.ReadAllText(input)));
-                int n = Spectrum.Validate(File.ReadAllText(output)).Length;
-                setup.Correction = output;
-                RefreshCcssList();
-                AddLog("Q90T.ccss creato (" + n + " campioni).");
-            } catch (Exception ex) { MessageBox.Show(this, ex.Message, "Conversione CSV"); }
+        void BrowseSpectralFile() {
+            string initDir = Directory.Exists(Path.Combine(Local.Root, "spectral-csv"))
+                ? Path.Combine(Local.Root, "spectral-csv") : Local.Root;
+            var dlg = new OpenFileDialog {
+                Filter = "Profili spettrali (*.ccss;*.csv)|*.ccss;*.csv|ArgyllCMS CCSS (*.ccss)|*.ccss|CSV 401 bande (*.csv)|*.csv|Tutti (*.*)|*.*",
+                Title = "Seleziona profilo spettrale (.ccss o .csv 401 bande)",
+                InitialDirectory = initDir
+            };
+            if (dlg.ShowDialog(this) != true) return;
+            ActivateSpectralProfile(dlg.FileName, true);
+            RefreshCcssList(setup.Correction);
         }
 
         void ResetSimulator() {
@@ -1254,7 +1311,7 @@ namespace D65Cal {
             SetBusy(true, "Verifica Samsung " + ip + "…");
             try {
                 var client = new SamsungClient(ip);
-                new LocalPrefs { TvIp = ip }.Save();
+                LocalPrefs.SaveTvIp(ip);
                 var res = await Task.Run(() => client.Verify(CancellationToken.None));
                 drawer.TxtTvStatus.Text = Convert.ToString(res["message"]);
                 AddLog("Verifica Samsung " + ip + ": " + res["model"]);
@@ -1268,7 +1325,7 @@ namespace D65Cal {
             SetBusy(true, "Associazione Samsung " + ip + " · conferma sul TV…");
             try {
                 var client = new SamsungClient(ip);
-                new LocalPrefs { TvIp = ip }.Save();
+                LocalPrefs.SaveTvIp(ip);
                 // Exact direct 0.1.3 TLS pairing handshake
                 await Task.Run(() => client.Pair(hash => (bool)Dispatcher.Invoke(new Func<bool>(() =>
                     MessageBox.Show(this,

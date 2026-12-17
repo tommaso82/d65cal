@@ -12,16 +12,33 @@ using System.Web.Script.Serialization;
 namespace D65Cal {
     public class LocalPrefs {
         public string TvIp = "192.168.1.100";
+        public string CorrectionPath = "";
 
         public static LocalPrefs Load() {
             try {
                 string path = Local.PathOf("config-local.json");
                 if (File.Exists(path)) {
                     var p = new JavaScriptSerializer().Deserialize<LocalPrefs>(File.ReadAllText(path));
-                    if (p != null && !string.IsNullOrWhiteSpace(p.TvIp)) return p;
+                    if (p != null) {
+                        if (string.IsNullOrWhiteSpace(p.TvIp)) p.TvIp = "192.168.1.100";
+                        if (p.CorrectionPath == null) p.CorrectionPath = "";
+                        return p;
+                    }
                 }
             } catch { }
             return new LocalPrefs();
+        }
+
+        public static void SaveTvIp(string ip) {
+            var p = Load();
+            if (!string.IsNullOrWhiteSpace(ip)) p.TvIp = ip.Trim();
+            p.Save();
+        }
+
+        public static void SaveCorrection(string path) {
+            var p = Load();
+            p.CorrectionPath = path ?? "";
+            p.Save();
         }
 
         public void Save() {
@@ -108,17 +125,18 @@ namespace D65Cal {
             get { return "SAMPLE_ID " + string.Join(" ", Enumerable.Range(380, 401).Select(n => "SPEC_" + n)); }
         }
 
-        public static string ConvertCsv(string input) {
+        public static string ConvertCsv(string input, string displayName = "Samsung Q90T") {
             var rows = input.Trim()
                 .Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries)
                 .Select(l => l.Split(',').Select(s => s.Trim()).ToArray())
                 .ToArray();
             if (rows.Length < 3) throw new FormatException("Servono almeno 3 spettri");
+            string safeDisp = string.IsNullOrWhiteSpace(displayName) ? "Display" : displayName.Replace("\"", "'").Trim();
             var b = new StringBuilder();
             b.AppendLine("CCSS");
-            b.AppendLine("DESCRIPTOR \"Q90T - CSV locale 380-780\"");
+            b.AppendLine("DESCRIPTOR \"" + safeDisp + " - CSV locale 380-780\"");
             b.AppendLine("ORIGINATOR \"D65Cal\"");
-            b.AppendLine("DISPLAY \"Samsung Q90T\"");
+            b.AppendLine("DISPLAY \"" + safeDisp + "\"");
             b.AppendLine("TECHNOLOGY \"LCD\"");
             b.AppendLine("SPECTRAL_BANDS 401");
             b.AppendLine("SPECTRAL_START_NM 380");
@@ -178,9 +196,50 @@ namespace D65Cal {
             if (begin < 1 || end - begin < 2) throw new FormatException("Sezione BEGIN_DATA / END_DATA incompleta");
         }
 
+        // Transparent loader: accepts either a ready .ccss file OR a 401-band Light Illusion .csv file
+        // (automatically converted & verified into local ccss\<ModelName>.ccss without overwriting other displays).
+        public static string EnsureCcss(string path) {
+            if (string.IsNullOrWhiteSpace(path)) return "";
+            if (!File.Exists(path)) throw new FileNotFoundException("Profilo spettrale non trovato: " + path, path);
+            string ext = Path.GetExtension(path);
+            if (string.Equals(ext, ".csv", StringComparison.OrdinalIgnoreCase)) {
+                string baseName = Path.GetFileNameWithoutExtension(path);
+                string safeName = Regex.Replace(baseName, @"[<>:""/\\|?*]+", "_").Trim();
+                if (string.IsNullOrEmpty(safeName)) safeName = "display-spectral";
+                string outDir = Local.Folder("ccss");
+                string outPath = Path.Combine(outDir, safeName + ".ccss");
+                string ccssText = ConvertCsv(File.ReadAllText(path), baseName);
+                Local.VerifiedOverwrite(outPath, ccssText);
+                Validate(File.ReadAllText(outPath));
+                return outPath;
+            }
+            ValidateAnyCcss(File.ReadAllText(path));
+            return path;
+        }
+
+        public static string DescribeCcss(string path) {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return "";
+            string name = Path.GetFileNameWithoutExtension(path);
+            try {
+                foreach (string raw in File.ReadLines(path)) {
+                    string line = raw.Trim();
+                    if (line.StartsWith("SPECTRAL_BANDS ", StringComparison.OrdinalIgnoreCase)) {
+                        string bands = line.Substring(15).Trim();
+                        return name + " · " + bands + " bande";
+                    }
+                    if (line == "BEGIN_DATA") break;
+                }
+            } catch { }
+            return name;
+        }
+
         public static List<string> DiscoverCcssFiles() {
             var found = new List<string>();
-            var dirs = new List<string> { Local.Root, Path.Combine(Local.Root, @"argyll\data") };
+            var dirs = new List<string> {
+                Local.Root,
+                Path.Combine(Local.Root, "ccss"),
+                Path.Combine(Local.Root, @"argyll\data")
+            };
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             if (!string.IsNullOrEmpty(appData)) {
                 dirs.Add(Path.Combine(appData, "ArgyllCMS"));
@@ -189,11 +248,25 @@ namespace D65Cal {
             foreach (string d in dirs) {
                 try {
                     if (!Directory.Exists(d)) continue;
-                    foreach (string f in Directory.GetFiles(d, "*.ccss", SearchOption.AllDirectories)) {
+                    var opt = string.Equals(d, Local.Root, StringComparison.OrdinalIgnoreCase)
+                        ? SearchOption.TopDirectoryOnly : SearchOption.AllDirectories;
+                    foreach (string f in Directory.GetFiles(d, "*.ccss", opt)) {
                         if (!found.Contains(f, StringComparer.OrdinalIgnoreCase)) found.Add(f);
                     }
                 } catch { }
             }
+            // Also expose any local 401-band CSV profiles in spectral-csv\ (skipping names already converted in ccss\)
+            string csvDir = Path.Combine(Local.Root, "spectral-csv");
+            try {
+                if (Directory.Exists(csvDir)) {
+                    var existingNames = new HashSet<string>(found.Select(p => Path.GetFileNameWithoutExtension(p)), StringComparer.OrdinalIgnoreCase);
+                    foreach (string f in Directory.GetFiles(csvDir, "*.csv", SearchOption.AllDirectories).OrderBy(x => x, StringComparer.OrdinalIgnoreCase)) {
+                        if (!existingNames.Contains(Path.GetFileNameWithoutExtension(f))) {
+                            found.Add(f);
+                        }
+                    }
+                }
+            } catch { }
             return found;
         }
     }
