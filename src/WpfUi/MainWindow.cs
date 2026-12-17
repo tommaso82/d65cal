@@ -51,7 +51,7 @@ namespace D65Cal {
                 Duv = double.IsNaN(r.Duv) ? "—" : r.Duv.ToString("+0.0000;-0.0000", inv),
                 Cx = double.IsNaN(r.xyY.X) ? "—" : r.xyY.X.ToString("F4", inv),
                 Cy = double.IsNaN(r.xyY.Y) ? "—" : r.xyY.Y.ToString("F4", inv),
-                Esito = (r.Flag != "" ? "[" + r.Flag + "] " : "") + (r.RollOff ? "[Roll-Off] " : "") + r.Advice
+                Esito = (r.Flag != "" ? "[" + r.Flag + "] " : "") + (r.RollOff ? "[Roll-Off] " : "") + (r.GamutClipped ? "[Gamut clip] " : "") + r.Advice
             };
         }
     }
@@ -77,6 +77,9 @@ namespace D65Cal {
         string lastReportPath = "";
         double preRefWhite = double.NaN;
         double postRefWhite = double.NaN;
+        double preRefBlack = double.NaN;
+        double postRefBlack = double.NaN;
+        SignalAuditResult lastSignalAudit;
 
         readonly List<Reading> preReadings = new List<Reading>();
         readonly List<Reading> postReadings = new List<Reading>();
@@ -152,7 +155,7 @@ namespace D65Cal {
         static readonly string[] PageNames = {
             "Q90T · Backup & 20pt",
             "Pre-Calibration",
-            "Dynamic Range & Clipping",
+            "Segnale 4:4:4 & Clipping",
             "FALD & Stability Toolkit",
             "Luminance & Black Level",
             "Grayscale (2pt & 20pt)",
@@ -176,7 +179,7 @@ namespace D65Cal {
             sim = new VirtualTv(setup);
             activePatch = Patterns.Gray(setup, 80);
 
-            Title = "D65Cal 0.5.0";
+            Title = "D65Cal 0.5.1";
             Width = 1420;
             Height = 880;
             MinWidth = 1080;
@@ -911,7 +914,7 @@ namespace D65Cal {
             chkPostOverlay = new CheckBox { Content = "Sovrapponi Prima/Dopo", IsChecked = true, Margin = new Thickness(0, 0, 12, 0) };
             chkPostUv = new CheckBox { Content = "CIE 1976 u'v'", Margin = new Thickness(0, 0, 12, 0) };
             chkPostZoom = new CheckBox { Content = "Zoom D65", Margin = new Thickness(0, 0, 12, 0) };
-            chkLockPreWhite = new CheckBox { Content = "Blocca W_pre su Post-Cal", IsChecked = false, ToolTip = "Se attivo, la serie Post-Cal usa lo stesso bianco di riferimento W_pre della Pre-Cal invece di riancorarsi al bianco post-calibrazione." };
+            chkLockPreWhite = new CheckBox { Content = "Blocca W/B Pre su Post-Cal", IsChecked = false, ToolTip = "Se attivo, la serie Post-Cal congela sia il bianco W_pre sia il nero B_pre della Pre-Cal per un confronto BT.1886 sullo stesso identico target." };
             RoutedEventHandler chg = (s, e) => RefreshAllCharts();
             chkPostOverlay.Checked += chg; chkPostOverlay.Unchecked += chg;
             chkPostUv.Checked += chg; chkPostUv.Unchecked += chg;
@@ -1074,9 +1077,10 @@ namespace D65Cal {
             }
         }
 
-        void RunSignalAudit(bool logResult) {
+        SignalAuditResult RunSignalAudit(bool logResult) {
             try {
                 var res = SignalAudit.Inspect(setup.Panel, setup.Hdr);
+                lastSignalAudit = res;
                 drawer.ShowSignalAudit(res);
                 if (txtSignalSummary != null) {
                     string badge = res.AllOk ? "✓ OK · " : (res.HasFail ? "✕ AVVISO CRITICO · " : "⚠ ATTENZIONE · ");
@@ -1084,8 +1088,10 @@ namespace D65Cal {
                     txtSignalSummary.Foreground = res.AllOk ? StudioTheme.Good : (res.HasFail ? StudioTheme.Bad : StudioTheme.Warn);
                 }
                 if (logResult) AddLog("Signal Integrity · " + res.SummaryLine);
+                return res;
             } catch (Exception ex) {
                 if (logResult) AddLog("Signal Integrity errore: " + ex.Message);
+                return null;
             }
         }
 
@@ -1479,7 +1485,7 @@ namespace D65Cal {
                 MessageBox.Show(this, "In HDR10 (ST.2084 PQ) la luminanza è sempre in modalità assoluta (Absolute Y).", "Ancoraggio SDR");
                 return;
             }
-            var cfg = setup.Clone(); cfg.RelativeSdr = true; cfg.Repeat = 1;
+            var cfg = setup.Clone(); cfg.RelativeSdr = true;
             if (!ConfirmHardware(cfg)) return;
             running = new CancellationTokenSource();
             var ct = running.Token;
@@ -1532,10 +1538,40 @@ namespace D65Cal {
 
         bool ConfirmHardware(Setup cfg) {
             if (!cfg.Hardware) return true;
+            var audit = RunSignalAudit(true);
+            if (!cfg.PatternOnly && audit != null && audit.HasFail) {
+                var fails = audit.Items.Where(i => i.Severity == "fail")
+                    .Select(i => "• " + i.Check + ": " + i.Value + "\n  " + i.Detail);
+                string msg = "ATTENZIONE — Signal Integrity Check ha rilevato anomalie critiche:\n\n" +
+                    string.Join("\n", fails) +
+                    "\n\nI risultati di misura/calibrazione potrebbero risultare alterati.\n\n" +
+                    "Vuoi PROCEDERE COMUNQUE a tuo rischio (Sì) oppure ANNULLARE per correggere prima Windows/TV (No)?";
+                return MessageBox.Show(this, msg, "Signal Integrity Check · Soft Gate",
+                    MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
+            }
+            string summary = audit != null ? ("\nSegnale rilevato: " + audit.SummaryLine) : "";
             return MessageBox.Show(this,
-                "Uscita " + (string.IsNullOrEmpty(cfg.Panel) ? "Display esterno" : cfg.Panel) + " · " + cfg.Context +
+                "Uscita " + (string.IsNullOrEmpty(cfg.Panel) ? "Display esterno" : cfg.Panel) + " · " + cfg.Context + summary +
                 "\nVerificare modalità SDR/HDR Windows e posizione sonda. ESC interrompe.\n\nAvviare i pattern?",
-                "Conferma Pattern HDMI", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
+                "Conferma Pattern HDMI", MessageBoxButton.YesNo, MessageBoxImage.Information, MessageBoxResult.Yes) == MessageBoxResult.Yes;
+        }
+
+        InstabilityAction PromptOnInstability(Patch p, Reading r) {
+            return (InstabilityAction)Dispatcher.Invoke(new Func<InstabilityAction>(() => {
+                string msg = string.Format(CultureInfo.InvariantCulture,
+                    "Il patch \"{0}\" è rimasto INSTABILE anche dopo 2 tentativi automatici.\n" +
+                    "Deviazione Y: σ = {1:F4} nit · Rumore ΔE = {2:F2}\n\n" +
+                    "Possibili cause: Attesa (ms) troppo bassa per il Local Dimming/FALD, luce ambiente o sonda non ben appoggiata.\n\n" +
+                    "• Sì = Riprova questo patch ora\n" +
+                    "• No = Interrompi la serie (consigliato)\n" +
+                    "• Annulla = Salta questo patch (escluso dalle medie) e continua",
+                    p.Name, r.Sigma, r.Noise);
+                var ans = MessageBox.Show(this, msg, "Letture Instabili Rilevate",
+                    MessageBoxButton.YesNoCancel, MessageBoxImage.Warning, MessageBoxResult.No);
+                if (ans == MessageBoxResult.Yes) return InstabilityAction.Retry;
+                if (ans == MessageBoxResult.No) return InstabilityAction.Abort;
+                return InstabilityAction.Skip;
+            }));
         }
 
         IMeter AcquireMeter(Setup cfg, CancellationToken ct, out bool owns) {
@@ -1657,10 +1693,13 @@ namespace D65Cal {
                     meter = AcquireMeter(cfg, ct, out owns);
                     OpenSurface(cfg, running);
                     using (var report = new Report(cfg, phase + " · " + Patterns.Names[kind])) {
+                        report.SignalCheck = lastSignalAudit;
                         var engine = BuildEngine(cfg, meter, report, ct);
+                        engine.OnPersistentInstability = PromptOnInstability;
                         bool lockToPre = phase == "Dopo" && !cfg.Hdr && cfg.RelativeSdr && !double.IsNaN(preRefWhite) && (bool)Dispatcher.Invoke(new Func<bool>(() => chkLockPreWhite.IsChecked == true));
                         if (lockToPre) {
                             cfg.MeasuredWhite = preRefWhite;
+                            if (!double.IsNaN(preRefBlack)) cfg.MeasuredBlack = preRefBlack;
                         } else if (!cfg.Hdr && cfg.RelativeSdr && !cfg.PatternOnly && (kind == 1 || kind == 11 || !cfg.HasSdrAnchor)) {
                             engine.AnchorSdr(true);
                             Dispatcher.Invoke(() => {
@@ -1669,10 +1708,12 @@ namespace D65Cal {
                                 drawer.UpdateAnchorLabel();
                             });
                         }
-                        if (phase == "Prima") preRefWhite = cfg.EffectiveWhite;
-                        else if (phase == "Dopo") postRefWhite = cfg.EffectiveWhite;
+                        if (phase == "Prima") { preRefWhite = cfg.EffectiveWhite; preRefBlack = cfg.EffectiveBlack; }
+                        else if (phase == "Dopo") { postRefWhite = cfg.EffectiveWhite; postRefBlack = cfg.EffectiveBlack; }
                         report.PreRefWhite = preRefWhite;
                         report.PostRefWhite = postRefWhite;
+                        report.PreRefBlack = preRefBlack;
+                        report.PostRefBlack = postRefBlack;
                         var seq = Patterns.Series(cfg, kind);
                         totalPatches = seq.Count;
                         int n = 0;
@@ -1754,6 +1795,8 @@ namespace D65Cal {
                         meter = sim; controls = sim;
                     }
                     using (var report = new Report(cfg, dryRun ? "Dry-Run Calibrazione" : "Calibrazione a Stadi")) {
+                        var baselineAudit = realTv ? SignalAudit.Inspect(cfg.Panel, cfg.Hdr) : lastSignalAudit;
+                        report.SignalCheck = baselineAudit;
                         report.Notify = (ph, r) => Dispatcher.Invoke(() => {
                             if (ph == "Prima") preReadings.Add(r);
                             else if (ph == "Finale") postReadings.Add(r);
@@ -1765,6 +1808,10 @@ namespace D65Cal {
                             RefreshAllCharts();
                         });
                         var engine = BuildEngine(cfg, meter, report, ct);
+                        engine.AbortOnInstability = true;
+                        if (realTv && baselineAudit != null) {
+                            engine.CheckSignalHealth = () => SignalAudit.DetectDrift(baselineAudit, SignalAudit.Inspect(cfg.Panel, cfg.Hdr));
+                        }
                         engine.Progress = prog => Dispatcher.BeginInvoke(new Action(() => {
                             txtAutoStage.Text = prog.Stage + " · " + prog.Detail;
                             txtAutoStats.Text = string.Format(CultureInfo.InvariantCulture, "Fase {0}/{1} · {2} prove ({3} patch) · RMS {4:F3} → {5:F3}",
@@ -1775,8 +1822,12 @@ namespace D65Cal {
                             engine.Auto(controls, report.FileName("backup.json"), opts);
                             preRefWhite = cfg.EffectiveWhite;
                             postRefWhite = cfg.EffectiveWhite;
+                            preRefBlack = cfg.EffectiveBlack;
+                            postRefBlack = cfg.EffectiveBlack;
                             report.PreRefWhite = preRefWhite;
                             report.PostRefWhite = postRefWhite;
+                            report.PreRefBlack = preRefBlack;
+                            report.PostRefBlack = postRefBlack;
                             report.Complete(engine.Accepted ? "Completata · accettata" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato"));
                             lastReportPath = report.FileName("report.html");
                             Dispatcher.Invoke(() => {
@@ -1826,8 +1877,11 @@ namespace D65Cal {
                 return;
             }
             using (var rep = new Report(setup.Clone(), "Report Comparativo Pre / Post")) {
+                rep.SignalCheck = lastSignalAudit;
                 rep.PreRefWhite = preRefWhite;
                 rep.PostRefWhite = postRefWhite;
+                rep.PreRefBlack = preRefBlack;
+                rep.PostRefBlack = postRefBlack;
                 foreach (var r in preReadings) rep.Record("Prima", r);
                 foreach (var r in postReadings) rep.Record("Dopo", r);
                 rep.Complete("Report Comparativo Completo");
@@ -1882,11 +1936,15 @@ namespace D65Cal {
             preGamma.SetData(preReadings, null, setup);
             preDe.SetData(preReadings, null, setup);
             if (preReadings.Count > 0) {
-                var pv = preReadings.Where(r => r.IsStatisticValid).ToList();
-                var pu = pv.Count > 0 ? pv : preReadings;
-                string suf = pv.Count < preReadings.Count ? string.Format(inv, " ({0}/{1})", pv.Count, preReadings.Count) : "";
-                kpiPreAvg.Text = pu.Average(r => r.Delta).ToString("F2", inv) + suf;
-                kpiPreMax.Text = pu.Max(r => r.Delta).ToString("F2", inv);
+                var ps = Metrics.Summarize(preReadings);
+                if (ps.HasData) {
+                    string suf = ps.ValidCount < ps.TotalCount ? string.Format(inv, " ({0}/{1})", ps.ValidCount, ps.TotalCount) : "";
+                    kpiPreAvg.Text = ps.Avg.ToString("F2", inv) + suf;
+                    kpiPreMax.Text = ps.Max.ToString("F2", inv);
+                } else {
+                    kpiPreAvg.Text = string.Format(inv, "N/D (0/{0})", ps.TotalCount);
+                    kpiPreMax.Text = "N/D";
+                }
                 kpiPrePeak.Text = preReadings.Max(r => r.XYZ.Y).ToString("F1", inv);
                 kpiPreGamut.Text = FormatGamut(preReadings);
             }
@@ -1942,35 +2000,42 @@ namespace D65Cal {
             postDe.SetData(resData, overlay, setup);
 
             if (postReadings.Count > 0) {
-                var postV = postReadings.Where(r => r.IsStatisticValid).ToList();
-                var postU = postV.Count > 0 ? postV : postReadings;
-                double pAvg = postU.Average(r => r.Delta), pMax = postU.Max(r => r.Delta);
                 if (preReadings.Count > 0) {
-                    var preV = preReadings.Where(r => r.IsStatisticValid).ToList();
-                    var preU = preV.Count > 0 ? preV : preReadings;
-                    double bAvg = preU.Average(r => r.Delta), bMax = preU.Max(r => r.Delta);
-                    double imp = bAvg > 0 ? 100.0 * (bAvg - pAvg) / bAvg : 0;
-                    kpiPostAvg.Text = string.Format(inv, "{0:F2} → {1:F2}", bAvg, pAvg);
-                    kpiPostMax.Text = string.Format(inv, "{0:F2} → {1:F2}", bMax, pMax);
-                    kpiPostImp.Text = string.Format(inv, "{0:+0.0;-0.0}%", -imp);
-                    kpiPostImp.Foreground = imp > 0 ? StudioTheme.Good : StudioTheme.Warn;
+                    var cmp = Metrics.ComparePaired(preReadings, postReadings);
+                    if (cmp.HasCommon) {
+                        string suf = cmp.CommonValidCount < Math.Max(cmp.TotalPre, cmp.TotalPost)
+                            ? string.Format(inv, " ({0} com.)", cmp.CommonValidCount) : "";
+                        kpiPostAvg.Text = string.Format(inv, "{0:F2} → {1:F2}{2}", cmp.PreAvg, cmp.PostAvg, suf);
+                        kpiPostMax.Text = string.Format(inv, "{0:F2} → {1:F2}", cmp.PreMax, cmp.PostMax);
+                        kpiPostImp.Text = string.Format(inv, "{0:+0.0;-0.0}%", -cmp.ImprovementPct);
+                        kpiPostImp.Foreground = cmp.ImprovementPct > 0 ? StudioTheme.Good : StudioTheme.Warn;
+                    } else {
+                        kpiPostAvg.Text = "N/D (0 comuni)";
+                        kpiPostMax.Text = "N/D";
+                        kpiPostImp.Text = "—";
+                    }
                 } else {
-                    kpiPostAvg.Text = pAvg.ToString("F2", inv);
-                    kpiPostMax.Text = pMax.ToString("F2", inv);
+                    var postS = Metrics.Summarize(postReadings);
+                    kpiPostAvg.Text = postS.HasData ? postS.Avg.ToString("F2", inv) : string.Format(inv, "N/D (0/{0})", postS.TotalCount);
+                    kpiPostMax.Text = postS.HasData ? postS.Max.ToString("F2", inv) : "N/D";
                     kpiPostImp.Text = "—";
                 }
                 kpiPostGamut.Text = FormatGamut(postReadings);
             }
             if (txtPostWhiteRef != null) {
                 if (setup.Hdr) {
-                    txtPostWhiteRef.Text = string.Format(inv, "HDR10 PQ (Absolute Y) · Bianco diffuso {0:0} nit · Ginocchio Roll-Off {1:0} nit", setup.HdrDiffuseWhite, setup.HdrLinearPeak);
+                    double estKnee = Metrics.EstimateHdrRollOff(resData);
+                    string kneeHint = double.IsNaN(estKnee) ? "" : string.Format(inv, " · Roll-Off stimato ~{0:0} nit", estKnee);
+                    txtPostWhiteRef.Text = string.Format(inv, "HDR10 PQ (Absolute Y) · Bianco diffuso {0:0} nit · Ginocchio Roll-Off {1:0} nit{2}", setup.HdrDiffuseWhite, setup.HdrLinearPeak, kneeHint);
                 } else if (!double.IsNaN(preRefWhite) || !double.IsNaN(postRefWhite)) {
                     double wp = double.IsNaN(preRefWhite) ? setup.EffectiveWhite : preRefWhite;
                     double wa = double.IsNaN(postRefWhite) ? setup.EffectiveWhite : postRefWhite;
+                    double bp = double.IsNaN(preRefBlack) ? setup.EffectiveBlack : preRefBlack;
+                    double ba = double.IsNaN(postRefBlack) ? setup.EffectiveBlack : postRefBlack;
                     double diff = Math.Abs(wa - wp) / Math.Max(1.0, wp) * 100.0;
-                    txtPostWhiteRef.Text = string.Format(inv, "Riferimento Bianco SDR ({0}): W_pre = {1:F2} nit → W_post = {2:F2} nit{3}",
-                        setup.RelativeSdr ? "Relative Y" : "Absolute Y", wp, wa,
-                        diff > 2.0 ? string.Format(inv, "  ⚠ scarto {0:F1}%", diff) : "  (coerente)");
+                    txtPostWhiteRef.Text = string.Format(inv, "Ancoraggio SDR ({0}): W {1:F2} → {2:F2} nit · B {3:F4} → {4:F4} nit{5}",
+                        setup.RelativeSdr ? "Relative Y" : "Absolute Y", wp, wa, bp, ba,
+                        diff > 2.0 ? string.Format(inv, "  ⚠ scarto W {0:F1}%", diff) : "  (coerente)");
                 }
             }
         }

@@ -21,6 +21,9 @@ namespace D65Cal {
         public Action<string, Reading> Notify;
         public double PreRefWhite = double.NaN;
         public double PostRefWhite = double.NaN;
+        public double PreRefBlack = double.NaN;
+        public double PostRefBlack = double.NaN;
+        public SignalAuditResult SignalCheck;
         int id;
 
         // Approximate CIE 1931 2-deg spectral locus horseshoe (380nm..700nm) for offline SVG diagram
@@ -43,7 +46,7 @@ namespace D65Cal {
             table = Writer("risultati.csv");
             raw = Writer("campioni.csv");
             raw.WriteLine("id,replica,X,Y,Z");
-            table.WriteLine("id,fase,stimolo,R,G,B,area_pct,sfondo,master_nit,MaxCLL,MaxFALL,Xrif,Yrif,Zrif,X,Y,Z,x,y,sdX,sdY,sdZ,deltaE,rumoreDE,errore_nit,errore_pct,gamma,CCT_K,Duv,roll_off,valido,R_pct,G_pct,B_pct,delta_raggio_uv,stato,consiglio");
+            table.WriteLine("id,fase,stimolo,R,G,B,area_pct,sfondo,master_nit,MaxCLL,MaxFALL,Xrif,Yrif,Zrif,X,Y,Z,x,y,sdX,sdY,sdZ,deltaE,rumoreDE,errore_nit,errore_pct,gamma,CCT_K,Duv,roll_off,gamut_clip,valido,R_pct,G_pct,B_pct,delta_raggio_uv,stato,consiglio");
             Log(job + " | " + c.Context + " | " + Name);
         }
 
@@ -79,7 +82,7 @@ namespace D65Cal {
                 c.Hdr ? p.Master : 0, c.Hdr ? p.CLL : 0, c.Hdr ? c.Fall : 0,
                 p.Target.X, p.Target.Y, p.Target.Z, r.XYZ.X, r.XYZ.Y, r.XYZ.Z, r.xyY.X, r.xyY.Y,
                 r.Deviation.X, r.Sigma, r.Deviation.Z, r.Delta, r.Noise, r.XYZ.Y - p.Target.Y,
-                r.Relative, r.Gamma, r.Temperature, r.Duv, r.RollOff ? 1 : 0, r.IsStatisticValid ? 1 : 0,
+                r.Relative, r.Gamma, r.Temperature, r.Duv, r.RollOff ? 1 : 0, r.GamutClipped ? 1 : 0, r.IsStatisticValid ? 1 : 0,
                 r.Balance.X, r.Balance.Y, r.Balance.Z,
                 r.RadialError, r.Flag, r.Advice));
 
@@ -93,6 +96,9 @@ namespace D65Cal {
 
         public void Complete(string status) {
             Log(status);
+            if (SignalCheck != null) {
+                try { Local.VerifiedOverwrite(FileName("signal-audit.json"), new JavaScriptSerializer().Serialize(SignalCheck.ToDto())); } catch { }
+            }
             var inv = CultureInfo.InvariantCulture;
             var b = new StringBuilder();
             b.Append("<!doctype html><html lang='it'><head><meta charset='utf-8'><title>D65Cal · " + Html(Name) + "</title><style>");
@@ -117,34 +123,55 @@ namespace D65Cal {
                 : string.Format(inv, "Rec.709 · ΔE2000 · {0} · {1} (W={2:F1} nit, B={3:F4} nit)",
                     c.Gamma == 0 ? "BT.1886" : "γ " + c.Gamma,
                     c.RelativeSdr ? "Relative Y" : "Absolute Y", c.EffectiveWhite, c.EffectiveBlack);
-            b.AppendFormat(inv, "<p style='color:#7d93aa;font-size:12.5px;margin:0'>{0} · {1} · {2} repliche · attesa {3} ms · intervallo prudenziale {4}–{5} cd/m² · CCSS {6}</p>",
+            b.AppendFormat(inv, "<p style='color:#7d93aa;font-size:12.5px;margin:0'>{0} · {1} · repliche {2} chiaro / {3} scuro (&lt;{4:0.#} nit) · attesa {5} ms · intervallo prudenziale {6}–{7} cd/m² · CCSS {8}</p>",
                 modeSummary,
                 c.Limited ? (c.LimitedPassthrough ? "Limited (passthrough)" : "Limited (Studio)") : "Full",
-                c.Repeat, c.Delay, c.Floor, c.Ceiling, string.IsNullOrEmpty(c.Correction) ? "assente" : Html(c.Correction));
+                c.Repeat, c.DarkRepeat, c.DarkThreshold, c.Delay, c.Floor, c.Ceiling, string.IsNullOrEmpty(c.Correction) ? "assente" : Html(c.Correction));
             b.Append("</div>");
 
-            // Pre vs Post comparison summary (strictly over valid in-range readings; explicitly reports W_pre vs W_post)
+            // Recorded Signal Integrity Audit snapshot
+            if (SignalCheck != null && SignalCheck.Items.Count > 0) {
+                string sigCls = SignalCheck.AllOk ? "good" : (SignalCheck.HasFail ? "bad" : "warn");
+                string sigHdr = SignalCheck.AllOk ? "OK · Pipeline pulita" : (SignalCheck.HasFail ? "AVVISO CRITICO RILEVATO" : "ATTENZIONE · Verificare note");
+                b.Append("<div class='card'><h2>Integrità Segnale PC → TV · <span class='" + sigCls + "'>" + Html(sigHdr) + "</span></h2>");
+                b.Append("<p style='color:#95aac0;font-size:12.5px;margin:0 0 8px'>" + Html(SignalCheck.SummaryLine) + "</p>");
+                b.Append("<table><tr><th>Controllo</th><th>Stato</th><th>Dettaglio</th></tr>");
+                foreach (var it in SignalCheck.Items) {
+                    string cls = it.Severity == "ok" ? "good" : (it.Severity == "fail" ? "bad" : "warn");
+                    string ico = it.Severity == "ok" ? "✓ " : (it.Severity == "fail" ? "✕ " : "⚠ ");
+                    b.AppendFormat(inv, "<tr><td>{0}</td><td style='text-align:left' class='{1}'>{2}{3}</td><td style='text-align:left'>{4}</td></tr>",
+                        Html(it.Check), cls, ico, Html(it.Value), Html(it.Detail));
+                }
+                b.Append("</table></div>");
+            }
+
+            // Pre vs Post comparison summary (strictly on the exact intersection of patches valid in BOTH sessions!)
             List<Reading> pre = series.ContainsKey("Prima") ? series["Prima"] : null;
             List<Reading> post = series.ContainsKey("Finale") ? series["Finale"] : (series.ContainsKey("Dopo") ? series["Dopo"] : null);
             if (pre != null && post != null && pre.Count > 0 && post.Count > 0) {
-                var preVal = pre.Where(r => r.IsStatisticValid).ToList();
-                var postVal = post.Where(r => r.IsStatisticValid).ToList();
-                var preUse = preVal.Count > 0 ? preVal : pre;
-                var postUse = postVal.Count > 0 ? postVal : post;
-                double preAvg = preUse.Average(r => r.Delta), postAvg = postUse.Average(r => r.Delta);
-                double preMax = preUse.Max(r => r.Delta), postMax = postUse.Max(r => r.Delta);
-                double imp = preAvg > 0 ? 100.0 * (preAvg - postAvg) / preAvg : 0.0;
-                b.Append("<div class='card'><h2>Confronto Pre vs Post Calibrazione (patch validi)</h2><div class='kpis'>");
-                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Medio Prima ({0}/{1})</div><div class='val'>{2:F2}</div></div>", preVal.Count, pre.Count, preAvg);
-                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Medio Dopo ({0}/{1})</div><div class='val {3}'>{2:F2}</div></div>", postVal.Count, post.Count, postAvg, postAvg <= 1.5 ? "good" : postAvg <= 3.0 ? "warn" : "bad");
-                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Riduzione Errore</div><div class='val {1}'>{0:+0.0;-0.0}%</div></div>", -imp, imp > 0 ? "good" : "warn");
-                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Massimo</div><div class='val'>{0:F2} → {1:F2}</div></div>", preMax, postMax);
-                b.Append("</div>");
+                var cmp = Metrics.ComparePaired(pre, post);
+                b.Append("<div class='card'><h2>Confronto Pre vs Post Calibrazione (intersezione patch comuni valide)</h2>");
+                if (cmp.HasCommon) {
+                    b.Append("<div class='kpis'>");
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Medio Prima ({0} comuni)</div><div class='val'>{1:F2}</div></div>", cmp.CommonValidCount, cmp.PreAvg);
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Medio Dopo ({0} comuni)</div><div class='val {2}'>{1:F2}</div></div>", cmp.CommonValidCount, cmp.PostAvg, cmp.PostAvg <= (c.Hdr ? 2.0 : 1.5) ? "good" : cmp.PostAvg <= (c.Hdr ? 4.0 : 3.0) ? "warn" : "bad");
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Riduzione Errore</div><div class='val {1}'>{0:+0.0;-0.0}%</div></div>", -cmp.ImprovementPct, cmp.ImprovementPct > 0 ? "good" : "warn");
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Massimo (comuni)</div><div class='val'>{0:F2} → {1:F2}</div></div>", cmp.PreMax, cmp.PostMax);
+                    b.Append("</div>");
+                    b.AppendFormat(inv, "<p style='color:#7d93aa;font-size:12px;margin:0'>Confronto accoppiato su <strong>{0}</strong> patch valide in entrambe le sessioni (Prima valide {1}/{2}, Dopo valide {3}/{4}).</p>",
+                        cmp.CommonValidCount, cmp.PreValidCount, cmp.TotalPre, cmp.PostValidCount, cmp.TotalPost);
+                } else {
+                    b.AppendFormat(inv, "<p class='warn'>Nessuna patch comune valida tra Prima ({0}/{1}) e Dopo ({2}/{3}): confronto ΔE non calcolabile.</p>",
+                        cmp.PreValidCount, cmp.TotalPre, cmp.PostValidCount, cmp.TotalPost);
+                }
                 if (!c.Hdr && !double.IsNaN(PreRefWhite) && !double.IsNaN(PostRefWhite)) {
                     double wDiff = Math.Abs(PostRefWhite - PreRefWhite) / Math.Max(1.0, PreRefWhite) * 100.0;
                     string wNote = wDiff > 2.0 ? " ⚠ (riferimenti bianco diversi del " + wDiff.ToString("F1", inv) + "%)" : " (riferimento coerente)";
-                    b.AppendFormat(inv, "<p style='color:#95aac0;font-size:12.5px;margin:4px 0 0'>Riferimento Bianco SDR ({0}): W_pre = <strong>{1:F2} nit</strong> → W_post = <strong>{2:F2} nit</strong>{3}</p>",
-                        c.RelativeSdr ? "Relative Y" : "Absolute Y", PreRefWhite, PostRefWhite, Html(wNote));
+                    string blkInfo = (!double.IsNaN(PreRefBlack) && !double.IsNaN(PostRefBlack))
+                        ? string.Format(inv, " · Nero: B_pre = <strong>{0:F4} nit</strong> → B_post = <strong>{1:F4} nit</strong>", PreRefBlack, PostRefBlack)
+                        : "";
+                    b.AppendFormat(inv, "<p style='color:#95aac0;font-size:12.5px;margin:4px 0 0'>Ancoraggio SDR ({0}): W_pre = <strong>{1:F2} nit</strong> → W_post = <strong>{2:F2} nit</strong>{3}{4}</p>",
+                        c.RelativeSdr ? "Relative Y" : "Absolute Y", PreRefWhite, PostRefWhite, blkInfo, Html(wNote));
                 }
                 b.Append("</div>");
             }
@@ -152,16 +179,24 @@ namespace D65Cal {
             foreach (var pair in series) {
                 var rows = pair.Value;
                 if (rows.Count == 0) continue;
-                var valid = rows.Where(r => r.IsStatisticValid).ToList();
-                var statRows = valid.Count > 0 ? valid : rows;
-                double avg = statRows.Average(r => r.Delta);
-                double max = statRows.Max(r => r.Delta);
+                var st = Metrics.Summarize(rows);
                 int rollCnt = rows.Count(r => r.RollOff);
                 int flagCnt = rows.Count(r => r.Flag != "");
-                string extraStat = rollCnt > 0 ? string.Format(inv, " · {0} roll-off HDR", rollCnt) : "";
+                int clipCnt = rows.Count(r => r.GamutClipped);
+                string extraStat = (rollCnt > 0 ? string.Format(inv, " · {0} roll-off HDR", rollCnt) : "")
+                    + (clipCnt > 0 ? string.Format(inv, " · {0} gamut clip", clipCnt) : "");
+                string statText = st.HasData
+                    ? string.Format(inv, "ΔE medio {0:F2} · massimo {1:F2}", st.Avg, st.Max)
+                    : "ΔE medio N/D (nessuna patch valida)";
                 b.Append("<div class='card'>");
-                b.AppendFormat(inv, "<h2>{0} · ΔE medio {1:F2} · massimo {2:F2} · {3}/{4} validi ({5} avvisi{6})</h2>",
-                    Html(pair.Key), avg, max, valid.Count, rows.Count, flagCnt, extraStat);
+                b.AppendFormat(inv, "<h2>{0} · {1} · {2}/{3} validi ({4} avvisi{5})</h2>",
+                    Html(pair.Key), statText, st.ValidCount, rows.Count, flagCnt, extraStat);
+                if (c.Hdr) {
+                    double estKnee = Metrics.EstimateHdrRollOff(rows);
+                    if (!double.IsNaN(estKnee)) {
+                        b.AppendFormat(inv, "<p style='color:#f59e0b;font-size:12.5px;margin:0 0 8px'>Ginocchio Roll-Off HDR stimato dalla curva misurata: <strong>~{0:0} nit</strong> (soglia attiva: {1:0} nit).</p>", estKnee, c.HdrLinearPeak);
+                    }
+                }
                 b.Append("<div class='charts'>");
                 AppendDeltaSvg(b, rows, inv);
                 AppendCieSvg(b, rows, inv);
@@ -190,7 +225,7 @@ namespace D65Cal {
                         double.IsNaN(r.Temperature) ? "—" : r.Temperature.ToString("F0", inv),
                         double.IsNaN(r.Duv) ? "—" : r.Duv.ToString("+0.0000;-0.0000", inv),
                         double.IsNaN(r.Gamma) ? "—" : r.Gamma.ToString("F2", inv),
-                        Html((r.Flag == "" ? "" : "[" + r.Flag + "] ") + (r.RollOff ? "[Roll-Off] " : "") + r.Advice));
+                        Html((r.Flag == "" ? "" : "[" + r.Flag + "] ") + (r.RollOff ? "[Roll-Off] " : "") + (r.GamutClipped ? "[Gamut clip] " : "") + r.Advice));
                 }
                 b.Append("</table></div>");
             }

@@ -15,7 +15,7 @@ namespace D65Cal {
             FontSize = 12.2;
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
-            Title = "D65Cal 0.4 · Guida & Riferimenti Metrologici";
+            Title = "D65Cal 0.5.1 · Guida & Riferimenti Metrologici";
             Width = 720;
             Height = 560;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -46,6 +46,9 @@ namespace D65Cal {
                     "• Ottimizzazione contrasto: Off · Nitidezza: 0 · Riduzione rumore (Digital Clean View): Off.\n" +
                     "• LED Clear Motion (BFI): Off durante le misure · Local Dimming: Standard.\n" +
                     "• Su Samsung 2020: 'backlight' = Luminosità pannello (0–50), 'brightness' = Dettaglio ombre (-5..+5)."),
+                Tuple.Create("Signal Integrity Check (Soft Gate) & Low Light Handler",
+                    "• Signal Integrity Check (pannello Source o pagina 'Segnale 4:4:4 & Clipping'): verifica RGB 4:4:4, 8/10 bpc, HDR/ACM (Win11 V2), Luce Notturna Windows, Gamma Ramp GPU e tag binari ICC (VCGT/MHC2). Prima di avviare Hardware Reale avvisa in caso di anomalie critiche senza bloccare mai l'utente (Soft Gate) e registra lo stato nel report.\n" +
+                    "• Low Light Handler (Targets): 3 repliche sui patch chiari e 5 repliche automatiche sotto 5 nit (incluso Nero 0% in AnchorSdr), con fino a 2 retry automatici sui patch instabili e stop/conferma se l'instabilità persiste."),
                 Tuple.Create("Soglie Metrologiche di Riferimento",
                     "• ΔE2000 (SDR): < 1.5 eccellente, < 3.0 buono · ΔE ITP (HDR10): < 2.0 eccellente, < 4.0 buono.\n" +
                     "• RGB Balance: 100% ± 2% (fascia verde) · Gamma SDR: BT.1886 (curva 2.4 adattata al nero reale).\n" +

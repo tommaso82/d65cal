@@ -19,6 +19,7 @@ namespace D65Cal {
         public int Area;
         public int Delay;
         public int Repeat;
+        public int DarkRepeat;
         public int Master;
         public int Fall;
         public int CLL;
@@ -31,6 +32,7 @@ namespace D65Cal {
         public double MeasuredBlack;
         public double HdrDiffuseWhite;
         public double HdrLinearPeak;
+        public double DarkThreshold;
         public double Gamma;
         public double Background;
         public double Apl;
@@ -55,6 +57,8 @@ namespace D65Cal {
             Area = 10;
             Delay = 1200;
             Repeat = 3;
+            DarkRepeat = 5;          // Low Light Handler (LLH) extra averaging below DarkThreshold (e.g. Spyder5 < 5 nit)
+            DarkThreshold = 5.0;     // Luminance threshold in nit below which DarkRepeat applies (0 = off)
             Master = 1000;
             Fall = 400;
             CLL = 1000;
@@ -154,6 +158,14 @@ namespace D65Cal {
             double w = EffectiveWhite;
             return Hdr ? Science.ITP(a, b) : Science.DE00(Science.Lab(a, w), Science.Lab(b, w));
         }
+
+        public int RepeatsFor(double expectedY) {
+            int baseN = Math.Max(1, Repeat);
+            if (DarkThreshold > 0.0 && expectedY < DarkThreshold) {
+                return Math.Max(baseN, Math.Max(1, DarkRepeat));
+            }
+            return baseN;
+        }
     }
 
     public class Patch {
@@ -169,6 +181,7 @@ namespace D65Cal {
         public int Color;
         public bool PrimarySweep;
         public bool Grey;
+        public bool OutOfGamutClipped;
 
         public Patch(Setup cfg, string name, V codes, bool grey = false, int color = -1, int area = 0, int master = 0, double ire = double.NaN) {
             double maxCode = cfg.Hdr ? 1023.0 : 255.0;
@@ -224,6 +237,7 @@ namespace D65Cal {
         public double Temperature;
         public double Duv;
         public bool RollOff;
+        public bool GamutClipped;
         public string Flag;
         public string Advice;
         public V[] Raw;
@@ -239,6 +253,7 @@ namespace D65Cal {
             Temperature = double.NaN;
             Duv = double.NaN;
             RollOff = c.Hdr && p.Linear.Max > c.HdrLinearPeak;
+            GamutClipped = p.OutOfGamutClipped;
             Flag = "";
             Advice = "";
 
@@ -343,11 +358,127 @@ namespace D65Cal {
                 { "cct", Clean(Temperature) },
                 { "duv", Clean(Duv) },
                 { "rollOff", RollOff },
+                { "gamutClipped", GamutClipped },
                 { "valid", IsStatisticValid },
                 { "radialUv", Clean(RadialError) },
                 { "flag", Flag },
                 { "advice", Advice }
             };
+        }
+    }
+
+    public class StatSummary {
+        public int ValidCount;
+        public int TotalCount;
+        public double Avg;
+        public double Max;
+        public bool HasData { get { return ValidCount > 0; } }
+    }
+
+    public class PairedComparison {
+        public int CommonValidCount;
+        public int PreValidCount;
+        public int PostValidCount;
+        public int TotalPre;
+        public int TotalPost;
+        public double PreAvg;
+        public double PreMax;
+        public double PostAvg;
+        public double PostMax;
+        public double ImprovementPct;
+        public bool HasCommon { get { return CommonValidCount > 0; } }
+    }
+
+    public static class Metrics {
+        // Computes DeltaE statistics strictly on valid readings. Never falls back to invalid/roll-off readings.
+        public static StatSummary Summarize(IEnumerable<Reading> rows) {
+            var all = rows == null ? new List<Reading>() : rows.ToList();
+            var valid = all.Where(r => r != null && r.IsStatisticValid && !double.IsNaN(r.Delta)).ToList();
+            var s = new StatSummary { ValidCount = valid.Count, TotalCount = all.Count, Avg = double.NaN, Max = double.NaN };
+            if (valid.Count > 0) {
+                s.Avg = valid.Average(r => r.Delta);
+                s.Max = valid.Max(r => r.Delta);
+            }
+            return s;
+        }
+
+        // Strict Pre vs Post comparison on the exact intersection of patches valid in BOTH sessions.
+        public static PairedComparison ComparePaired(IEnumerable<Reading> preRows, IEnumerable<Reading> postRows) {
+            var pre = preRows == null ? new List<Reading>() : preRows.Where(r => r != null).ToList();
+            var post = postRows == null ? new List<Reading>() : postRows.Where(r => r != null).ToList();
+            var preValid = pre.Where(r => r.IsStatisticValid && !double.IsNaN(r.Delta)).ToList();
+            var postValid = post.Where(r => r.IsStatisticValid && !double.IsNaN(r.Delta)).ToList();
+
+            var res = new PairedComparison {
+                TotalPre = pre.Count,
+                TotalPost = post.Count,
+                PreValidCount = preValid.Count,
+                PostValidCount = postValid.Count,
+                PreAvg = double.NaN,
+                PreMax = double.NaN,
+                PostAvg = double.NaN,
+                PostMax = double.NaN,
+                ImprovementPct = double.NaN
+            };
+
+            // Group valid post patches by exact patch name (preserving order if duplicated)
+            var postQueues = new Dictionary<string, Queue<Reading>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in postValid) {
+                string key = r.P != null ? (r.P.Name ?? "") : "";
+                Queue<Reading> q;
+                if (!postQueues.TryGetValue(key, out q)) { q = new Queue<Reading>(); postQueues[key] = q; }
+                q.Enqueue(r);
+            }
+
+            var commonPre = new List<Reading>();
+            var commonPost = new List<Reading>();
+            foreach (var r in preValid) {
+                string key = r.P != null ? (r.P.Name ?? "") : "";
+                Queue<Reading> q;
+                if (postQueues.TryGetValue(key, out q) && q.Count > 0) {
+                    commonPre.Add(r);
+                    commonPost.Add(q.Dequeue());
+                }
+            }
+
+            res.CommonValidCount = commonPre.Count;
+            if (commonPre.Count > 0) {
+                res.PreAvg = commonPre.Average(r => r.Delta);
+                res.PreMax = commonPre.Max(r => r.Delta);
+                res.PostAvg = commonPost.Average(r => r.Delta);
+                res.PostMax = commonPost.Max(r => r.Delta);
+                res.ImprovementPct = res.PreAvg > 0.0 ? 100.0 * (res.PreAvg - res.PostAvg) / res.PreAvg : 0.0;
+            }
+            return res;
+        }
+
+        // Advisory estimator of the HDR10 tone-mapping roll-off knee (in nit) from measured PQ grayscale.
+        // Returns NaN if no compression (<92% tracking above 200 nit) is observed.
+        public static double EstimateHdrRollOff(IEnumerable<Reading> rows) {
+            if (rows == null) return double.NaN;
+            var greys = rows
+                .Where(r => r != null && r.P != null && r.P.Grey && r.Flag == "" && r.P.Target.Y >= 150.0 && r.XYZ.Y > 0.0)
+                .OrderBy(r => r.P.Target.Y)
+                .ToList();
+            if (greys.Count < 2) return double.NaN;
+            double prevT = greys[0].P.Target.Y;
+            double prevR = greys[0].XYZ.Y / prevT;
+            for (int i = 1; i < greys.Count; i++) {
+                double curT = greys[i].P.Target.Y;
+                double curR = greys[i].XYZ.Y / curT;
+                if (curT >= 200.0 && curR < 0.90) {
+                    double knee = curT;
+                    if (prevR > 0.92 && prevR > curR) {
+                        double frac = (prevR - 0.92) / (prevR - curR);
+                        knee = prevT + Science.Clamp(frac, 0.0, 1.0) * (curT - prevT);
+                    }
+                    knee = Math.Round(Science.Clamp(knee, 200.0, 4000.0) / 10.0) * 10.0;
+                    return knee;
+                }
+                prevT = curT;
+                prevR = curR;
+            }
+            return double.NaN;
         }
     }
 

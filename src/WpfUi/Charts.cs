@@ -492,13 +492,13 @@ namespace D65Cal {
             double w = ActualWidth, h = ActualHeight;
             if (w < 80 || h < 80) return;
             var rows = GreyOnly ? Data.Where(r => r.P.Grey && r.XYZ.Y > 0.02).OrderBy(r => r.P.Target.Y).ToList() : Data;
-            var valid = rows.Where(r => r.IsStatisticValid).ToList();
-            var stat = valid.Count > 0 ? valid : rows;
-            string badge = rows.Count > 0
-                ? string.Format(CultureInfo.InvariantCulture, "Avg {0:F2} · Max {1:F2}{2}",
-                    stat.Average(r => r.Delta), stat.Max(r => r.Delta),
-                    valid.Count < rows.Count ? string.Format(CultureInfo.InvariantCulture, " ({0}/{1} validi)", valid.Count, rows.Count) : "")
-                : "—";
+            var s = Metrics.Summarize(rows);
+            string badge = rows.Count == 0 ? "—"
+                : (!s.HasData
+                    ? string.Format(CultureInfo.InvariantCulture, "N/D (0/{0} validi)", rows.Count)
+                    : string.Format(CultureInfo.InvariantCulture, "Avg {0:F2} · Max {1:F2}{2}",
+                        s.Avg, s.Max,
+                        s.ValidCount < rows.Count ? string.Format(CultureInfo.InvariantCulture, " ({0}/{1} validi)", s.ValidCount, rows.Count) : ""));
             DrawHeader(dc, (GreyOnly ? "Grayscale " : "") + (Cfg.Hdr ? "DeltaE ITP" : "DeltaE 2000"), badge);
 
             if (rows.Count == 0) { DrawEmpty(dc, "Nessuna misura ΔE"); return; }
@@ -567,13 +567,14 @@ namespace D65Cal {
             double w = ActualWidth, h = ActualHeight;
             if (w < 120 || h < 120) return;
             var cc = Data.Where(r => r.P.Name.StartsWith("CC ", StringComparison.OrdinalIgnoreCase)).ToList();
-            var ccValid = cc.Where(r => r.IsStatisticValid).ToList();
-            var ccStat = ccValid.Count > 0 ? ccValid : cc;
-            string badge = cc.Count > 0
-                ? string.Format(CultureInfo.InvariantCulture, "{0} patch · Avg ΔE {1:F2} · Max {2:F2}{3}",
-                    cc.Count, ccStat.Average(r => r.Delta), ccStat.Max(r => r.Delta),
-                    ccValid.Count < cc.Count ? string.Format(CultureInfo.InvariantCulture, " ({0} val.)", ccValid.Count) : "")
-                : "BabelColor 24 · Target (alto-sx) / Misurato (basso-dx)";
+            var ccS = Metrics.Summarize(cc);
+            string badge = cc.Count == 0
+                ? "BabelColor 24 · Target (alto-sx) / Misurato (basso-dx)"
+                : (!ccS.HasData
+                    ? string.Format(CultureInfo.InvariantCulture, "{0} patch · N/D (0/{0} val.)", cc.Count)
+                    : string.Format(CultureInfo.InvariantCulture, "{0} patch · Avg ΔE {1:F2} · Max {2:F2}{3}",
+                        cc.Count, ccS.Avg, ccS.Max,
+                        ccS.ValidCount < cc.Count ? string.Format(CultureInfo.InvariantCulture, " ({0} val.)", ccS.ValidCount) : ""));
             DrawHeader(dc, "ColorChecker 24 (BabelColor · Bradford D65)", badge);
 
             if (cc.Count == 0) { DrawEmpty(dc, "Avvia la serie ColorChecker 24 per vedere i tasselli divisi"); return; }
@@ -615,6 +616,11 @@ namespace D65Cal {
                 dc.DrawRectangle(new SolidColorBrush(Color.FromArgb(185, 14, 15, 18)), null, pillRect);
                 DrawText(dc, r.P.Name + " · " + r.Delta.ToString("F1", CultureInfo.InvariantCulture),
                     pillRect.Left + 4, pillRect.Top + 1, 9.5, Brushes.White, TextAlignment.Left, false, true);
+                if (r.GamutClipped && rect.Width > 54 && rect.Height > 32) {
+                    var clipRect = new Rect(rect.Right - 34, rect.Top + 3, 31, 13);
+                    dc.DrawRectangle(new SolidColorBrush(Color.FromArgb(205, 180, 83, 9)), null, clipRect);
+                    DrawText(dc, "CLIP", clipRect.Left + 4, clipRect.Top + 0.5, 8.5, Brushes.White, TextAlignment.Left, true, true);
+                }
             }
         }
     }
@@ -630,9 +636,10 @@ namespace D65Cal {
             double w = ActualWidth, h = ActualHeight;
             if (w < 80 || h < 80) return;
             var cols = Data.Where(r => !r.P.Grey && r.P.Color >= 0 && r.P.Color < 6).ToList();
-            var colValid = cols.Where(r => r.IsStatisticValid).ToList();
-            var colStat = colValid.Count > 0 ? colValid : cols;
-            DrawHeader(dc, "CMS 6 Assi · Errore ΔE per Primari e Secondari", cols.Count > 0 ? "Avg " + colStat.Average(r => r.Delta).ToString("F2", CultureInfo.InvariantCulture) : "R · G · B · C · M · Y");
+            var colS = Metrics.Summarize(cols);
+            string colBadge = cols.Count == 0 ? "R · G · B · C · M · Y"
+                : (!colS.HasData ? "N/D (0 validi)" : "Avg " + colS.Avg.ToString("F2", CultureInfo.InvariantCulture));
+            DrawHeader(dc, "CMS 6 Assi · Errore ΔE per Primari e Secondari", colBadge);
             if (cols.Count == 0) { DrawEmpty(dc, "Avvia Primari/Secondari o Saturazioni"); return; }
 
             double padL = 40, padR = 14, padT = 34, padB = 24;

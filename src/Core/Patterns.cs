@@ -73,8 +73,12 @@ namespace D65Cal {
         public static Patch ColorCheckerPatch(Setup c, int index, double refWhite) {
             V xyzD50 = new V(BabelColorD50[index, 0], BabelColorD50[index, 1], BabelColorD50[index, 2]).ToXYZ();
             V xyzD65 = Science.BradfordD50ToD65.Apply(xyzD50) * refWhite;
-            V rgbLin = c.Inverse.Apply(xyzD65).Map(v => Math.Max(0.0, v));
-            return new Patch(c, "CC " + (index + 1), rgbLin.Map(c.Encode).Map(c.Code), false);
+            V rawRgb = c.Inverse.Apply(xyzD65);
+            bool clipped = rawRgb.Min < -1e-6 || (!c.Hdr && rawRgb.Max > c.EffectiveWhite * 1.0001) || (c.Hdr && rawRgb.Max > 10000.0);
+            V rgbLin = rawRgb.Map(v => Math.Max(0.0, v));
+            var patch = new Patch(c, "CC " + (index + 1), rgbLin.Map(c.Encode).Map(c.Code), false);
+            patch.OutOfGamutClipped = clipped;
+            return patch;
         }
 
         // Standard HCFR/Calman CIE 1931 xy linear saturation sweep at constant luminance Y = Y_primary(level):
@@ -87,12 +91,15 @@ namespace D65Cal {
             double xs = xyW.X + sat * (xyP.X - xyW.X);
             double ys = xyW.Y + sat * (xyP.Y - xyW.Y);
             V xyzTarget = new V(xs, ys, xyz100.Y).ToXYZ();
-            V rgb = c.Inverse.Apply(xyzTarget).Map(v => Math.Max(0.0, v));
+            V rawRgb = c.Inverse.Apply(xyzTarget);
+            bool clipped = rawRgb.Min < -1e-6;
+            V rgb = rawRgb.Map(v => Math.Max(0.0, v));
             string space = wide ? "2020 " : (c.Hdr ? "P3 " : "709 ");
             string lvlText = !string.IsNullOrEmpty(levelTag) ? levelTag : level.ToString("0.#", CultureInfo.InvariantCulture) + "n";
             string label = space + Six[i] + " " + Math.Round(sat * 100.0).ToString(CultureInfo.InvariantCulture) + "% · " + lvlText;
             var patch = new Patch(c, label, rgb.Map(c.Encode).Map(c.Code), false, i);
             patch.PrimarySweep = (wide || !c.Hdr) && sat >= 0.999 && i < 3 && string.IsNullOrEmpty(levelTag);
+            patch.OutOfGamutClipped = clipped;
             return patch;
         }
 

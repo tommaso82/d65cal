@@ -289,9 +289,12 @@ def main() -> int:
     results.append(("BabelColor 24 (Bradford D50→D65 · SDR & HDR10)", 48, f"max ΔE {max_cc_de:.4f} (grey=0)", "< 0.02 & grey=0", max_cc_de < 0.02 and not any_cc_grey))
 
     # Verify 8) CIE 1931 xy Constant-Luminance Saturation Sweeps (Rec.709, P3-D65, BT.2020)
+    # Checks BOTH radial distance along D65->Primary AND independent hue collinearity (perpendicular xy + hue angle error)
     sat_out = block("sat_xy")
     axes = np.array([[1,0,0],[0,1,0],[0,0,1],[0,1,1],[1,0,1],[1,1,0]], dtype=float)
     max_sat_frac_err = 0.0
+    max_sat_perp_err = 0.0
+    max_sat_hue_deg = 0.0
     max_sat_lum_err = 0.0
     for row_idx, (hdr, ax, s, stim75, wide) in enumerate(sat_cases):
         vals = sat_out[row_idx].split("\t")
@@ -301,27 +304,36 @@ def main() -> int:
         level = (203.0 * (0.75 if stim75 else 1.0)) if hdr else (colour.models.eotf_BT1886(0.75, L_B=0.01, L_W=100.0) if stim75 else 100.0)
         xyz100 = cs.matrix_RGB_to_XYZ @ (axes[ax] * level)
         xp, yp, Yref = colour.XYZ_to_xyY(xyz100)
-        dist_full = float(np.hypot(xp - d65_xy[0], yp - d65_xy[1]))
-        dist_meas = float(np.hypot(tx - d65_xy[0], ty - d65_xy[1]))
+        vx, vy = float(xp - d65_xy[0]), float(yp - d65_xy[1])
+        mx, my = float(tx - d65_xy[0]), float(ty - d65_xy[1])
+        dist_full = float(np.hypot(vx, vy))
+        dist_meas = float(np.hypot(mx, my))
         frac_err = abs(dist_meas / dist_full - s) * 100.0 # percentage points (quantized 8/10-bit)
+        # Independent hue check: perpendicular distance to D65->Primary line + angular deviation (deg)
+        perp_err = abs(vx * my - vy * mx) / max(1e-12, dist_full)
+        cos_ang = np.clip((vx * mx + vy * my) / max(1e-12, dist_full * dist_meas), -1.0, 1.0)
+        hue_deg = float(np.degrees(np.arccos(cos_ang)))
         lum_err = abs(tY - Yref) / max(1e-6, Yref) * 100.0
         max_sat_frac_err = max(max_sat_frac_err, frac_err)
+        max_sat_perp_err = max(max_sat_perp_err, perp_err)
+        max_sat_hue_deg = max(max_sat_hue_deg, hue_deg)
         max_sat_lum_err = max(max_sat_lum_err, lum_err)
-    results.append(("Saturazioni CIE xy Constant-Luminance (709/P3/2020)", len(sat_cases), f"xy ±{max_sat_frac_err:.2f}% · Y ±{max_sat_lum_err:.2f}%", "< 1.5% (quant. 8-bit)", max_sat_frac_err < 1.5 and max_sat_lum_err < 2.5))
+    results.append(("Saturazioni CIE xy (distanza + tinta + Y)", len(sat_cases), f"r ±{max_sat_frac_err:.2f}% · ⊥ {max_sat_perp_err:.4f} ({max_sat_hue_deg:.2f}°) · Y ±{max_sat_lum_err:.2f}%", "< 1.5% / < 1.5° (8-bit)", max_sat_frac_err < 1.5 and max_sat_perp_err < 0.0025 and max_sat_hue_deg < 1.5 and max_sat_lum_err < 2.5))
 
-    # Print console table and save Markdown certification report
+    # Print console table and save Markdown independent numerical validation report
     all_pass = all(r[4] for r in results)
     md = [
-        "# D65Cal — Independent Metrological Validation Report",
+        "# D65Cal — Independent Numerical Validation Report",
         "",
         f"- **Independent Oracle:** [`colour-science`](https://github.com/colour-science/colour) `{colour.__version__}` (Python {sys.version.split()[0]}, zero shared code with D65Cal C#)",
         f"- **Target Binary Verified:** `Test.exe --oracle` (same compiled `ColorScience.cs` / `Models.cs` / `Patterns.cs` used in `D65Cal.exe`)",
-        f"- **Overall Verdict:** **{'PASS (ALL CHECKS CERTIFIED)' if all_pass else 'FAIL'}**",
+        f"- **Overall Verdict:** **{'PASS (ALL 12 NUMERICAL SUITES PASSED)' if all_pass else 'FAIL'}**",
+        f"- **Scope Note:** Independent numerical verification of colorimetric transforms and target generators (not a formal accredited ISO/NIST laboratory certification).",
         "",
         "| Suite di Validazione | Campioni | Scarto Massimo Misurato | Tolleranza | Esito |",
         "| :--- | ---: | :--- | :--- | :---: |",
     ]
-    print("\nD65Cal Independent Metrology Validation vs colour-science " + colour.__version__)
+    print("\nD65Cal Independent Numerical Validation vs colour-science " + colour.__version__)
     print("=" * 88)
     for name, n, err, tol, ok in results:
         tag = "PASS" if ok else "FAIL"
@@ -329,11 +341,11 @@ def main() -> int:
         md.append(f"| {name} | {n:,} | `{err}` | `{tol}` | **{'PASS' if ok else 'FAIL'}** |")
     md.extend([
         "",
-        "## Reproducibility",
+        "## Reproducibility (Pinned Dependencies)",
         "",
         "```cmd",
         "build.cmd",
-        "uv run --with colour-science --with scipy python validation/verify_metrology.py",
+        "uv run --with-requirements validation/requirements.txt python validation/verify_metrology.py",
         "```",
         "",
     ])

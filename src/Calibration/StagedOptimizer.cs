@@ -23,6 +23,8 @@ namespace D65Cal {
         }
     }
 
+    public enum InstabilityAction { Retry, Skip, Abort }
+
     public class CalibrationProgress {
         public string Stage;
         public string Detail;
@@ -43,20 +45,23 @@ namespace D65Cal {
         public Action<string, Reading> Record;
         public Action<string> Log;
         public Action<CalibrationProgress> Progress;
+        public Func<Patch, Reading, InstabilityAction> OnPersistentInstability;
+        public Func<string> CheckSignalHealth;
+        public int MaxInstabilityRetries = 2;
+        public bool AbortOnInstability;
         public CancellationToken Stop;
 
         public int Trials;
         public int PatchReads;
+        public int InstabilityRetries;
         public double Before;
         public double After;
         public bool Accepted;
 
         double floor;
 
-        public Reading Sample(Patch p, string phase) {
-            Stop.ThrowIfCancellationRequested();
-            if (Display != null) Display(p);
-            var raw = new V[Math.Max(1, C.Repeat)];
+        V[] CaptureRaw(Patch p, int count) {
+            var raw = new V[Math.Max(1, count)];
             for (int i = 0; i < raw.Length; i++) {
                 Stop.ThrowIfCancellationRequested();
                 if (i > 0 && p.Hot(C) && CoolDown != null) {
@@ -65,9 +70,61 @@ namespace D65Cal {
                 }
                 raw[i] = Meter.Read(p, Stop);
             }
+            return raw;
+        }
+
+        public Reading Sample(Patch p, string phase) {
             Stop.ThrowIfCancellationRequested();
-            PatchReads++;
-            var r = new Reading(C, p, raw, phase);
+            int n = C.RepeatsFor(p.Target.Y);
+            int autoRetries = 0;
+            Reading r = null;
+
+            while (true) {
+                if (Display != null) Display(p);
+                var raw = CaptureRaw(p, n);
+                Stop.ThrowIfCancellationRequested();
+                PatchReads++;
+                r = new Reading(C, p, raw, phase);
+
+                if (r.Flag != "Instabile") break;
+
+                if (autoRetries < MaxInstabilityRetries) {
+                    autoRetries++;
+                    InstabilityRetries++;
+                    if (Log != null) {
+                        Log(string.Format(CultureInfo.InvariantCulture,
+                            "Patch {0} instabile (σ={1:F3} nit, noise={2:F2} ΔE) · nuovo tentativo {3}/{4} dopo assestamento…",
+                            p.Name, r.Sigma, r.Noise, autoRetries, MaxInstabilityRetries));
+                    }
+                    if (C.Hardware) {
+                        if (Stop.WaitHandle.WaitOne(Math.Max(600, C.Delay))) Stop.ThrowIfCancellationRequested();
+                    }
+                    continue;
+                }
+
+                if (OnPersistentInstability != null) {
+                    var action = OnPersistentInstability(p, r);
+                    if (action == InstabilityAction.Retry) {
+                        InstabilityRetries++;
+                        if (C.Hardware) {
+                            if (Stop.WaitHandle.WaitOne(Math.Max(600, C.Delay))) Stop.ThrowIfCancellationRequested();
+                        }
+                        continue;
+                    }
+                    if (action == InstabilityAction.Abort) {
+                        throw new InvalidOperationException("Serie interrotta per letture instabili su " + p.Name +
+                            " (σ=" + r.Sigma.ToString("F3", CultureInfo.InvariantCulture) + " nit, ΔE noise=" + r.Noise.ToString("F2", CultureInfo.InvariantCulture) + ").");
+                    }
+                    break; // Skip: keep flagged reading for diagnostic transparency, excluded from stats
+                }
+
+                if (AbortOnInstability) {
+                    throw new InvalidOperationException("Letture persistentemente instabili su " + p.Name +
+                        " dopo " + MaxInstabilityRetries + " tentativi (σ=" + r.Sigma.ToString("F3", CultureInfo.InvariantCulture) + " nit, ΔE noise=" + r.Noise.ToString("F2", CultureInfo.InvariantCulture) + ").");
+                }
+                break;
+            }
+
             if (Record != null) Record(phase, r);
             return r;
         }
@@ -81,26 +138,50 @@ namespace D65Cal {
         public void AnchorSdr(bool includeBlack = true) {
             if (C.Hdr || !C.RelativeSdr || Meter == null) return;
             Stop.ThrowIfCancellationRequested();
+
+            int nW = C.RepeatsFor(C.EffectiveWhite);
             Patch whitePatch = Patterns.Gray(C, 100);
             if (Display != null) Display(whitePatch);
-            V wXyz = Meter.Read(whitePatch, Stop);
+            var wRaw = CaptureRaw(whitePatch, nW);
+            V wXyz = wRaw.Aggregate(new V(), (a, b) => a + b) * (1.0 / wRaw.Length);
             if (wXyz.Y > 5.0 && !double.IsNaN(wXyz.Y) && !double.IsInfinity(wXyz.Y)) {
                 C.MeasuredWhite = wXyz.Y;
             }
+
+            int nB = 0;
             if (includeBlack) {
+                int targetNB = C.RepeatsFor(0.0);
                 Patch blackPatch = Patterns.Gray(C, 0);
                 if (Display != null) Display(blackPatch);
-                try {
-                    V bXyz = Meter.Read(blackPatch, Stop);
-                    if (!double.IsNaN(bXyz.Y) && !double.IsInfinity(bXyz.Y) && bXyz.Y >= 0.0 && bXyz.Y < C.EffectiveWhite * 0.15) {
-                        C.MeasuredBlack = bXyz.Y;
-                    }
-                } catch { /* Keep configured black floor if probe reports near-zero floor error */ }
+                var bSamples = new List<V>();
+                for (int i = 0; i < targetNB; i++) {
+                    Stop.ThrowIfCancellationRequested();
+                    try {
+                        V bx = Meter.Read(blackPatch, Stop);
+                        if (!double.IsNaN(bx.Y) && !double.IsInfinity(bx.Y) && bx.Y >= 0.0 && bx.Y < C.EffectiveWhite * 0.15) {
+                            bSamples.Add(bx);
+                        }
+                    } catch { /* Keep remaining valid black samples or configured black floor */ }
+                }
+                nB = bSamples.Count;
+                if (bSamples.Count > 0) {
+                    V bAvg = bSamples.Aggregate(new V(), (a, b) => a + b) * (1.0 / bSamples.Count);
+                    C.MeasuredBlack = bAvg.Y;
+                }
             }
             if (Log != null) {
                 Log(string.Format(CultureInfo.InvariantCulture,
-                    "Ancoraggio SDR Relative Y · Bianco = {0:F2} nit · Nero = {1:F4} nit",
-                    C.EffectiveWhite, C.EffectiveBlack));
+                    "Ancoraggio SDR Relative Y · Bianco = {0:F2} nit ({1}x) · Nero = {2:F4} nit ({3}x)",
+                    C.EffectiveWhite, nW, C.EffectiveBlack, nB));
+            }
+        }
+
+        void VerifySignalBetweenStages(string stageLabel) {
+            if (CheckSignalHealth == null) return;
+            string issue = CheckSignalHealth();
+            if (!string.IsNullOrEmpty(issue)) {
+                if (Log != null) Log("Controllo segnale (" + stageLabel + "): " + issue);
+                throw new InvalidOperationException("Segnale video alterato durante " + stageLabel + ": " + issue);
             }
         }
 
@@ -255,6 +336,7 @@ namespace D65Cal {
 
                 // ── STAGE 1: EOTF / Gamma & Shadow Detail ──
                 if (opts.RunEotf && Trials < C.Limit) {
+                    VerifySignalBetweenStages("EOTF e Ombre");
                     currentStage++;
                     int lim = (!opts.RunWb2 && !opts.RunCms && !doWb20) ? C.Limit : capEotf;
                     var eotfAnchors = C.Hdr
@@ -268,6 +350,7 @@ namespace D65Cal {
 
                 // ── STAGE 2: 2-Point White Balance (High Gain / Low Offset) ──
                 if (opts.RunWb2 && Trials < C.Limit) {
+                    VerifySignalBetweenStages("WB 2 Punti");
                     currentStage++;
                     int lim = (!opts.RunCms && !doWb20) ? C.Limit : capWb2;
                     var highPatch = new List<Patch> { C.Hdr ? Patterns.Gray(C, 100) : Patterns.Gray(C, 80) };
@@ -298,6 +381,7 @@ namespace D65Cal {
 
                 // ── STAGE 3: 20-Point White Balance (Node-by-Node Single-Patch, BEFORE CMS!) ──
                 if (doWb20 && Trials < C.Limit) {
+                    VerifySignalBetweenStages("WB 20 Punti");
                     currentStage++;
                     int lim = opts.RunCms ? capWb20 : C.Limit;
                     double tol = C.Hdr ? 0.55 : 0.25;
@@ -331,6 +415,7 @@ namespace D65Cal {
 
                 // ── STAGE 4: 6-Axis CMS (75% Stimulus / 75% Saturation, Single-Patch Per Axis!) ──
                 if (opts.RunCms && Trials < C.Limit) {
+                    VerifySignalBetweenStages("CMS 6 Assi");
                     currentStage++;
                     double tol = C.Hdr ? 0.50 : 0.22;
                     for (int pass = 0; pass < 2 && Trials < C.Limit; pass++) {
@@ -348,6 +433,7 @@ namespace D65Cal {
                 }
 
                 // ── STAGE 5: Independent Verification & Rollback Gate ──
+                VerifySignalBetweenStages("Verifica Post-Calibrazione");
                 currentStage++;
                 EmitProgress("Verifica Post-Calibrazione", "Misura serie indipendente finale", currentStage, totalStages, 0);
                 After = Score(independent, "Candidata");

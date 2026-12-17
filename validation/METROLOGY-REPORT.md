@@ -1,8 +1,9 @@
-# D65Cal — Independent Metrological Validation Report
+# D65Cal — Independent Numerical Validation Report
 
 - **Independent Oracle:** [`colour-science`](https://github.com/colour-science/colour) `0.4.7` (Python 3.13.18, zero shared code with D65Cal C#)
 - **Target Binary Verified:** `Test.exe --oracle` (same compiled `ColorScience.cs` / `Models.cs` / `Patterns.cs` used in `D65Cal.exe`)
-- **Overall Verdict:** **PASS (ALL CHECKS CERTIFIED)**
+- **Overall Verdict:** **PASS (ALL 12 NUMERICAL SUITES PASSED)**
+- **Scope Note:** Independent numerical verification of colorimetric transforms and target generators (not a formal accredited ISO/NIST laboratory certification).
 
 | Suite di Validazione | Campioni | Scarto Massimo Misurato | Tolleranza | Esito |
 | :--- | ---: | :--- | :--- | :---: |
@@ -17,11 +18,11 @@
 | Ohno (2013) CCT (4000–10000 K / 2000–20000 K) | 200 | `0.41 K (full 1.00 K)` | `< 3 K (mid)` | **PASS** |
 | Ohno (2013) Duv (CIE 1960 UCS) | 200 | `0.000000 (full 0.000002)` | `< 0.0002` | **PASS** |
 | BabelColor 24 (Bradford D50→D65 · SDR & HDR10) | 48 | `max ΔE 0.0000 (grey=0)` | `< 0.02 & grey=0` | **PASS** |
-| Saturazioni CIE xy Constant-Luminance (709/P3/2020) | 96 | `xy ±0.87% · Y ±1.11%` | `< 1.5% (quant. 8-bit)` | **PASS** |
+| Saturazioni CIE xy (distanza + tinta + Y) | 96 | `r ±0.87% · ⊥ 0.0010 (1.33°) · Y ±1.11%` | `< 1.5% / < 1.5° (8-bit)` | **PASS** |
 
-## Reproducibility
+## Reproducibility (Pinned Dependencies)
 
 ```cmd
 build.cmd
-uv run --with colour-science --with scipy python validation/verify_metrology.py
+uv run --with-requirements validation/requirements.txt python validation/verify_metrology.py
 ```

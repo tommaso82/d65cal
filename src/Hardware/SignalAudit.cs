@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32;
 
 namespace D65Cal {
     public class SignalAuditItem {
@@ -13,6 +14,15 @@ namespace D65Cal {
         public string Value;
         public string Severity; // "ok", "warn", "fail"
         public string Detail;
+    }
+
+    public class IccInspection {
+        public bool FileReadable;
+        public bool ValidHeader;
+        public bool HasVcgt;
+        public bool HasMhc2;
+        public bool HasCicp;
+        public List<string> NotableTags = new List<string>();
     }
 
     public class SignalAuditResult {
@@ -23,13 +33,19 @@ namespace D65Cal {
         public string OutputTech = "Sconosciuta";
         public int ColorEncoding = -1; // 0=RGB, 1=YCbCr444, 2=YCbCr422, 3=YCbCr420, 4=Intensity
         public int BitsPerChannel;
+        public bool UsedColorInfoV2;
+        public int ActiveColorMode = -1; // V2: 0=SDR, 1=WCG/ACM, 2=HDR
         public bool HdrSupported;
         public bool HdrEnabled;
         public bool WcgEnforced;
         public bool GammaRampReadable;
         public bool GammaRampLinear = true;
         public int GammaRampMaxDeviation;
+        public bool IccQuerySucceeded;
         public string IccProfile = "";
+        public IccInspection IccInfo = new IccInspection();
+        public bool NightLightKnown;
+        public bool NightLightEnabled;
         public List<SignalAuditItem> Items = new List<SignalAuditItem>();
 
         public string ColorEncodingName {
@@ -48,16 +64,51 @@ namespace D65Cal {
         public bool IsRgb444 { get { return ColorEncoding == 0; } }
         public bool AllOk { get { return Items.Count > 0 && Items.All(i => i.Severity == "ok"); } }
         public bool HasFail { get { return Items.Any(i => i.Severity == "fail"); } }
+        public bool HasWarn { get { return Items.Any(i => i.Severity == "warn"); } }
 
         public string SummaryLine {
             get {
+                string nl = !NightLightKnown ? "n/d" : (NightLightEnabled ? "ON!" : "OFF");
+                string iccTag = IccInfo != null && IccInfo.HasMhc2 ? "MHC2!" : (IccInfo != null && IccInfo.HasVcgt ? "VCGT!" : (IccQuerySucceeded ? "OK" : "n/d"));
                 return string.Format(CultureInfo.InvariantCulture,
-                    "{0} · {1}×{2}@{3}Hz · {4} · {5} bpc · HDR {6} · LUT {7}",
+                    "{0} · {1}×{2}@{3}Hz · {4} · {5} bpc · HDR {6} · LUT {7} · NL {8} · ICC {9}",
                     string.IsNullOrEmpty(DisplayName) ? "Display" : DisplayName.Replace(@"\\.\DISPLAY", "Display "),
                     Width, Height, RefreshHz, ColorEncodingName, BitsPerChannel,
-                    HdrEnabled ? "ON" : "OFF",
-                    !GammaRampReadable ? "n/d" : (GammaRampLinear ? "1:1" : "ALTERATA"));
+                    HdrEnabled ? "ON" : (WcgEnforced ? "ACM" : "OFF"),
+                    !GammaRampReadable ? "n/d" : (GammaRampLinear ? "1:1" : "ALTERATA"),
+                    nl, iccTag);
             }
+        }
+
+        public Dictionary<string, object> ToDto() {
+            return new Dictionary<string, object> {
+                { "display", DisplayName },
+                { "width", Width },
+                { "height", Height },
+                { "refreshHz", RefreshHz },
+                { "outputTech", OutputTech },
+                { "colorEncoding", ColorEncodingName },
+                { "bitsPerChannel", BitsPerChannel },
+                { "colorInfoApi", UsedColorInfoV2 ? "ADVANCED_COLOR_INFO_2" : "ADVANCED_COLOR_INFO" },
+                { "hdrEnabled", HdrEnabled },
+                { "wcgEnforced", WcgEnforced },
+                { "gammaRampReadable", GammaRampReadable },
+                { "gammaRampLinear", GammaRampLinear },
+                { "gammaRampMaxDev", GammaRampMaxDeviation },
+                { "nightLightKnown", NightLightKnown },
+                { "nightLightEnabled", NightLightEnabled },
+                { "iccQuerySucceeded", IccQuerySucceeded },
+                { "iccProfile", string.IsNullOrEmpty(IccProfile) ? "" : Path.GetFileName(IccProfile) },
+                { "iccHasVcgt", IccInfo != null && IccInfo.HasVcgt },
+                { "iccHasMhc2", IccInfo != null && IccInfo.HasMhc2 },
+                { "iccHasCicp", IccInfo != null && IccInfo.HasCicp },
+                { "allOk", AllOk },
+                { "hasFail", HasFail },
+                { "summary", SummaryLine },
+                { "items", Items.Select(i => new Dictionary<string, object> {
+                    { "check", i.Check }, { "value", i.Value }, { "severity", i.Severity }, { "detail", i.Detail }
+                }).ToList() }
+            };
         }
     }
 
@@ -65,6 +116,7 @@ namespace D65Cal {
         const uint QDC_ONLY_ACTIVE_PATHS = 2;
         const int DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME = 1;
         const int DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO = 9;
+        const int DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 = 15;
         const int ENUM_CURRENT_SETTINGS = -1;
 
         [StructLayout(LayoutKind.Sequential)]
@@ -107,6 +159,15 @@ namespace D65Cal {
             public uint bitsPerColorChannel;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        struct ADVANCED_COLOR_INFO_2 {
+            public DEVICE_INFO_HEADER header;
+            public uint value;
+            public int colorEncoding;
+            public uint bitsPerColorChannel;
+            public int activeColorMode; // 0=SDR, 1=WCG/ACM, 2=HDR
+        }
+
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         struct DEVMODE {
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
@@ -139,6 +200,9 @@ namespace D65Cal {
         [DllImport("user32.dll")]
         static extern int DisplayConfigGetDeviceInfo(ref ADVANCED_COLOR_INFO requestPacket);
 
+        [DllImport("user32.dll")]
+        static extern int DisplayConfigGetDeviceInfo(ref ADVANCED_COLOR_INFO_2 requestPacket);
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         static extern bool EnumDisplaySettingsEx(string deviceName, int modeNum, ref DEVMODE devMode, int flags);
 
@@ -166,6 +230,84 @@ namespace D65Cal {
             }
         }
 
+        static uint ReadBE32(byte[] b, int off) {
+            return ((uint)b[off] << 24) | ((uint)b[off + 1] << 16) | ((uint)b[off + 2] << 8) | b[off + 3];
+        }
+
+        // Pure binary ICC tag parser (ICC.1): verifies 'acsp' header and scans tag table for vcgt, MHC2, cicp.
+        public static IccInspection ParseIccBytes(byte[] data) {
+            var info = new IccInspection();
+            if (data == null || data.Length < 132) return info;
+            info.FileReadable = true;
+            if (data[36] != 'a' || data[37] != 'c' || data[38] != 's' || data[39] != 'p') {
+                return info;
+            }
+            info.ValidHeader = true;
+            uint tagCount = ReadBE32(data, 128);
+            if (tagCount > 1024) tagCount = 1024;
+            int maxEntries = Math.Min((int)tagCount, (data.Length - 132) / 12);
+            for (int i = 0; i < maxEntries; i++) {
+                int off = 132 + i * 12;
+                string sig = Encoding.ASCII.GetString(data, off, 4);
+                if (string.Equals(sig, "vcgt", StringComparison.OrdinalIgnoreCase)) {
+                    info.HasVcgt = true;
+                    if (!info.NotableTags.Contains("vcgt")) info.NotableTags.Add("vcgt");
+                } else if (string.Equals(sig, "MHC2", StringComparison.OrdinalIgnoreCase)) {
+                    info.HasMhc2 = true;
+                    if (!info.NotableTags.Contains("MHC2")) info.NotableTags.Add("MHC2");
+                } else if (string.Equals(sig, "cicp", StringComparison.OrdinalIgnoreCase)) {
+                    info.HasCicp = true;
+                    if (!info.NotableTags.Contains("cicp")) info.NotableTags.Add("cicp");
+                }
+            }
+            return info;
+        }
+
+        public static IccInspection InspectIccFile(string path) {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return new IccInspection();
+            try {
+                byte[] bytes = File.ReadAllBytes(path);
+                return ParseIccBytes(bytes);
+            } catch {
+                return new IccInspection();
+            }
+        }
+
+        // Pure parser for Windows 10/11 CloudStore bluelightreductionstate binary blob (read-only).
+        // Looks for the second CloudStore header (43 42 01 00): enabled state carries 0x10 0x00 immediately after it.
+        public static bool? ParseNightLightBytes(byte[] data) {
+            if (data == null || data.Length < 25) return null;
+            int secondHdr = -1;
+            for (int i = 4; i <= data.Length - 6; i++) {
+                if (data[i] == 0x43 && data[i + 1] == 0x42 && data[i + 2] == 0x01 && data[i + 3] == 0x00) {
+                    secondHdr = i;
+                    break;
+                }
+            }
+            if (secondHdr < 0 || secondHdr + 5 >= data.Length) return null;
+            // In Windows 10/11 CloudStore schema: enabled inserts the 2-byte boolean marker [0x10, 0x00] right after the second 43 42 01 00 header.
+            if (data[secondHdr + 4] == 0x10 && data[secondHdr + 5] == 0x00) return true;
+            return false;
+        }
+
+        static bool? ReadNightLightState() {
+            string[] paths = {
+                @"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.bluelightreductionstate\windows.data.bluelightreduction.bluelightreductionstate",
+                @"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\Cache\DefaultAccount\$$windows.data.bluelightreduction.bluelightreductionstate\Current"
+            };
+            foreach (string path in paths) {
+                try {
+                    using (var key = Registry.CurrentUser.OpenSubKey(path, false)) {
+                        if (key == null) continue;
+                        var data = key.GetValue("Data") as byte[];
+                        var parsed = ParseNightLightBytes(data);
+                        if (parsed.HasValue) return parsed;
+                    }
+                } catch { }
+            }
+            return null;
+        }
+
         // Pure helper: checks whether a 3x256 GPU gamma ramp matches linear identity (zero VCGT / Night Light alteration).
         // Windows drivers represent identity either as i*257 (0..65535) or i*256 (0..65280).
         public static bool AnalyzeRamp(ushort[] red, ushort[] green, ushort[] blue, out int maxDeviation) {
@@ -189,6 +331,32 @@ namespace D65Cal {
             return maxDeviation <= 128;
         }
 
+        // Compares an active audit against a session baseline to detect mid-calibration pipeline drift.
+        public static string DetectDrift(SignalAuditResult baseline, SignalAuditResult current) {
+            if (baseline == null || current == null) return "";
+            if (current.HdrEnabled != baseline.HdrEnabled) {
+                return "Stato HDR Windows cambiato (" + (baseline.HdrEnabled ? "ON→OFF" : "OFF→ON") + ")";
+            }
+            if (current.Width != baseline.Width || current.Height != baseline.Height || current.RefreshHz != baseline.RefreshHz) {
+                return string.Format(CultureInfo.InvariantCulture, "Modalità video cambiata ({0}×{1}@{2}Hz → {3}×{4}@{5}Hz)",
+                    baseline.Width, baseline.Height, baseline.RefreshHz, current.Width, current.Height, current.RefreshHz);
+            }
+            if (current.ColorEncoding != baseline.ColorEncoding || current.BitsPerChannel != baseline.BitsPerChannel) {
+                return "Formato pixel/bpc cambiato (" + baseline.ColorEncodingName + " " + baseline.BitsPerChannel + "bpc → " +
+                    current.ColorEncodingName + " " + current.BitsPerChannel + "bpc)";
+            }
+            if (!baseline.NightLightEnabled && current.NightLightKnown && current.NightLightEnabled) {
+                return "Luce Notturna Windows si è attivata durante la sessione";
+            }
+            if (baseline.GammaRampLinear && current.GammaRampReadable && !current.GammaRampLinear && !current.HdrEnabled) {
+                return "LUT GPU / VCGT alterata durante la sessione (dev " + current.GammaRampMaxDeviation + ")";
+            }
+            if (!(baseline.IccInfo != null && baseline.IccInfo.HasMhc2) && current.IccInfo != null && current.IccInfo.HasMhc2) {
+                return "Profilo ICC con tag MHC2 attivato durante la sessione";
+            }
+            return "";
+        }
+
         public static SignalAuditResult Inspect(string deviceName, bool sessionHdr) {
             var res = new SignalAuditResult();
             var screen = DisplayInfo.FindScreen(deviceName);
@@ -204,7 +372,7 @@ namespace D65Cal {
                 res.RefreshHz = dm.dmDisplayFrequency;
             }
 
-            // 2) Live encoding (RGB 4:4:4 vs YCbCr), bpc, HDR & ACM via DisplayConfigGetDeviceInfo
+            // 2) Live encoding (RGB 4:4:4 vs YCbCr), bpc, HDR & ACM via DisplayConfigGetDeviceInfo (V2 on Win11 24H2+ with Win10 fallback)
             uint np, nm;
             if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out np, out nm) == 0 && np > 0) {
                 var paths = new PATH_INFO[np];
@@ -220,24 +388,44 @@ namespace D65Cal {
                         if (!string.Equals(srcName.viewGdiDeviceName, res.DisplayName, StringComparison.OrdinalIgnoreCase)) continue;
 
                         res.OutputTech = OutputTechName(paths[i].targetInfo.outputTechnology);
-                        var ac = new ADVANCED_COLOR_INFO();
-                        ac.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
-                        ac.header.size = (uint)Marshal.SizeOf(typeof(ADVANCED_COLOR_INFO));
-                        ac.header.adapterId = paths[i].targetInfo.adapterId;
-                        ac.header.id = paths[i].targetInfo.id;
-                        if (DisplayConfigGetDeviceInfo(ref ac) == 0) {
-                            res.HdrSupported = (ac.value & 1) != 0;
-                            res.HdrEnabled = (ac.value & 2) != 0;
-                            res.WcgEnforced = (ac.value & 4) != 0;
-                            res.ColorEncoding = ac.colorEncoding;
-                            res.BitsPerChannel = (int)ac.bitsPerColorChannel;
+
+                        bool gotV2 = false;
+                        var ac2 = new ADVANCED_COLOR_INFO_2();
+                        ac2.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2;
+                        ac2.header.size = (uint)Marshal.SizeOf(typeof(ADVANCED_COLOR_INFO_2));
+                        ac2.header.adapterId = paths[i].targetInfo.adapterId;
+                        ac2.header.id = paths[i].targetInfo.id;
+                        if (DisplayConfigGetDeviceInfo(ref ac2) == 0 && ac2.bitsPerColorChannel >= 6 && ac2.bitsPerColorChannel <= 16 && ac2.activeColorMode >= 0 && ac2.activeColorMode <= 2) {
+                            gotV2 = true;
+                            res.UsedColorInfoV2 = true;
+                            res.ActiveColorMode = ac2.activeColorMode;
+                            res.HdrSupported = (ac2.value & 16) != 0 || (ac2.value & 1) != 0;
+                            res.HdrEnabled = ac2.activeColorMode == 2;
+                            res.WcgEnforced = ac2.activeColorMode == 1;
+                            res.ColorEncoding = ac2.colorEncoding;
+                            res.BitsPerChannel = (int)ac2.bitsPerColorChannel;
+                        }
+
+                        if (!gotV2) {
+                            var ac = new ADVANCED_COLOR_INFO();
+                            ac.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+                            ac.header.size = (uint)Marshal.SizeOf(typeof(ADVANCED_COLOR_INFO));
+                            ac.header.adapterId = paths[i].targetInfo.adapterId;
+                            ac.header.id = paths[i].targetInfo.id;
+                            if (DisplayConfigGetDeviceInfo(ref ac) == 0) {
+                                res.HdrSupported = (ac.value & 1) != 0;
+                                res.HdrEnabled = (ac.value & 2) != 0;
+                                res.WcgEnforced = (ac.value & 4) != 0;
+                                res.ColorEncoding = ac.colorEncoding;
+                                res.BitsPerChannel = (int)ac.bitsPerColorChannel;
+                            }
                         }
                         break;
                     }
                 }
             }
 
-            // 3) GPU Hardware Gamma Ramp (VCGT / Night Light check) + Active ICC Profile
+            // 3) GPU Hardware Gamma Ramp + Active ICC Profile (binary VCGT / MHC2 / CICP tag scan)
             IntPtr hdc = CreateDC(res.DisplayName, null, null, IntPtr.Zero);
             if (hdc != IntPtr.Zero) {
                 try {
@@ -251,11 +439,22 @@ namespace D65Cal {
                     uint bufLen = 512;
                     var sb = new StringBuilder((int)bufLen);
                     if (GetICMProfile(hdc, ref bufLen, sb)) {
+                        res.IccQuerySucceeded = true;
                         res.IccProfile = sb.ToString().Trim();
+                        if (!string.IsNullOrEmpty(res.IccProfile)) {
+                            res.IccInfo = InspectIccFile(res.IccProfile);
+                        }
                     }
                 } finally {
                     DeleteDC(hdc);
                 }
+            }
+
+            // 4) Windows Night Light state (read-only CloudStore registry inspection)
+            var nl = ReadNightLightState();
+            if (nl.HasValue) {
+                res.NightLightKnown = true;
+                res.NightLightEnabled = nl.Value;
             }
 
             Evaluate(res, sessionHdr);
@@ -279,7 +478,7 @@ namespace D65Cal {
                     Check = "Formato Pixel",
                     Value = r.ColorEncodingName + " (" + r.OutputTech + ")",
                     Severity = "warn",
-                    Detail = "Conversione RGB→YCbCr lato GPU. Per RGB 4:4:4 puro usa 4K 24/30 Hz (o 1080p 60 Hz) e 'Segnale di ingresso Plus' sul TV."
+                    Detail = "Conversione RGB→YCbCr lato GPU. Accettabile in HDR10 su HDMI 2.0 (4:2:2 10bpc), ma per RGB 4:4:4 puro usa 4K 24/30 Hz o 1080p 60 Hz."
                 });
             } else if (r.ColorEncoding == 3) {
                 r.Items.Add(new SignalAuditItem {
@@ -297,12 +496,13 @@ namespace D65Cal {
                 });
             }
 
-            // 2. HDR / bpc compatibility with active session
+            // 2. HDR / ACM / bpc compatibility with active session
+            string apiNote = r.UsedColorInfoV2 ? " (API Win11 V2)" : "";
             if (sessionHdr) {
                 if (r.HdrEnabled && r.BitsPerChannel >= 10) {
                     r.Items.Add(new SignalAuditItem {
                         Check = "HDR10 & Profondità",
-                        Value = "HDR ON · " + r.BitsPerChannel + " bpc",
+                        Value = "HDR ON · " + r.BitsPerChannel + " bpc" + apiNote,
                         Severity = "ok",
                         Detail = "Pipeline HDR10 10-bit pronta per misure PQ ST.2084."
                     });
@@ -327,7 +527,7 @@ namespace D65Cal {
                 if (!r.HdrEnabled && !r.WcgEnforced) {
                     r.Items.Add(new SignalAuditItem {
                         Check = "SDR & Profondità",
-                        Value = "SDR · " + r.BitsPerChannel + " bpc",
+                        Value = "SDR · " + r.BitsPerChannel + " bpc" + apiNote,
                         Severity = "ok",
                         Detail = "Windows in SDR puro senza rimappatura ACM/HDR."
                     });
@@ -341,58 +541,120 @@ namespace D65Cal {
                 } else {
                     r.Items.Add(new SignalAuditItem {
                         Check = "SDR & Profondità",
-                        Value = "ACM Windows attivo",
+                        Value = "ACM / WCG Windows attivo",
                         Severity = "warn",
-                        Detail = "Gestione colore automatica (ACM) attiva in Windows: può alterare il gamut SDR."
+                        Detail = "Gestione colore automatica (ACM/WCG) attiva in Windows: può rimappare il gamut SDR."
                     });
                 }
             }
 
-            // 3. GPU LUT / VCGT / Night Light
-            if (!r.GammaRampReadable) {
+            // 3. Windows Night Light (explicit check — catches DWM pipeline even in HDR!)
+            if (r.NightLightKnown && r.NightLightEnabled) {
+                r.Items.Add(new SignalAuditItem {
+                    Check = "Luce Notturna",
+                    Value = "ATTIVA (Windows)",
+                    Severity = "fail",
+                    Detail = "Luce Notturna Windows attiva: altera la temperatura colore via DWM (anche in HDR senza toccare la Gamma Ramp). Spegnila prima di calibrare!"
+                });
+            } else if (r.NightLightKnown) {
+                r.Items.Add(new SignalAuditItem {
+                    Check = "Luce Notturna",
+                    Value = "Spenta",
+                    Severity = "ok",
+                    Detail = "Luce Notturna Windows disattivata."
+                });
+            } else {
+                r.Items.Add(new SignalAuditItem {
+                    Check = "Luce Notturna",
+                    Value = "Non verificabile",
+                    Severity = "warn",
+                    Detail = "Chiave stato Luce Notturna non presente: verifica manualmente che Luce Notturna e f.lux siano spenti."
+                });
+            }
+
+            // 4. GPU LUT / VCGT Gamma Ramp (with explicit HDR pipeline caveat)
+            if (r.HdrEnabled) {
+                r.Items.Add(new SignalAuditItem {
+                    Check = "LUT GPU (GDI)",
+                    Value = !r.GammaRampReadable ? "N/A in HDR" : (r.GammaRampLinear ? "Lineare (GDI · HDR attivo)" : "NON LINEARE (dev " + r.GammaRampMaxDeviation + ")"),
+                    Severity = (!r.GammaRampReadable || r.GammaRampLinear) ? "ok" : "warn",
+                    Detail = "In HDR Windows usa la pipeline moderna (MHC2/DWM) invece della Gamma Ramp GDI. Verifica i semafori Profilo ICC (MHC2) e Luce Notturna."
+                });
+            } else if (!r.GammaRampReadable) {
                 r.Items.Add(new SignalAuditItem {
                     Check = "LUT GPU / VCGT",
                     Value = "Non leggibile",
                     Severity = "warn",
-                    Detail = "Driver non espone GetDeviceGammaRamp: verifica manualmente che Luce Notturna e profili VCGT (DisplayCAL) siano spenti."
+                    Detail = "Driver non espone GetDeviceGammaRamp: verifica manualmente che profili VCGT (DisplayCAL) e f.lux siano spenti."
                 });
             } else if (r.GammaRampLinear) {
                 r.Items.Add(new SignalAuditItem {
                     Check = "LUT GPU / VCGT",
                     Value = "Lineare 1:1 (dev " + r.GammaRampMaxDeviation + ")",
                     Severity = "ok",
-                    Detail = "Nessuna LUT VCGT, Luce Notturna o curva gamma software rilevata sulla GPU."
+                    Detail = "Nessuna curva gamma software (VCGT/dccw/f.lux) rilevata sulla Gamma Ramp GPU."
                 });
             } else {
                 r.Items.Add(new SignalAuditItem {
                     Check = "LUT GPU / VCGT",
                     Value = "NON LINEARE (dev " + r.GammaRampMaxDeviation + ")",
                     Severity = "fail",
-                    Detail = "Rilevata alterazione sulla Gamma Ramp GPU (profilo VCGT/DisplayCAL, Luce Notturna o f.lux). Disattiva prima di calibrare il TV!"
+                    Detail = "Rilevata alterazione sulla Gamma Ramp GPU (profilo VCGT/DisplayCAL, dccw o f.lux). Disattiva 'Usa calibrazione schermo di Windows' in colorcpl!"
                 });
             }
 
-            // 4. ICC Profile
+            // 5. Binary ICC Profile Tag Inspection (VCGT / MHC2 / CICP)
             string iccFile = string.IsNullOrEmpty(r.IccProfile) ? "" : Path.GetFileName(r.IccProfile);
-            bool isNeutralIcc = string.IsNullOrEmpty(iccFile) ||
-                iccFile.IndexOf("sRGB", StringComparison.OrdinalIgnoreCase) >= 0;
-            if (isNeutralIcc) {
+            var icc = r.IccInfo ?? new IccInspection();
+            if (!r.IccQuerySucceeded) {
                 r.Items.Add(new SignalAuditItem {
                     Check = "Profilo ICC",
-                    Value = string.IsNullOrEmpty(iccFile) ? "Default sistema" : iccFile,
+                    Value = "Non verificabile (GDI)",
+                    Severity = "warn",
+                    Detail = "GetICMProfile non ha risposto per questo schermo: controlla manualmente colorcpl."
+                });
+            } else if (string.IsNullOrEmpty(iccFile)) {
+                r.Items.Add(new SignalAuditItem {
+                    Check = "Profilo ICC",
+                    Value = "Nessuno (default)",
                     Severity = "ok",
-                    Detail = "Profilo colore neutro (nessun profilo ICC personalizzato attivo)."
+                    Detail = "Nessun profilo ICC associato allo schermo."
+                });
+            } else if (icc.HasMhc2) {
+                r.Items.Add(new SignalAuditItem {
+                    Check = "Profilo ICC",
+                    Value = iccFile + " [MHC2]",
+                    Severity = "fail",
+                    Detail = "Il profilo contiene il tag MHC2 (calibrazione hardware Windows/HDR): altera attivamente i colori in uscita! Rimuovilo in colorcpl prima di calibrare il TV."
+                });
+            } else if (icc.HasVcgt) {
+                r.Items.Add(new SignalAuditItem {
+                    Check = "Profilo ICC",
+                    Value = iccFile + " [vcgt]",
+                    Severity = "fail",
+                    Detail = "Il profilo contiene il tag VCGT (LUT gamma software): può alterare bilanciamento RGB e gamma! Rimuovilo in colorcpl prima di calibrare."
+                });
+            } else if (icc.FileReadable && icc.ValidHeader) {
+                bool stdName = iccFile.IndexOf("sRGB", StringComparison.OrdinalIgnoreCase) >= 0;
+                string extra = icc.HasCicp ? " [cicp]" : "";
+                r.Items.Add(new SignalAuditItem {
+                    Check = "Profilo ICC",
+                    Value = iccFile + extra + " (no VCGT/MHC2)",
+                    Severity = (stdName && !icc.HasCicp) ? "ok" : "warn",
+                    Detail = (stdName && !icc.HasCicp)
+                        ? "Profilo standard verificato a livello binario: nessun tag VCGT o MHC2 presente."
+                        : "Profilo ICC personalizzato (nessun tag VCGT/MHC2 rilevato, ma app color-managed/ACM potrebbero usarlo)."
                 });
             } else {
                 r.Items.Add(new SignalAuditItem {
                     Check = "Profilo ICC",
-                    Value = iccFile,
+                    Value = iccFile + " (non ispezionato)",
                     Severity = "warn",
-                    Detail = "Profilo ICC personalizzato associato allo schermo: su Windows (specie se contiene tag MHC2/VCGT) può alterare i colori."
+                    Detail = "Impossibile leggere i tag binari del profilo ICC: verifica manualmente in colorcpl."
                 });
             }
 
-            // 5. Physical Resolution & Refresh
+            // 6. Physical Resolution & Refresh
             r.Items.Add(new SignalAuditItem {
                 Check = "Uscita Fisica",
                 Value = string.Format(CultureInfo.InvariantCulture, "{0}×{1} @ {2} Hz", r.Width, r.Height, r.RefreshHz),

@@ -50,7 +50,7 @@ namespace D65Cal {
         public ComboBox CbDdcWb20Interval, CbDdcCmsAxis;
         public CheckBox ChkPersistent, ChkConstApl, ChkRelativeSdr;
         public TextBlock TxtOem, TxtTvStatus, TxtTvSafety, TxtDdcMode, TxtSdrAnchor;
-        public TextBox TbTvIp, TbArea, TbDelay, TbRepeat, TbWhite, TbBlack, TbMaster, TbCll, TbFall, TbHdrKnee;
+        public TextBox TbTvIp, TbArea, TbDelay, TbRepeat, TbDarkRepeat, TbDarkThreshold, TbWhite, TbBlack, TbMaster, TbCll, TbFall, TbHdrKnee;
         public TextBox TbFloor, TbCeiling, TbBg, TbApl, TbLimit, TbInput, TbMode, TbNotes;
         public TextBox TbManR, TbManG, TbManB;
         public Button BtnTvVerify, BtnTvPair, BtnTvRead, BtnTvFullGrids, BtnTvBackup, BtnTvUnlock, BtnTvTestWrite, BtnTvRestore;
@@ -465,13 +465,17 @@ namespace D65Cal {
             TbHdrKnee = AddNum(g2, 1, 1, "Roll-Off (nit)", "500");
             sp.Children.Add(g2);
 
-            sp.Children.Add(Sec("Acquisizione & Soglie Sonda"));
-            var g3 = TwoCol();
+            sp.Children.Add(Sec("Acquisizione, Basse Luci (LLH) & Soglie"));
+            var g3 = TwoCol(4);
             TbDelay = AddNum(g3, 0, 0, "Attesa (ms)", "1200");
-            TbRepeat = AddNum(g3, 0, 1, "Repliche", "3");
-            TbFloor = AddNum(g3, 1, 0, "Soglia bassa", "0.1");
-            TbCeiling = AddNum(g3, 1, 1, "Soglia alta", "200");
-            TbLimit = AddNum(g3, 2, 0, "Max prove Auto", "180");
+            TbRepeat = AddNum(g3, 0, 1, "Repliche chiaro", "3");
+            TbDarkRepeat = AddNum(g3, 1, 0, "Repliche scuro (LLH)", "5");
+            TbDarkThreshold = AddNum(g3, 1, 1, "Soglia scuro (nit)", "5");
+            TbFloor = AddNum(g3, 2, 0, "Soglia bassa", "0.1");
+            TbCeiling = AddNum(g3, 2, 1, "Soglia alta", "200");
+            TbLimit = AddNum(g3, 3, 0, "Max prove Auto", "180");
+            TbDarkRepeat.ToolTip = "Low Light Handler: numero di repliche mediate automaticamente in XYZ sui patch scuri (es. 5 per Spyder5, incluso Nero 0%).";
+            TbDarkThreshold.ToolTip = "Soglia in nit sotto la quale si attiva il Low Light Handler (default 5 nit per Spyder5; 1–2 nit per i1Display Pro; 0 = disattivo).";
             sp.Children.Add(g3);
 
             sp.Children.Add(Sec("Contesto & Note Sessione"));
@@ -489,12 +493,12 @@ namespace D65Cal {
             return sp;
         }
 
-        static Grid TwoCol() {
+        static Grid TwoCol(int rowCount = 3) {
             var g = new Grid { Margin = new Thickness(0, 4, 0, 0) };
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            for (int r = 0; r < 3; r++) g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            for (int r = 0; r < rowCount; r++) g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             return g;
         }
 
@@ -554,6 +558,8 @@ namespace D65Cal {
                 TbHdrKnee.Text = cfg.HdrLinearPeak.ToString(CultureInfo.InvariantCulture);
                 TbDelay.Text = cfg.Delay.ToString(CultureInfo.InvariantCulture);
                 TbRepeat.Text = cfg.Repeat.ToString(CultureInfo.InvariantCulture);
+                TbDarkRepeat.Text = cfg.DarkRepeat.ToString(CultureInfo.InvariantCulture);
+                TbDarkThreshold.Text = cfg.DarkThreshold.ToString(CultureInfo.InvariantCulture);
                 TbFloor.Text = cfg.Floor.ToString(CultureInfo.InvariantCulture);
                 TbCeiling.Text = cfg.Ceiling.ToString(CultureInfo.InvariantCulture);
                 TbLimit.Text = cfg.Limit.ToString(CultureInfo.InvariantCulture);
@@ -602,7 +608,9 @@ namespace D65Cal {
             cfg.Fall = PI(TbFall.Text, cfg.Fall, 1, cfg.CLL);
             cfg.HdrLinearPeak = PD(TbHdrKnee.Text, cfg.HdrLinearPeak, 100, 10000);
             cfg.Delay = PI(TbDelay.Text, cfg.Delay, 100, 10000);
-            cfg.Repeat = PI(TbRepeat.Text, cfg.Repeat, 1, 20);
+            cfg.Repeat = PI(TbRepeat.Text, cfg.Repeat, 1, 10);
+            cfg.DarkRepeat = PI(TbDarkRepeat.Text, cfg.DarkRepeat, 1, 15);
+            cfg.DarkThreshold = PD(TbDarkThreshold.Text, cfg.DarkThreshold, 0, 20);
             cfg.Floor = PD(TbFloor.Text, cfg.Floor, 0.001, 20);
             cfg.Ceiling = PD(TbCeiling.Text, cfg.Ceiling, 10, 10000);
             cfg.Limit = PI(TbLimit.Text, cfg.Limit, 20, 600);

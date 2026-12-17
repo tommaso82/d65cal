@@ -1,0 +1,819 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<title>D65Cal 0.5.1 — Manuale Completo For Dummies</title>
+<style>
+  @page {
+    size: A4;
+    margin: 16mm 14mm 17mm 14mm;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
+    font-size: 9.6pt;
+    line-height: 1.52;
+    color: #1A1E26;
+    background: #FFFFFF;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  code, kbd, .mono {
+    font-family: 'JetBrains Mono', 'Consolas', monospace;
+    font-size: 8.6pt;
+  }
+  code {
+    background: #F1F4F8;
+    border: 1px solid #DCE3EC;
+    border-radius: 3px;
+    padding: 0.5pt 3.5pt;
+    color: #0F2942;
+  }
+  kbd {
+    background: #1E242E;
+    color: #F4F7FA;
+    border-radius: 3px;
+    padding: 1pt 4.5pt;
+    font-weight: 600;
+    font-size: 8.2pt;
+  }
+  .btn-chip {
+    display: inline-block;
+    font-family: 'Inter', 'Segoe UI', sans-serif;
+    font-size: 8.3pt;
+    font-weight: 600;
+    padding: 1pt 5.5pt;
+    border-radius: 3px;
+    border: 1px solid #CBD5E1;
+    background: #F8FAFC;
+    color: #1E293B;
+    white-space: nowrap;
+  }
+  .btn-primary { background: #1976D2; border-color: #1565C0; color: #FFFFFF; }
+  .btn-danger  { background: #C62828; border-color: #B71C1C; color: #FFFFFF; }
+  .btn-warn    { background: #B45309; border-color: #92400E; color: #FFFFFF; }
+  .pill-ok     { background: #DCFCE7; color: #166534; border: 1px solid #86EFAC; padding: 0.5pt 5pt; border-radius: 99px; font-weight: 700; font-size: 8pt; }
+  .pill-warn   { background: #FEF3C7; color: #92400E; border: 1px solid #FCD34D; padding: 0.5pt 5pt; border-radius: 99px; font-weight: 700; font-size: 8pt; }
+  .pill-bad    { background: #FEE2E2; color: #991B1B; border: 1px solid #FCA5A5; padding: 0.5pt 5pt; border-radius: 99px; font-weight: 700; font-size: 8pt; }
+  .pill-blue   { background: #DBEAFE; color: #1E40AF; border: 1px solid #93C5FD; padding: 0.5pt 5pt; border-radius: 99px; font-weight: 700; font-size: 8pt; }
+
+  /* Cover Page */
+  .cover {
+    page-break-after: always;
+    height: 258mm;
+    max-height: 258mm;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 10mm 11mm;
+    background: linear-gradient(155deg, #0E131B 0%, #152233 58%, #0E1824 100%);
+    color: #F1F5F9;
+    border-radius: 6px;
+  }
+  .cover-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; border-bottom: 1px solid #2A3A4F; padding-bottom: 10px; }
+  .cover-brand { font-size: 11.5pt; font-weight: 800; letter-spacing: 0.06em; color: #60A5FA; }
+  .cover-ver { font-family: 'JetBrains Mono', monospace; font-size: 8.8pt; background: #1E2D40; color: #93C5FD; padding: 4px 10px; border-radius: 4px; border: 1px solid #324A68; white-space: nowrap; flex-shrink: 0; }
+  .cover-hero { margin: 8mm 0 6mm; }
+  .cover-kicker { text-transform: uppercase; letter-spacing: 0.14em; font-size: 9pt; color: #38BDF8; font-weight: 700; margin-bottom: 8px; }
+  .cover-title { font-size: 28pt; font-weight: 800; line-height: 1.1; margin: 0 0 10px; color: #FFFFFF; }
+  .cover-sub { font-size: 11.5pt; line-height: 1.45; color: #CBD5E1; max-width: 155mm; margin: 0 0 14px; }
+  .cover-badges { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 10px; }
+  .cover-badge { background: rgba(255,255,255,0.07); border: 1px solid rgba(148,163,184,0.3); border-radius: 4px; padding: 4.5px 9px; font-size: 8.3pt; color: #E2E8F0; }
+  .cover-shot { border: 1px solid #334155; border-radius: 6px; overflow: hidden; box-shadow: 0 14px 34px rgba(0,0,0,0.45); margin-top: 6px; }
+  .cover-shot img { width: 100%; display: block; }
+  .cover-foot { display: flex; justify-content: space-between; border-top: 1px solid #2A3A4F; padding-top: 9px; font-size: 8.3pt; color: #94A3B8; }
+
+  /* Headings & Sections */
+  .page-break { page-break-before: always; }
+  h1 {
+    font-size: 17pt;
+    font-weight: 800;
+    color: #0F172A;
+    border-bottom: 2.5px solid #1976D2;
+    padding-bottom: 5px;
+    margin: 0 0 10px;
+    page-break-after: avoid;
+  }
+  h1 .chap {
+    display: block;
+    font-size: 8.2pt;
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+    color: #1976D2;
+    font-weight: 700;
+    margin-bottom: 2px;
+  }
+  h2 {
+    font-size: 12pt;
+    font-weight: 700;
+    color: #1E3A5F;
+    margin: 14px 0 6px;
+    page-break-after: avoid;
+  }
+  h3 {
+    font-size: 10.2pt;
+    font-weight: 700;
+    color: #0F172A;
+    margin: 10px 0 4px;
+    page-break-after: avoid;
+  }
+  p { margin: 0 0 7px; text-align: left; }
+  ul, ol { margin: 3px 0 8px 16px; padding: 0; }
+  li { margin-bottom: 3.5px; }
+
+  /* Callout boxes */
+  .box {
+    border-radius: 5px;
+    padding: 8px 11px;
+    margin: 9px 0 11px;
+    border-left: 4px solid #1976D2;
+    background: #F4F8FD;
+    break-inside: avoid;
+  }
+  .box-title { font-weight: 700; font-size: 9.2pt; margin-bottom: 3px; color: #0F3A68; }
+  .box.tip { border-left-color: #16A34A; background: #F0FDF4; }
+  .box.tip .box-title { color: #166534; }
+  .box.warn { border-left-color: #D97706; background: #FFFBEB; }
+  .box.warn .box-title { color: #92400E; }
+  .box.danger { border-left-color: #DC2626; background: #FEF2F2; }
+  .box.danger .box-title { color: #991B1B; }
+
+  /* Tables */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 7px 0 11px;
+    font-size: 8.7pt;
+    break-inside: auto;
+  }
+  thead { display: table-header-group; }
+  tr { break-inside: avoid; }
+  th {
+    background: #1E293B;
+    color: #FFFFFF;
+    text-align: left;
+    padding: 5.5px 7px;
+    font-weight: 600;
+    font-size: 8.4pt;
+    border: 1px solid #1E293B;
+  }
+  td {
+    padding: 5px 7px;
+    border: 1px solid #CBD5E1;
+    vertical-align: top;
+  }
+  tbody tr:nth-child(even) { background: #F8FAFC; }
+
+  /* Figures & Screenshots */
+  figure {
+    margin: 9px 0 12px;
+    padding: 6px;
+    border: 1px solid #CBD5E1;
+    border-radius: 5px;
+    background: #F8FAFC;
+    break-inside: avoid;
+  }
+  figure img {
+    width: 100%;
+    display: block;
+    border-radius: 3px;
+    border: 1px solid #94A3B8;
+  }
+  figcaption {
+    font-size: 8.2pt;
+    color: #475569;
+    margin-top: 5px;
+    text-align: center;
+  }
+
+  /* TOC & Cards */
+  .toc-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px 16px;
+    margin: 10px 0 14px;
+  }
+  .toc-card {
+    border: 1px solid #CBD5E1;
+    border-left: 3.5px solid #1976D2;
+    border-radius: 4px;
+    padding: 7px 10px;
+    background: #F8FAFC;
+    break-inside: avoid;
+  }
+  .toc-card .num { font-family: 'JetBrains Mono', monospace; font-size: 8pt; font-weight: 700; color: #1976D2; }
+  .toc-card .ttl { font-weight: 700; font-size: 9.5pt; color: #0F172A; margin: 1px 0 2px; }
+  .toc-card .dsc { font-size: 8.1pt; color: #475569; line-height: 1.35; }
+
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; break-inside: avoid; }
+  .mini-card { border: 1px solid #CBD5E1; border-radius: 4px; padding: 8px 10px; background: #FFFFFF; }
+  .mini-card h3 { margin-top: 0; color: #1976D2; }
+
+  .step-list { list-style: none; margin-left: 0; padding-left: 0; }
+  .step-list li {
+    position: relative;
+    padding: 6px 9px 6px 32px;
+    margin-bottom: 6px;
+    border: 1px solid #E2E8F0;
+    border-radius: 4px;
+    background: #FFFFFF;
+    break-inside: avoid;
+  }
+  .step-num {
+    position: absolute;
+    left: 7px; top: 6px;
+    width: 19px; height: 19px;
+    border-radius: 50%;
+    background: #1976D2;
+    color: #FFFFFF;
+    font-weight: 800;
+    font-size: 8.5pt;
+    text-align: center;
+    line-height: 19px;
+  }
+  .footer-note {
+    margin-top: 14px;
+    padding-top: 8px;
+    border-top: 1px solid #CBD5E1;
+    font-size: 8pt;
+    color: #64748B;
+    text-align: center;
+  }
+</style>
+</head>
+<body>
+
+<!-- ════════════════════ COPERTINA ════════════════════ -->
+<section class="cover">
+  <div class="cover-top">
+    <div class="cover-brand">D65Cal · STUDIO DI CALIBRAZIONE DISPLAY</div>
+    <div class="cover-ver">VERSIONE 0.5.1 · GPL-3.0</div>
+  </div>
+  <div class="cover-hero">
+    <div class="cover-kicker">Guida Completa “For Dummies” — Dalla A alla Z</div>
+    <h1 class="cover-title" style="border:none;color:#fff;padding:0;">Manuale d'Uso Completo di D65Cal</h1>
+    <p class="cover-sub">
+      Tutto quello che devi sapere per calibrare un TV o un monitor in <strong>SDR</strong> e <strong>HDR10</strong> senza paura di sbagliare:
+      spiegazione semplice di ogni singola schermata, pulsante, casella, grafico, sonda, backup di sicurezza Samsung e guida passo-passo.
+    </p>
+    <div class="cover-badges">
+      <div class="cover-badge">Windows x64 Nativo (WPF + DX11 10-bit)</div>
+      <div class="cover-badge">Sonde ArgyllCMS (Spyder5 · i1Display Pro)</div>
+      <div class="cover-badge">Samsung IP Remote 1516 (Backup SHA-256)</div>
+      <div class="cover-badge">Validazione colour-science 0.4.7 (12/12 PASS)</div>
+    </div>
+    <div class="cover-shot">
+      <img src="../.temp/d65-dark-grayscale-ddc.png" alt="Schermata principale D65Cal 0.5.1">
+    </div>
+  </div>
+  <div class="cover-foot">
+    <span>Copyright © 2026 tommaso82 · Licenza GNU GPL-3.0</span>
+    <span>Repository: github.com/tommaso82/d65cal</span>
+  </div>
+</section>
+
+<!-- ════════════════════ INDICE ════════════════════ -->
+<section>
+  <h1><span class="chap">Sommario</span>Indice del Manuale</h1>
+  <p>Questo manuale è scritto per essere letto sia <strong>dall'inizio alla fine</strong> (se stai calibrando per la prima volta), sia come <strong>dizionario rapido</strong> quando vuoi sapere esattamente cosa fa un singolo bottone o campo di D65Cal.</p>
+  <div class="toc-grid">
+    <div class="toc-card"><div class="num">CAPITOLO 01</div><div class="ttl">Capire la calibrazione in 5 minuti</div><div class="dsc">Cos'è D65Cal, i 5 concetti chiave (D65, nit, Gamma/PQ, ΔE, CCT+Duv), la tabella semaforo e le 3 modalità operative.</div></div>
+    <div class="toc-card"><div class="num">CAPITOLO 02</div><div class="ttl">Preparazione PC, Windows, Sonda e TV</div><div class="dsc">Installazione portabile, azzeramento ICC/VCGT, SDR vs HDR10 10 bpc su HDMI 2.0, setup consigliato sul Samsung QE65Q90T.</div></div>
+    <div class="toc-card"><div class="num">CAPITOLO 03</div><div class="ttl">Le 4 zone dell'interfaccia e i tasti fissi</div><div class="dsc">Barra superiore, badge di sicurezza, LED hardware, sidebar sinistra, barra inferiore di misura e scorciatoie da tastiera.</div></div>
+    <div class="toc-card"><div class="num">CAPITOLO 04</div><div class="ttl">I 5 pannelli laterali (Inspector)</div><div class="dsc">Spiegazione di ogni controllo in Meter, Source (+ Signal Integrity Check), Display, DDC e Targets (Relative Y &amp; BT.2408).</div></div>
+    <div class="toc-card"><div class="num">CAPITOLO 05</div><div class="ttl">Guida a tutte le 10 pagine della Sidebar</div><div class="dsc">Tutti i pulsanti, le caselle e le tabelle dalla Pagina 0 (Backup Q90T) alla Pagina 9 (Post-Cal &amp; Report HTML/PDF).</div></div>
+    <div class="toc-card"><div class="num">CAPITOLO 06</div><div class="ttl">Come leggere ogni grafico e numero</div><div class="dsc">CIE 1931 xy / 1976 u'v', RGB Balance %, Gamma SDR &amp; PQ HDR10 + Roll-Off, DeltaE, ColorChecker BabelColor e Flag.</div></div>
+    <div class="toc-card"><div class="num">CAPITOLO 07</div><div class="ttl">Tutorial passo-passo: Calibrazione SDR</div><div class="dsc">La ricetta completa in 9 passaggi numerati per portare il tuo TV a ΔE &lt; 1.5 in Rec.709 / BT.1886 in totale sicurezza.</div></div>
+    <div class="toc-card"><div class="num">CAPITOLO 08</div><div class="ttl">Tutorial passo-passo: Calibrazione HDR10</div><div class="dsc">Attivazione 10-bit su Windows, 100 nit vs 203 nit BT.2408, gestione Roll-Off e pause automatiche anti-ABL.</div></div>
+    <div class="toc-card"><div class="num">CAPITOLO 09</div><div class="ttl">Sicurezza, Backup SHA-256 e File salvati</div><div class="dsc">Whitelist Samsung, cosa succede durante il Backup 20 punti, dove sono salvati i file e come fare il ripristino integrale.</div></div>
+    <div class="toc-card"><div class="num">CAPITOLO 10</div><div class="ttl">Risoluzione problemi + Validazione &amp; Glossario</div><div class="dsc">Soluzioni rapide agli errori più comuni, tabella di validazione numerica colour-science 0.4.7 e glossario in parole povere.</div></div>
+  </div>
+  <div class="box tip">
+    <div class="box-title">Regola d'oro per chi inizia oggi</div>
+    Non devi avere paura di fare danni! All'avvio D65Cal parte <strong>sempre in modalità <code>SIMULATORE OFFLINE</code></strong> (lo vedi scritto in blu in alto a sinistra). Puoi cliccare qualunque tasto, fare serie di misura e persino avviare la Calibrazione Automatica per fare pratica: <strong>finché non sblocchi esplicitamente il TV reale, D65Cal non invia un solo comando al tuo televisore</strong>.
+  </div>
+</section>
+
+<!-- ════════════════════ CAPITOLO 1 ════════════════════ -->
+<section class="page-break">
+  <h1><span class="chap">Capitolo 01</span>Capire la calibrazione in 5 minuti (senza matematica)</h1>
+  <p>Calibrare un televisore è esattamente come <strong>accordare una chitarra</strong>: di fabbrica quasi tutti i TV escono "scordati" (bianchi troppo azzurri, ombre schiacciate o colori esagerati per brillare in negozio). <strong>D65Cal</strong> legge la luce reale del tuo schermo tramite una sonda colorimetrica (come una Datacolor Spyder5 o una X-Rite i1Display Pro), la confronta con lo standard usato dai registi a Hollywood e ti dice — o regola automaticamente sul Samsung — quali manopole spostare per ottenere colori, bianchi e contrasto fedeli all'originale.</p>
+
+  <h2>I 5 numeri fondamentali che incontrerai nell'app</h2>
+  <table>
+    <thead>
+      <tr><th style="width:19%">Termine</th><th style="width:45%">Cos'è in parole semplicissime</th><th style="width:36%">Valore ideale (obiettivo)</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>D65 (6500 K)</strong></td>
+        <td>Il "bianco perfetto" standard del cinema e della TV (luce diurna neutra). Da questo punto prende il nome l'app <strong>D65Cal</strong>.</td>
+        <td>Coordinate <code>x = 0.3127</code>, <code>y = 0.3290</code><br><code>CCT ≈ 6504 K</code> · <code>R = G = B = 100%</code></td>
+      </tr>
+      <tr>
+        <td><strong>Luminanza (Y · nit)</strong></td>
+        <td>Quanta luce reale emette lo schermo in <code>cd/m²</code> (detti comunemente <em>nit</em>). Si regola col controllo <code>Backlight</code> (Luminosità pannello).</td>
+        <td><strong>SDR stanza buia:</strong> <code>100–120 nit</code><br><strong>SDR stanza illuminata:</strong> <code>140–180 nit</code><br><strong>HDR10:</strong> fisso per standard (curva PQ)</td>
+      </tr>
+      <tr>
+        <td><strong>Gamma / EOTF</strong></td>
+        <td>La "curva" che decide quanto devono essere luminosi i grigi intermedi tra nero puro (0%) e bianco puro (100%).</td>
+        <td><strong>SDR TV:</strong> <code>BT.1886</code> (curva ~2.4 adattata al nero reale)<br><strong>HDR10:</strong> <code>SMPTE ST.2084 (PQ)</code> assoluta</td>
+      </tr>
+      <tr>
+        <td><strong>ΔE (Delta E)</strong></td>
+        <td>Il "voto" di errore tra il colore ideale e quello misurato sul tuo TV. Più è vicino a <code>0</code>, più il colore è perfetto! Si usa <code>ΔE2000</code> in SDR e <code>ΔE ITP</code> in HDR10.</td>
+        <td><span class="pill-ok">Ottimo</span> SDR <code>≤ 1.5</code> · HDR <code>≤ 2.0</code> (occhio umano non vede errori)<br><span class="pill-warn">Buono</span> SDR <code>1.5–3.0</code> · HDR <code>2.0–4.0</code><br><span class="pill-bad">Da calibrare</span> SDR <code>&gt; 3.0</code> · HDR <code>&gt; 4.0</code></td>
+      </tr>
+      <tr>
+        <td><strong>CCT e Duv</strong></td>
+        <td><strong>CCT</strong> (Kelvin) dice se il bianco è caldo (&lt;6500 K, giallastro) o freddo (&gt;6500 K, azzurro). <strong>Duv</strong> dice se vira verso il <strong>verde (+)</strong> o il <strong>magenta (−)</strong>.</td>
+        <td><code>CCT ≈ 6500 K</code> · <code>Duv ≈ +0.0032</code> (D65)<br>Più <code>Duv</code> si allontana da <code>+0.003</code>, più il bianco sembra verdognolo o rosato anche se i Kelvin sembrano giusti!</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>Le 3 modalità operative di D65Cal</h2>
+  <div class="two-col">
+    <div class="mini-card">
+      <h3>1. Simulatore Offline (VirtualTv)</h3>
+      <p>Modalità predefinita all'avvio. Simula un TV reale sballato (con FALD, roll-off HDR e rumore sonda) per imparare tutti i grafici e provare la Calibrazione Automatica senza collegare nulla.</p>
+    </div>
+    <div class="mini-card">
+      <h3>2. Solo Pattern HDMI (senza sonda)</h3>
+      <p>Usa la scheda video del PC (DirectX 11) per mostrare pattern 8-bit SDR o 10-bit HDR10 sul TV senza collegare una sonda — ideale per i test visivi <code>4:4:4 (1px)</code> e <code>Clipping</code>.</p>
+    </div>
+  </div>
+  <div class="mini-card" style="margin-top:8px;">
+    <h3>3. Hardware Reale (Sonda ArgyllCMS + Pattern HDMI + Samsung LAN opzionale)</h3>
+    <p>Genera i pattern matematici bit-esatti via HDMI sul TV, li misura con la tua sonda (Spyder5, i1Display Pro, ColorMunki…) tramite ArgyllCMS e — se hai associato e sbloccato il tuo Samsung via LAN — può anche leggere/scrivere i controlli del TV in diretta o calibrare automaticamente a stadi.</p>
+  </div>
+</section>
+
+<!-- ════════════════════ CAPITOLO 2 ════════════════════ -->
+<section class="page-break">
+  <h1><span class="chap">Capitolo 02</span>Preparazione di PC Windows, HDMI, Sonda e TV</h1>
+  <p>Una calibrazione è affidabile solo quanto la catena che la genera: <strong>D65Cal → Windows → GPU → Cavo HDMI → TV → Sonda</strong>. Dedica 5 minuti a questa checklist prima della tua prima misura reale: eviterà il 95% degli errori.</p>
+
+  <h2>2.1 Cartella portabile e file richiesti</h2>
+  <p>D65Cal non richiede installazione né modifiche a Windows. Tutto vive nella sua cartella (es. <code>D:\Google-AI\projects\d65cal\</code>):</p>
+  <ul>
+    <li><code>D65Cal.exe</code> — L'applicazione principale (avvia con doppio click).</li>
+    <li><code>argyll\bin\spotread.exe</code> — Il motore ArgyllCMS x64 per leggere la sonda USB (già copiato nella tua cartella).</li>
+    <li><strong>Dati OEM Spyder4/5 (<code>spyd4cal.bin</code>):</strong> indispensabili se usi una Datacolor Spyder5. D65Cal li rileva automaticamente sia in <code>%APPDATA%\ArgyllCMS\spyd4cal.bin</code> (se hai già usato DisplayCAL/Argyll) sia in <code>argyll\data\ArgyllCMS\</code>.</li>
+    <li><strong>Correzione spettrale (<code>.ccss</code>):</strong> file opzionale ma molto consigliato per colorimetri (Spyder5 / i1Display Pro) su pannelli QLED / OLED. D65Cal trova automaticamente i file <code>.ccss</code> nella cartella del programma, in <code>argyll\data\</code>, in <code>%APPDATA%\ArgyllCMS\</code> e in <code>%APPDATA%\DisplayCAL\storage\</code>.</li>
+  </ul>
+
+  <h2>2.2 Preparare Windows 10 / 11 (FONDAMENTALE!)</h2>
+  <div class="box danger">
+    <div class="box-title">Attenzione: profili ICC, VCGT e Luce Notturna alterano i pattern!</div>
+    Prima di calibrare un TV, Windows deve comportarsi come un tubo trasparente: zero filtri colore! D65Cal include un controllo automatico (<strong>Signal Integrity Check</strong>, Cap. 4.2) che ti avvisa con un semaforo rosso se trova anomalie.
+  </div>
+  <ol>
+    <li><strong>Disattiva profili ICC / calibrazioni Windows (<code>colorcpl</code>):</strong> premi <kbd>Win</kbd>+<kbd>R</kbd>, scrivi <code>colorcpl</code> e premi Invio. Nella scheda <em>Avanzate → Cambia impostazioni predefinite del sistema → Avanzate</em> <strong>togli la spunta</strong> da <em>"Usa calibrazione schermo di Windows"</em>. Nella scheda <em>Dispositivi</em> rimuovi eventuali profili <code>CalibratedDisplayProfile-*.icc</code> o DisplayCAL dal TV.</li>
+    <li><strong>Disattiva Luce Notturna / f.lux / filtri GPU:</strong> spegni <em>Luce notturna</em> in Windows e verifica nel pannello AMD Radeon / NVIDIA / Intel che <em>Colore personalizzato</em>, <em>Vari-Bright</em> e overlay FPS siano <strong>OFF</strong>.</li>
+    <li><strong>Configura l'uscita HDMI per SDR oppure HDR10:</strong>
+      <table>
+        <thead><tr><th>Sessione</th><th>Windows "Usa HDR"</th><th>Risoluzione / Frequenza consigliata</th><th>Formato Pixel / Profondità</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><strong>SDR (Rec.709)</strong></td>
+            <td><strong>OFF (Spento)</strong></td>
+            <td><code>3840×2160 @ 60 Hz</code> (o nativa TV)</td>
+            <td><strong>RGB 4:4:4 Full · 8 bpc</strong></td>
+          </tr>
+          <tr>
+            <td><strong>HDR10 su HDMI 2.0</strong><br><em>(es. AMD RX 580)</em></td>
+            <td><strong>ON (Acceso)</strong></td>
+            <td><strong>Consigliata:</strong> <code>3840×2160 @ 24 o 30 Hz</code> (oppure <code>1920×1080 @ 60 Hz</code>)<br><em>Alternativa 4K60:</em> <code>3840×2160 @ 60 Hz</code></td>
+            <td><strong>RGB 4:4:4 · 10 bpc puri</strong> (a 24/30 Hz o 1080p60)<br><em>Solo a 4K60 su HDMI 2.0:</em> <strong>YCbCr 4:2:2 · 10 bpc</strong></td>
+          </tr>
+          <tr>
+            <td><strong>HDR10 su HDMI 2.1</strong></td>
+            <td><strong>ON (Acceso)</strong></td>
+            <td><code>3840×2160 @ 60 Hz</code> (o 120 Hz)</td>
+            <td><strong>RGB 4:4:4 · 10 o 12 bpc</strong></td>
+          </tr>
+        </tbody>
+      </table>
+    </li>
+  </ol>
+  <div class="box warn">
+    <div class="box-title">Perché 4K 60 Hz 4:4:4 10-bit non funziona su HDMI 2.0 (es. RX 580)?</div>
+    Un cavo/porta HDMI 2.0 trasporta al massimo <strong>18 Gbps</strong>. Il segnale 4K 60 Hz RGB 4:4:4 a 10 bit richiede <strong>22,3 Gbps</strong>: Windows allora scende a <code>8 bpc con dithering</code> e D65Cal ti blocca la sessione HDR10 per evitare banding. Scendendo a <strong>30 Hz o 24 Hz</strong> (Impostazioni Schermo Avanzate) rientri nei 18 Gbps ed esci in <strong>10 bpc RGB 4:4:4 puro</strong>!
+  </div>
+
+  <h2>2.3 Preparare il televisore (guida specifica Samsung QE65Q90T)</h2>
+  <ul>
+    <li><strong>Attiva <code>Segnale di ingresso Plus</code> (Input Signal Plus):</strong> <em>Impostazioni → Generali → Gestione dispositivi esterni → Segnale di ingresso Plus</em> → attiva sulla porta HDMI collegata al PC. <strong>Senza questo, il TV resta in HDMI 1.4 (4:2:0 8-bit) e Windows non abilita HDR!</strong></li>
+    <li><strong>Modalità immagine di partenza:</strong> imposta <strong>Film (<code>Movie</code>)</strong> o <strong>Filmmaker</strong> (evita <em>Dinamica</em>, <em>Standard</em> o <em>Gioco</em> per calibrare cinema).</li>
+    <li><strong>Impostazioni iniziali consigliate:</strong>
+      <code>Tono colore = Warm2</code> (il più vicino a D65), <code>Ottimizzazione contrasto = Off</code>, <code>Nitidezza = 0</code>, <code>Riduzione rumore / Digital Clean View = Off</code>, <code>LED Clear Motion (BFI) = Off</code>, <code>Local Dimming = Standard</code>, <code>Gamma = BT.1886</code> (SDR) o <code>ST.2084</code> (HDR10), <code>Livello nero HDMI = Auto / Normale</code> (se PC in RGB Full).</li>
+    <li><strong>Attenzione ai nomi Samsung 2020 nel protocollo:</strong>
+      <code>backlight</code> = <strong>Luminosità pannello</strong> (0–50, regola i nit del bianco);
+      <code>brightness</code> = <strong>Dettaglio ombre</strong> (−5..+5, regola le basse luci vicino al nero).</li>
+    <li><strong>Sonda e ambiente:</strong> scalda il TV per 20–30 minuti, spegni le luci della stanza, appoggia la sonda ben piatta al centro dello schermo (senza premere sul pannello) collegata direttamente a una porta USB del PC.</li>
+  </ul>
+</section>
+
+<!-- ════════════════════ CAPITOLO 3 ════════════════════ -->
+<section class="page-break">
+  <h1><span class="chap">Capitolo 03</span>Mappa dell'interfaccia: le 4 zone fisse e ogni tasto</h1>
+  <p>L'interfaccia di D65Cal è organizzata in <strong>4 zone permanenti</strong> progettate per tenere sempre al centro i grafici di misura senza finestre pop-up che coprono i dati.</p>
+
+  <figure>
+    <img src="../.temp/d65-dark-grayscale-ddc.png" alt="Le 4 zone di D65Cal">
+    <figcaption><strong>Figura 1:</strong> Le 4 zone di D65Cal — Barra superiore (controlli hardware e badge modalità), Sidebar sinistra (10 pagine), Area centrale (4 grafici/tabelle), Pannello destro richiudibile (qui aperto su DDC) e Barra inferiore fissa (telemetria live e tasti di misura).</figcaption>
+  </figure>
+
+  <h2>Zona 1 — Barra Superiore (da sinistra a destra)</h2>
+  <table>
+    <thead><tr><th style="width:27%">Elemento / Tasto</th><th style="width:73%">Cosa fa esattamente</th></tr></thead>
+    <tbody>
+      <tr><td><span class="btn-chip">☰</span></td><td>Nasconde o riapre la <strong>Sidebar sinistra</strong> per avere più spazio orizzontale sui grafici.</td></tr>
+      <tr><td><strong>Menu Workflow</strong><br><code>SDR · Rec.709 / BT.1886</code></td><td>Sceglie il profilo di lavoro globale:<br>• <strong>SDR · Rec.709 / BT.1886</strong> — imposta modalità SDR 8-bit, gamut Rec.709, curva BT.1886.<br>• <strong>HDR10 · ST.2084 / BT.2020</strong> — imposta modalità HDR10 10-bit PQ, gamut BT.2020/P3.<br>• <strong>Toolkit Avanzato</strong> — porta subito agli strumenti di diagnosi (<code>Segnale 4:4:4 &amp; Clipping</code>).</td></tr>
+      <tr><td><strong>Titolo pagina</strong></td><td>Mostra il nome della pagina attualmente aperta (es. <em>Grayscale (2pt &amp; 20pt)</em>).</td></tr>
+      <tr><td><strong>Badge Modalità</strong></td><td>Indica a colpo d'occhio su cosa stai agendo (impossibile sbagliarsi!):<br>
+        <span class="pill-blue">SIMULATORE OFFLINE</span> Nessun hardware/TV toccato (100% simulazione sicura).<br>
+        <span class="btn-chip">SOLO PATTERN HDMI</span> Mostra solo i pattern video, nessuna sonda attiva.<br>
+        <span class="pill-ok">HARDWARE REALE · LETTURA</span> Sonda + HDMI reali attivi; TV in sola lettura.<br>
+        <span class="pill-warn">TV REALE · SCRITTURA ATTIVA</span> Scrittura sul Samsung sbloccata (controlli DDC/Auto attivi).</td></tr>
+      <tr><td><span class="btn-chip">● Meter</span> <span class="btn-chip">● Source</span> <span class="btn-chip">● Display</span></td><td>Aprono/chiudono i pannelli laterali di configurazione. Il <strong>pallino LED</strong> colorato segnala lo stato:<br>
+        • <strong>Blu</strong> = Simulatore attivo · <strong>Grigio</strong> = Non connesso/Solo Pattern · <strong>Verde</strong> = Hardware connesso/pronto · <strong>Giallo/Arancio</strong> (su Display) = Scrittura TV sbloccata!</td></tr>
+      <tr><td><span class="btn-chip">⊞ DDC</span></td><td>Apre/chiude il pannello dei <strong>controlli diretti live</strong> del TV (Backlight, WB 2pt, CMS 6 assi) a fianco dei grafici.</td></tr>
+      <tr><td><span class="btn-chip">⚙ Targets</span></td><td>Apre/chiude il pannello dei <strong>riferimenti metrologici</strong> (Gamma, Relative Y, HDR 100/203 nit, Roll-Off, repliche).</td></tr>
+      <tr><td><span class="btn-chip">Guida</span></td><td>Apre una finestra di consultazione rapida con i parametri consigliati Q90T e le soglie ΔE.</td></tr>
+      <tr><td><span class="btn-chip">Chiaro</span> / <span class="btn-chip">Scuro</span></td><td>Commuta istantaneamente tra tema <strong>Scuro</strong> (consigliato in stanza buia durante la calibrazione) e tema <strong>Chiaro</strong> (ottimo di giorno o per leggere tabelle).</td></tr>
+    </tbody>
+  </table>
+
+  <h2>Zona 4 — Barra Inferiore Fissa (Telemetria Live &amp; Azioni di Misura)</h2>
+  <p>Resta visibile in <strong>tutte le 10 pagine</strong> e si divide in 2 metà: a sinistra i dati dell'ultima lettura, a destra i pulsanti di azione.</p>
+  <table>
+    <thead><tr><th style="width:27%">Elemento / Tasto</th><th style="width:73%">Funzione e significato</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Quadrato colore (Swatch)</strong></td><td>Mostra visivamente il colore del patch attualmente selezionato o appena misurato.</td></tr>
+      <tr><td><strong>Riga Telemetria Live</strong></td><td>Mostra: nome patch (es. <code>80%</code>), <code>Y: misurato (target)</code> in nit, <code>CCT</code> in Kelvin con <code>(Duv)</code> tra parentesi (es. <code>6183 K (+0.0024)</code>) e coordinate cromatiche <code>xy</code>.</td></tr>
+      <tr><td><strong>Badge <code>ΔE</code></strong></td><td>Errore dell'ultima lettura colorato automaticamente: <strong>Verde</strong> (ottimo), <strong>Giallo</strong> (accettabile), <strong>Rosso</strong> (fuori soglia).</td></tr>
+      <tr><td><strong>3 Barre Live R / G / B</strong></td><td>Bilanciamento RGB istantaneo dei grigi centrato sul 100% (fascia centrale verde = ±2%). Perfetto mentre muovi Gain/Offset in <em>Lettura Continua</em>!</td></tr>
+      <tr><td><strong>Consiglio automatico</strong></td><td>Suggerimento testuale in tempo reale (es. <em>"Riduci Rosso Gain (alte luci) (eccesso +3.9%)"</em> oppure <em>"Ottimo · entro soglia"</em>).</td></tr>
+      <tr><td><span class="btn-chip">▶ Singola</span> <kbd>Spazio</kbd></td><td>Esegue <strong>1 sola lettura</strong> sul patch attualmente selezionato (es. 80% Gain).</td></tr>
+      <tr><td><span class="btn-chip">⟳ Continua</span> <kbd>C</kbd></td><td>Avvia la <strong>Lettura Continua in tempo reale</strong> (usando sessione <code>spotread</code> persistente veloce): aggiorna barre RGB, ΔE e punto CIE mentre regoli il TV! Premi di nuovo (o <kbd>Esc</kbd>) per fermare.</td></tr>
+      <tr><td><span class="btn-chip btn-primary">▦ Leggi Serie</span></td><td>Avvia automaticamente la <strong>serie di misura della pagina corrente</strong>:<br>
+        Pag. 1 (Pre-Cal) → <em>Suite Completa 33 patch (Prima)</em> · Pag. 2 → <em>Clipping</em> · Pag. 3 → <em>Finestre FALD</em> · Pag. 4/5 → <em>Scala Grigi 21pt/PQ</em> · Pag. 6 → <em>CMS 75% stimolo (o 100%)</em> · Pag. 7 → <em>Calibrazione a Stadi</em> · Pag. 8 → <em>ColorChecker 24</em> · Pag. 9 → <em>Suite Completa (Dopo)</em>.</td></tr>
+      <tr><td><span class="btn-chip">⚡ Auto-Calibra</span></td><td>Passa alla Pagina 7 e avvia la <strong>Calibrazione Automatica a Stadi</strong> (sul Simulatore se <code>Samsung TV Reale</code> non è spuntato, oppure sul TV reale se sbloccato e spuntato).</td></tr>
+      <tr><td><span class="btn-chip btn-danger">■ Stop</span> <kbd>Esc</kbd></td><td><strong>Freno d'emergenza immediato:</strong> interrompe all'istante qualsiasi misura, lettura continua, calibrazione automatica o pattern HDMI a schermo intero.</td></tr>
+      <tr><td><span class="btn-chip">◀</span> <span class="btn-chip">▶</span></td><td>Naviga alla pagina precedente o successiva del workflow nella sidebar.</td></tr>
+    </tbody>
+  </table>
+</section>
+<!-- ════════════════════ CAPITOLO 4 ════════════════════ -->
+<section class="page-break">
+  <h1><span class="chap">Capitolo 04</span>I 5 Pannelli Laterali dell'Inspector (destra)</h1>
+  <p>I 5 pulsanti in alto a destra (<code>Meter</code>, <code>Source</code>, <code>Display</code>, <code>DDC</code>, <code>Targets</code>) aprono un pannello laterale richiudibile (tasto <span class="btn-chip">✕</span>) che non copre mai i grafici centrali.</p>
+
+  <h2>4.1 Pannello <code>Meter · Sonda &amp; Spettro</code></h2>
+  <table>
+    <thead><tr><th style="width:31%">Controllo</th><th style="width:69%">Spiegazione completa</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Modalità Sonda (3 scelte)</strong></td><td>• <strong>Simulatore offline (VirtualTv):</strong> usa il TV virtuale interno (default).<br>• <strong>Sonda ArgyllCMS + Pattern HDMI:</strong> usa la tua sonda fisica USB + uscita HDMI DX11.<br>• <strong>Solo Pattern HDMI (senza sonda):</strong> mostra solo i pattern sul TV senza misurare.</td></tr>
+      <tr><td><strong>Tendina sonda + <span class="btn-chip">Find Meter</span></strong></td><td>Cerca le sonde collegate via USB tramite ArgyllCMS (Spyder5, i1Display Pro, ColorMunki, spettrometri) e popola la tendina (<code>Auto</code> o porta specifica). Imposta anche il bianco diffuso HDR suggerito: <code>100 nit</code> per Spyder5, <code>203 nit</code> per i1Display/spettrometri.</td></tr>
+      <tr><td><strong>☑ spotread persistente</strong></td><td>Mantiene attivo il processo <code>spotread.exe</code> tra una lettura e l'altra: rende la <em>Lettura Continua</em> e le serie <strong>5–10× più veloci</strong>. Deselezionalo solo se la sonda ha problemi di timeout USB.</td></tr>
+      <tr><td><strong>Correzione Spettrale (CCSS)</strong></td><td>Tendina automatica di tutti i file <code>.ccss</code> trovati sul PC. Un file <code>.ccss</code> corregge i filtri interni del colorimetro per lo spettro esatto del tuo pannello (es. QLED Samsung).</td></tr>
+      <tr><td><span class="btn-chip">Sfoglia .ccss…</span> / <span class="btn-chip">Converti Q90T.csv</span></td><td><strong>Sfoglia .ccss:</strong> carica e valida qualunque file <code>.ccss</code> ArgyllCMS/DisplayCAL dal disco.<br><strong>Converti Q90T.csv:</strong> converte un file CSV spettrale a 401 bande (380–780 nm) nel file locale verificato <code>Q90T.ccss</code>.</td></tr>
+      <tr><td><strong>Dati OEM Spyder4/5</strong></td><td>Mostra in verde <code>✓</code> se il file di calibrazione fabbrica <code>spyd4cal.bin</code> è stato trovato (obbligatorio per far funzionare la Spyder5 con ArgyllCMS), oppure in giallo <code>⚠</code> se manca.</td></tr>
+      <tr><td><span class="btn-chip">Reset Simulatore (fabbrica)</span></td><td>Riporta il TV virtuale <code>VirtualTv</code> allo stato iniziale sballato di fabbrica e azzera i grafici (utile per rifare prove di calibrazione simulata).</td></tr>
+    </tbody>
+  </table>
+
+  <h2>4.2 Pannello <code>Source · Generatore &amp; HDMI</code> (+ Signal Integrity Check)</h2>
+  <figure>
+    <img src="../.temp/d65-dark-source-audit.png" alt="Pannello Source con Signal Integrity Check">
+    <figcaption><strong>Figura 2:</strong> Il pannello <em>Source</em> aperto a destra mostra i 6 semafori del <strong>Signal Integrity Check</strong> (nell'esempio reale ha rilevato <code>YCbCr 4:2:0</code>, <code>Luce Notturna: Spenta</code>, una LUT GPU alterata e ha ispezionato a livello binario il profilo ICC!) e i due pulsanti <code>Test 4:4:4 (1px)</code> e <code>Test Clipping (0–255)</code>.</figcaption>
+  </figure>
+  <table>
+    <thead><tr><th style="width:31%">Controllo</th><th style="width:69%">Spiegazione completa</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Standard Segnale</strong></td><td><code>SDR · Rec.709 (8 bit)</code> oppure <code>HDR10 · PQ ST.2084 / BT.2020 (10 bit)</code>. Deve coincidere con lo stato HDR di Windows.</td></tr>
+      <tr><td><strong>Uscita HDMI (DirectX 11) + <span class="btn-chip">↻</span></strong></td><td>Sceglie su quale monitor/TV inviare i pattern a schermo intero (se hai 2 schermi, D65Cal preseleziona lo schermo esterno/TV). Il tasto <span class="btn-chip">↻</span> aggiorna la lista se colleghi il cavo HDMI a programma aperto.</td></tr>
+      <tr><td><strong>Range Livelli Buffer</strong></td><td>• <strong>RGB Full (0–255 / 0–1023):</strong> scelta standard per PC Windows + TV su <em>Livello nero HDMI: Auto/Normale</em>.<br>• <strong>RGB Limited Passthrough (16–235 / 64–940):</strong> invia codici video Limited su swapchain Full (consente test BTB/WTW se il TV è impostato su <em>Livello nero HDMI: Basso</em>).<br>• <strong>RGB Limited DXGI Studio:</strong> delega lo spazio Studio al driver DXGI.</td></tr>
+      <tr><td><strong>Finestra (%) · Sfondo (%) · APL (%) · ☑ APL costante</strong></td><td><strong>Finestra (%):</strong> dimensione del quadrato colorato al centro (<code>10%</code> è lo standard per TV FALD/OLED). <strong>Sfondo (%):</strong> livello grigio del contorno (<code>0%</code> = nero). <strong>☑ APL di segnale costante:</strong> calcola automaticamente lo sfondo in <em>luminanza fisica lineare</em> per mantenere costante l'Average Picture Level dello schermo (es. 20%) tra un patch e l'altro. Premi <span class="btn-chip btn-primary">Applica Sorgente</span> per confermare.</td></tr>
+      <tr><td><span class="btn-chip">Verifica RGB 4:4:4 / LUT / ICC</span></td><td>Esegue in tempo reale 6 controlli API Windows universali (AMD/NVIDIA/Intel) + <strong>Soft Gate</strong> prima delle misure reali (avvisa in caso di errori critici senza mai bloccare forzatamente, e salva lo stato nel report):<br>
+        1) <strong>Formato Pixel:</strong> verde solo se <code>RGB 4:4:4</code> (rosso se <code>YCbCr 4:2:0</code>!).<br>
+        2) <strong>SDR/HDR &amp; Profondità:</strong> usa <code>ADVANCED_COLOR_INFO_2</code> su Windows 11 24H2+ (con fallback Windows 10) e segnala subito se HDR è attivo ma bloccato a <code>8 bpc</code> per banda HDMI 2.0.<br>
+        3) <strong>Luce Notturna:</strong> legge in sola lettura lo stato di <em>Luce Notturna</em> Windows (intercetta alterazioni DWM anche in HDR!).<br>
+        4) <strong>LUT GPU / VCGT:</strong> legge la Gamma Ramp hardware (<code>GetDeviceGammaRamp</code>) con nota esplicita quando HDR è attivo.<br>
+        5) <strong>Profilo ICC (parser binario):</strong> apre realmente il file <code>.icc/.icm</code> e scansiona i tag binari <code>vcgt</code>, <code>MHC2</code> (Windows 11/HDR) e <code>cicp</code>.<br>
+        6) <strong>Uscita Fisica:</strong> risoluzione reale e frequenza in Hz.</td></tr>
+      <tr><td><span class="btn-chip">Test 4:4:4 (1px)</span></td><td>Apre un pattern DirectX 11 bit-esatto a <strong>1 singolo pixel fisico</strong> (righe verticali/orizzontali Rosso/Blu, Magenta/Verde, scacchiera 1:1 e testo bitmap 1px senza smoothing). Se le righe/lettere da 1px sono nitide (con Nitidezza TV = 0), stai davvero uscendo in <strong>RGB 4:4:4 puro 1:1</strong>! Premi <kbd>Esc</kbd> o fai click sullo schermo per chiudere.</td></tr>
+      <tr><td><span class="btn-chip">Test Clipping (0–255)</span></td><td>Mostra nella metà alta le barre <em>Near-Black</em> (<code>0..32</code> con marcatore su <code>16</code>) e nella metà bassa le barre <em>Near-White</em> (<code>224..255</code> con marcatore su <code>235</code>) per verificare ad occhio che Full/Limited tra PC e TV siano allineati. Premi <kbd>Esc</kbd> o click per chiudere.</td></tr>
+      <tr><td><strong>Generatore Manuale RGB</strong></td><td>Tre caselle <code>R</code>, <code>G</code>, <code>B</code> (0–255 in SDR, 0–1023 in HDR10) + <span class="btn-chip">Misura</span> per proiettare e misurare un colore esatto scelto da te.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>4.3 Pannello <code>Display · Samsung Q90T (1516)</code></h2>
+  <table>
+    <thead><tr><th style="width:31%">Controllo</th><th style="width:69%">Spiegazione completa</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Indirizzo IPv4 LAN del TV</strong></td><td>Inserisci l'IP privato locale del tuo TV Samsung (es. <code>192.168.2.5</code>). Viene ricordato automaticamente nel file locale <code>config-local.json</code> (mai condiviso su GitHub).</td></tr>
+      <tr><td><span class="btn-chip">Verifica</span></td><td>Controlla velocemente che il TV risponda in rete locale e ne legge modello e stato accensione senza associare nulla.</td></tr>
+      <tr><td><span class="btn-chip btn-primary">Associa e Leggi</span></td><td>Avvia il pairing TLS diretto su porta <code>1516</code>: ti mostra l'impronta SHA-256 del certificato del TV da confermare, poi dovrai premere <strong>Consenti</strong> sul popup che appare sullo schermo del TV. Subito dopo legge i parametri base e compila l'<strong>Audit Impostazioni Q90T</strong> (segnalando in giallo eventuali filtri accesi come <em>Ottimizzazione contrasto</em>, <em>Nitidezza &gt; 0</em>, <em>Digital Clean View</em>).</td></tr>
+      <tr><td><span class="btn-chip">Rileggi</span></td><td>Aggiorna la lettura veloce dei parametri base del TV già associato.</td></tr>
+      <tr><td><span class="btn-chip">Leggi tutti i 20 punti WB &amp; CMS</span></td><td>Legge integralmente tutti i <strong>20 intervalli WB (60 valori RGB)</strong> dal 5% al 100% e tutti i <strong>6 assi CMS (18 valori RGB)</strong> sfogliando solo il selettore menu e riportandolo poi al valore iniziale senza alterare alcuna regolazione immagine.</td></tr>
+      <tr><td><span class="btn-chip btn-primary">Crea Backup Completo (SHA-256)</span></td><td>Esegue la lettura integrale completa (base + 60 valori WB 20pt + 18 valori CMS) e salva un file <code>tv-backup-full.json</code> sigillato con impronta <strong>SHA-256</strong> nella cartella <code>sessioni\TV-BACKUP-...</code>. <strong>Fallo sempre prima di sbloccare la scrittura!</strong></td></tr>
+      <tr><td><span class="btn-chip btn-warn">Sblocca Scrittura</span> / <strong>Blocca</strong></td><td>Sblocca (solo per la sessione corrente, dopo conferma esplicita) la possibilità di inviare modifiche immagine al TV via DDC o Calibrazione Automatica.</td></tr>
+      <tr><td><span class="btn-chip">Test ±1 Backlight</span></td><td>Test di verifica sicurezza: cambia <code>backlight</code> di ±1, rilegge per confermare la scrittura e lo riporta immediatamente al valore originale.</td></tr>
+      <tr><td><span class="btn-chip btn-danger">Ripristina Backup</span></td><td>Ripristina sul TV tutti i parametri base, WB 2pt, WB 20pt (60 valori) e CMS (18 valori) dall'ultimo backup creato (verificando firma SHA-256, contesto TV e rilettura di ogni valore).</td></tr>
+    </tbody>
+  </table>
+
+  <h2>4.4 Pannello <code>DDC · Controlli Diretti Live</code></h2>
+  <p>È il tuo <strong>telecomando da calibrazione</strong>: ti permette di regolare i parametri del TV con precisione mentre guardi le barre RGB e il grafico in tempo reale (es. in <em>Lettura Continua</em>). Se il TV reale non è sbloccato, controlla il Simulatore <code>VirtualTv</code> (lo vedi scritto nella riga in alto in blu).</p>
+  <ul>
+    <li>Ogni riga ha il nome del controllo, il valore numerico corrente e 4 pulsanti rapidi: <span class="btn-chip">-3</span> <span class="btn-chip">-1</span> <span class="btn-chip">+1</span> <span class="btn-chip">+3</span>.</li>
+    <li><strong>Luminanza &amp; EOTF:</strong> <code>Backlight</code> (Luminosità pannello 0–50 sul TV reale), <code>Shadow Detail</code> (Dettaglio ombre −5..+5) e <code>BT.1886 / ST.2084</code> (−3..+3).</li>
+    <li><strong>White Balance · 2 Punti:</strong> <code>R-Gain</code>, <code>G-Gain</code>, <code>B-Gain</code> (regolano le alte luci 70–100%) e <code>R-Offset</code>, <code>G-Offset</code>, <code>B-Offset</code> (regolano le ombre 10–35%).</li>
+    <li><strong>CMS · 6 Assi:</strong> tendina per scegliere l'asse (<code>Red</code>, <code>Green</code>, <code>Blue</code>, <code>Cyan</code>, <code>Magenta</code>, <code>Yellow</code>) e i 3 cursori <code>CMS Red</code>, <code>CMS Green</code>, <code>CMS Blue</code> (0–100 sul Q90T).</li>
+  </ul>
+
+  <h2>4.5 Pannello <code>Targets · Riferimenti &amp; Soglie</code></h2>
+  <figure>
+    <img src="../.temp/d65-dark-targets.png" alt="Pannello Targets con SDR Relative Y e HDR10 BT.2408">
+    <figcaption><strong>Figura 3:</strong> Il pannello <em>Targets</em> con <code>SDR Relative Y</code> (ancoraggio automatico al bianco/nero reali), selettore <code>HDR10 Bianco Diffuso</code> (100 nit Spyder5 vs 203 nit BT.2408) e <code>Roll-Off (nit)</code>.</figcaption>
+  </figure>
+  <table>
+    <thead><tr><th style="width:31%">Campo / Controllo</th><th style="width:69%">Cosa imposta e valore consigliato</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Target SDR &amp; Gamma</strong></td><td>• <strong>BT.1886 (Riferimento TV)</strong> — <em>Consigliato!</em> Adatta la curva 2.4 al nero reale del TV.<br>• <strong>Gamma 2.4 (Stanza buia)</strong> — curva pura 2.4 (ideale su OLED con nero 0.000).<br>• <strong>Gamma 2.2 (Stanza luminosa)</strong> — ombre leggermente più aperte per visione diurna.</td></tr>
+      <tr><td><strong>Bianco SDR (nit) · Nero BT.1886</strong></td><td>Valori nominali (default <code>100</code> e <code>0.01</code>). Usati in modalità <em>Absolute Y</em> o finché non viene misurato il bianco/nero reale.</td></tr>
+      <tr><td><strong>☑ SDR Relative Y (ancora W/B reali)</strong> + <span class="btn-chip">Misura W/B</span> / <span class="btn-chip">Reset W/B</span></td><td><strong>Lascialo attivo in SDR (default)!</strong> Come in HCFR, scala automaticamente BT.1886, Gamma e ΔE2000 sul bianco 100% e nero 0% realmente misurati sul tuo TV. Così, se imposti il backlight a 120 nit per la tua stanza, non avrai falsi errori ΔE! Deselezionalo solo se vuoi forzare <em>Absolute Y</em> rigido. In HDR10 il PQ è sempre <em>Absolute Y</em>.</td></tr>
+      <tr><td><strong>HDR10 · Bianco Diffuso</strong></td><td>Scegli tra:<br>• <strong>100 nit · 50.8% PQ (Conservativo Spyder5)</strong> — ideale per la Spyder5 (evita il rumore sopra i 200 nit).<br>• <strong>203 nit · 58.0% PQ (Standard ITU-R BT.2408)</strong> — riferimento cinematografico standard (ideale per i1Display Pro / spettrometri, o per confrontare 1:1 con HCFR).</td></tr>
+      <tr><td><strong>Master · MaxCLL · MaxFALL · Roll-Off (nit)</strong></td><td><strong>Master / MaxCLL / MaxFALL:</strong> metadati statici SMPTE ST.2086 inviati al TV in HDR10 (default <code>1000 / 1000 / 400</code>).<br><strong>Roll-Off (nit)</strong> (default <code>500</code>): la soglia oltre la quale il tuo TV entra in <em>tone mapping</em> (es. 500–800 nit sul Q90T). I patch sopra questa soglia restano visibili per analizzare il roll-off ma vengono <strong>esclusi automaticamente dalle medie ΔE</strong> della regione PQ lineare!</td></tr>
+      <tr><td><strong>Attesa (ms) · Repliche chiaro / scuro (LLH) · Soglia scuro</strong></td><td><strong>Attesa (ms)</strong> (default <code>1200</code>): pausa tra cambio patch e lettura sonda per far stabilizzare il pannello/FALD.<br><strong>Repliche chiaro</strong> (default <code>3</code>): letture mediate in <code>XYZ</code> sui patch luminosi e sul Bianco 100% di <code>Misura W/B</code>.<br><strong>Repliche scuro (LLH)</strong> (default <code>5</code>) &amp; <strong>Soglia scuro (nit)</strong> (default <code>5</code>): <em>Low Light Handler</em> stile Calman/HCFR — aumenta automaticamente le letture mediate sotto i 5 nit (incluso il Nero 0% di <code>Misura W/B</code>; <code>0</code> = disattivo). Su i1Display Pro puoi abbassare la soglia a <code>1–2 nit</code>.</td></tr>
+      <tr><td><strong>Soglia bassa · Soglia alta · Max prove Auto</strong></td><td><strong>Soglia bassa</strong> (<code>0.1 nit</code>): sotto questa luce la Spyder5 è rumorosa e il patch viene flaggato <em>Bassa luce</em>. <strong>Soglia alta</strong> (<code>200 nit</code> per Spyder5, alzabile a <code>1500+</code> per i1Display Pro): soglia prudenziale anti-saturazione della sonda e limite dinamico per i nodi WB20 HDR. <strong>Max prove Auto</strong> (<code>180</code>): tetto massimo di tentativi nella calibrazione automatica.</td></tr>
+      <tr><td><strong>Ingresso · Modalità · Note</strong> + <span class="btn-chip btn-primary">Applica Target</span></td><td>Etichette salvate nei report HTML e nei CSV (es. <code>HDMI1</code>, <code>Film</code>, <em>"Stanza buia, Warm2"</em>). Premi sempre <span class="btn-chip btn-primary">Applica Target</span> dopo aver modificato numeri nelle caselle!</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ════════════════════ CAPITOLO 5 ════════════════════ -->
+<section class="page-break">
+  <h1><span class="chap">Capitolo 05</span>Guida completa a tutte le 10 pagine della Sidebar</h1>
+  <p>Le 10 pagine nella colonna sinistra sono ordinate esattamente secondo il flusso naturale di una calibrazione professionale: <strong>Setup → Valutazione → Calibrazione → Verifica &amp; Report</strong>.</p>
+
+  <h2>Gruppo SETUP · Pagina 0: <code>Q90T · Backup &amp; 20pt</code></h2>
+  <figure>
+    <img src="../.temp/d65-dark-q90t-backup.png" alt="Pagina 0 Q90T Backup e 20 punti">
+    <figcaption><strong>Figura 4:</strong> Pagina <em>Q90T · Backup &amp; 20pt</em> con tabella completa dei 20 intervalli WB (60 valori), parametri base, 6 assi CMS (18 valori) e registro protocollo in diretta.</figcaption>
+  </figure>
+  <ul>
+    <li><span class="btn-chip">Connetti Q90T…</span> apre il pannello destro <em>Display</em> per inserire l'IP e associare il TV.</li>
+    <li><span class="btn-chip">Leggi Tutti i 20 Punti &amp; CMS</span> legge e riempie tutte e 3 le tabelle (20 punti WB dal 5% al 100%, parametri immagine base e 6 assi CMS) sfogliando solo i selettori menu e rimettendoli al posto iniziale.</li>
+    <li><span class="btn-chip btn-primary">Backup Completo (SHA-256)</span> legge tutte le griglie e salva il file JSON verificato con firma SHA-256.</li>
+    <li><span class="btn-chip btn-danger">Ripristina da File Backup…</span> apre la finestra per scegliere qualunque file <code>tv-backup-full.json</code> passato e ripristinarlo integralmente sul TV (richiede scrittura sbloccata).</li>
+    <li><strong>Colonna destra — Registro Sessione &amp; Protocollo:</strong> log cronologico in tempo reale di tutte le operazioni, errori, backup e comandi inviati.</li>
+  </ul>
+
+  <h2>Gruppo VALUTAZIONE · Pagine 1, 2 e 3</h2>
+  <ul>
+    <li><strong>Pagina 1 — <code>Pre-Calibration</code>:</strong> la "fotografia iniziale" del TV prima di toccare nulla. Premi <span class="btn-chip btn-primary">▦ Leggi Serie</span> nella barra in basso per lanciare la <em>Suite Completa (33 patch: scala grigi + CMS 75% + primari 100% + 10 ColorChecker)</em>. In alto vedi 4 KPI: <strong>Pre-Cal ΔE Medio</strong> (solo su patch validi), <strong>Pre-Cal ΔE Max</strong>, <strong>Luminanza Picco (nit)</strong> e <strong>Copertura Gamut (Rec.709 e P3-D65)</strong>, sotto i 4 grafici classici (<em>CIE, RGB Balance, Gamma/EOTF, DeltaE</em>).</li>
+    <li><strong>Pagina 2 — <code>Segnale 4:4:4 &amp; Clipping</code>:</strong> verifica integrità del segnale PC→TV, contrasto e clipping. Contiene 5 pulsanti:
+      <span class="btn-chip btn-primary">Serie Clipping Nero/Bianco</span> (misura i livelli vicini a nero e bianco),
+      <span class="btn-chip">Scala Grigi 0–100%</span> (21 punti in SDR / 23 livelli PQ in HDR),
+      <span class="btn-chip">Verifica Segnale (4:4:4 / LUT / ICC)</span> (aggiorna la barra semaforo e apre <em>Source</em>),
+      <span class="btn-chip">Pattern 4:4:4 (1px)</span> e <span class="btn-chip">Pattern Clipping (0–255)</span>. I 3 KPI mostrano <strong>Nero Misurato</strong>, <strong>Bianco Picco</strong> e <strong>Contrasto Nativo / FALD</strong> (es. <code>12,247 : 1</code>).</li>
+    <li><strong>Pagina 3 — <code>FALD &amp; Stability Toolkit</code>:</strong> strumenti diagnostici avanzati:
+      <span class="btn-chip btn-primary">Finestre FALD (1–100%)</span> misura quanto cala/sale la luminosità del pannello al variare della dimensione finestra (1%, 2%, 5%, 10%, 18%, 25%, 50%, 100% — perfetto per studiare il local dimming del Q90T o l'ABL di un OLED);
+      <span class="btn-chip">Ripetibilità / Stabilità Sonda</span> fa 6 letture consecutive identiche per misurare il rumore reale della tua sonda;
+      <span class="btn-chip">Mastering HDR 1000 / 4000</span> (solo HDR10) verifica come cambia il tone mapping del TV passando da master 1000 a 4000 nit;
+      <span class="btn-chip">Precondizionamento</span> alterna 6 patch 20%/70% per stabilizzare termicamente il pannello prima di iniziare.</li>
+  </ul>
+
+  <h2>Gruppo CALIBRAZIONE · Pagine 4, 5, 6 e 7</h2>
+  <ul>
+    <li><strong>Pagina 4 — <code>Luminance &amp; Black Level</code>:</strong> serve per regolare il picco di luce (<code>Backlight</code>) e il dettaglio ombre (<code>Shadow Detail</code>). Ha 6 tasti rapidi (<code>Bianco 100%</code>, <code>75%</code>, <code>50%</code>, <code>10%</code>, <code>5%</code>, <code>Nero 0%</code>), il tasto <span class="btn-chip btn-primary">Apri Controlli DDC</span> e 4 KPI grandi in tempo reale: <strong>Luminanza Misurata</strong>, <strong>Target Luminanza</strong>, <strong>Scostamento %</strong> e <strong>Gamma Puntuale</strong>.</li>
+    <li><strong>Pagina 5 — <code>Grayscale (2pt &amp; 20pt)</code>:</strong> la pagina principale per il bilanciamento del bianco! In alto hai i 2 tasti grandi <span class="btn-chip btn-primary">80% Gain</span> (alte luci) e <span class="btn-chip">25% Offset</span> (basse luci), più i tasti rapidi <code>10%..100%</code> e <span class="btn-chip">⊞ Controlli WB 2pt</span>. Al centro vedi 3 grafici sincronizzati (<em>RGB Balance %</em>, <em>Gamma Tracking</em>, <em>Grayscale DeltaE</em>) e in basso a destra la <strong>tabella numerica completa</strong> con colonne <code>Stimolo</code>, <code>Y rif</code>, <code>Y nit</code>, <code>ΔE</code>, <code>γ</code>, <code>R%</code>, <code>G%</code>, <code>B%</code>, <code>CCT</code> e <code>Duv</code>.</li>
+    <li><strong>Pagina 6 — <code>Color Gamut &amp; CMS</code>:</strong> regolazione fine dei 6 assi colore (<code>Red</code>, <code>Green</code>, <code>Blue</code>, <code>Cyan</code>, <code>Magenta</code>, <code>Yellow</code>).
+      <figure>
+        <img src="../.temp/d65-dark-cms-cie.png" alt="Pagina 6 Color Gamut & CMS">
+        <figcaption><strong>Figura 5:</strong> Pagina <em>Color Gamut &amp; CMS</em> con diagramma spettrale CIE 1931 xy, casella <code>Stimolo 75% (CMS)</code> attiva (punti di saturazione equidistanti in CIE xy) e barre errore 6 assi.</figcaption>
+      </figure>
+      <ul>
+        <li><strong>6 tasti rapidi</strong> (<code>Red 75%</code>…<code>Yellow 75%</code>): proiettano il colore al 75% di saturazione CIE xy (allo stimolo 75% se la casella è spuntata, oppure 100%).</li>
+        <li><strong>☑ Stimolo 75% (CMS):</strong> <em>lascialo attivo!</em> Fa sì che <span class="btn-chip btn-primary">▦ Leggi Serie</span> esegua lo sweep <strong>25/50/75/100% saturazione CIE xy al 75% di stimolo</strong> (codice esatto <code>191</code> Full / <code>180</code> Limited), evitando compressioni di luminanza su Giallo/Ciano/Blu dei TV QLED/LCD.</li>
+        <li><strong>☑ CIE 1976 u'v':</strong> commuta il diagramma CIE dallo standard classico <code>xy</code> allo spazio percettivamente più uniforme <code>u'v'</code>.</li>
+        <li><strong>☑ Zoom D65:</strong> ingrandisce il diagramma intorno al punto di bianco D65 (utilissimo per vedere scostamenti di pochi millesimi sui grigi).</li>
+        <li><span class="btn-chip">⊞ Controlli CMS</span> apre subito il pannello destro DDC sui controlli <code>CMS · 6 Assi</code>.</li>
+      </ul>
+    </li>
+    <li><strong>Pagina 7 — <code>Calibrazione Automatica</code>:</strong> motore a stadi in ordine di laboratorio (<strong>1 · EOTF/Ombre → 2 · WB 2pt → 3 · WB 20pt → 4 · CMS 6 Assi</strong>), con budget riservato a ogni stadio (così il 20pt non ruba mai i tentativi al CMS!).
+      <ul>
+        <li><strong>4 spunte stadio:</strong> puoi abilitare/disabilitare liberamente quali stadi eseguire (per iniziare consigliato: <code>1 + 2 + 4</code>, poi eventualmente <code>3 · WB 20pt</code> per la rifinitura finale).</li>
+        <li><strong>☐ Samsung TV Reale:</strong> abilitabile <strong>solo</strong> se hai selezionato Sonda reale + associato il TV + sbloccato la scrittura. Finché non è spuntata, gira <strong>solo sul Simulatore</strong>!</li>
+        <li><span class="btn-chip">Dry-Run (ripristina)</span> esegue tutta la calibrazione per misurare quanto migliorerebbe, ma <strong>alla fine ripristina sempre i valori originali</strong> (ottimo per testare senza rischio!).</li>
+        <li><span class="btn-chip btn-primary">⚡ Avvia Calibrazione a Stadi</span> crea un backup SHA-256 automatico prima della prima mossa, calibra stadio per stadio, esegue una <strong>verifica indipendente</strong> su patch mai visti dall'ottimizzatore e <strong>accetta le modifiche solo se il miglioramento supera il rumore della sonda</strong> (altrimenti fa rollback automatico!).</li>
+      </ul>
+    </li>
+  </ul>
+
+  <h2>Gruppo VERIFICA &amp; REPORT · Pagine 8 e 9</h2>
+  <ul>
+    <li><strong>Pagina 8 — <code>ColorChecker 24</code>:</strong> la prova della verità sui colori reali (incarnati, cielo, fogliame, colori naturali). Usa il dataset scientifico <strong>BabelColor Average adattato Bradford D50 → D65</strong> (nessun patch è marcato come grigio D65).
+      <figure>
+        <img src="../.temp/d65-dark-colorchecker.png" alt="Pagina 8 ColorChecker 24 BabelColor">
+        <figcaption><strong>Figura 6:</strong> <em>ColorChecker 24 (BabelColor · Bradford D65)</em> — ogni tassello è diviso in diagonale: triangolo alto-sinistra = colore Target ideale, triangolo basso-destra = colore Misurato sul tuo TV. Il bordo colorato (verde/giallo/rosso) mostra il ΔE; il mini badge arancio <code>CLIP</code> su <code>CC 18</code> segnala in modo trasparente che il Ciano BabelColor cade leggermente fuori dal gamut Rec.709 ed è clampato sul bordo.</figcaption>
+      </figure>
+    </li>
+    <li><strong>Pagina 9 — <code>Post-Cal &amp; Report</code>:</strong> confronto finale <strong>Prima vs Dopo</strong> e generazione del documento da archiviare o stampare.
+      <ul>
+        <li><span class="btn-chip btn-primary">Acquisisci Post-Cal (Dopo)</span> misura la Suite Completa 33 patch a calibrazione finita.</li>
+        <li><strong>☑ Sovrapponi Prima/Dopo:</strong> disegna le curve Pre-Cal (tratteggiate grigie) sotto le curve Post-Cal (colorate) per vedere subito il salto di qualità!</li>
+        <li><strong>☐ Blocca W/B Pre su Post-Cal:</strong> in SDR Relative Y, se la spunti congela <strong>entrambi</strong> il bianco <code>W_pre</code> e il nero <code>B_pre</code> della Pre-Cal per valutare Pre e Post sullo stesso identico target BT.1886; la riga sotto i pulsanti mostra sempre <code>W_pre → W_post</code> e <code>B_pre → B_post</code> (e in HDR10 anche il ginocchio Roll-Off stimato dalla curva). Il confronto Pre vs Post è calcolato rigorosamente sull'<strong>intersezione delle stesse patch valide in entrambe le sessioni</strong> (nessun fallback su dati invalidi!).</li>
+        <li><span class="btn-chip">Esporta Report HTML / PDF</span> genera un report offline autonomo (con 4 grafici vettoriali SVG, KPI Pre vs Post, tabelle con CCT + Duv e stile pronto per stampa PDF via browser) e lo apre subito!</li>
+        <li><strong>Schede in basso:</strong> <code>Confronto Grafico (4-Up)</code> e <code>Tabella Completa</code> con tutti i patch misurati.</li>
+      </ul>
+    </li>
+  </ul>
+</section>
+
+<!-- ════════════════════ CAPITOLO 6 ════════════════════ -->
+<section class="page-break">
+  <h1><span class="chap">Capitolo 06</span>Come leggere ogni grafico, colore e avviso (Flag)</h1>
+
+  <table>
+    <thead><tr><th style="width:24%">Grafico</th><th style="width:76%">Come leggerlo in 10 secondi</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><strong>Diagramma CIE 1931 xy / 1976 u'v'</strong></td>
+        <td>Il triangolo bianco solido è il gamut target (<code>Rec.709</code> in SDR, <code>BT.2020</code> in HDR10); quello tratteggiato azzurro è <code>P3-D65</code>. Ogni <strong>quadratino vuoto</strong> è il bersaglio ideale; ogni <strong>pallino colorato</strong> (verde/giallo/rosso in base al ΔE) è il punto misurato, unito al suo target da un segmento. Obiettivo: <strong>ogni pallino dentro il proprio quadratino</strong>!</td>
+      </tr>
+      <tr>
+        <td><strong>RGB Balance (%)</strong></td>
+        <td>Mostra quanto Rosso, Verde e Blu contiene ogni grigio dal 10% al 100%. La linea gialla tratteggiata è il <strong>100% perfetto</strong>, la fascia verde è la zona di eccellenza (<code>98–102%</code>). Se la linea rossa è in alto (&gt;102%) a destra (80–100%), devi <strong>abbassare <code>R-Gain</code></strong>; se è in alto a sinistra (10–30%), devi <strong>abbassare <code>R-Offset</code></strong>.</td>
+      </tr>
+      <tr>
+        <td><strong>Gamma Tracking (SDR) &amp; PQ EOTF (HDR10)</strong></td>
+        <td><strong>In SDR:</strong> linea blu = gamma misurato sul TV; linea oro tratteggiata = curva target (BT.1886 o 2.2/2.4). Se la curva blu è <em>sopra</em> la linea oro, l'immagine è più scura del target (alza Gamma / Shadow Detail); se è <em>sotto</em>, è più chiara/slavata (abbassa Gamma).<br><strong>In HDR10:</strong> grafico logaritmico nit misurati vs nit target ST.2084. La linea oro diagonale è il tracking perfetto; la linea tratteggiata arancione <code>Roll-Off</code> segna dove inizia la compressione del TV (sopra quella linea il grafico curva naturalmente verso destra).</td>
+      </tr>
+      <tr>
+        <td><strong>Barre DeltaE (2000 / ITP)</strong></td>
+        <td>Ogni barra è un patch. <strong>Verde</strong> = ottimo (≤1.5 SDR / ≤2.0 HDR), <strong>Giallo</strong> = buono (≤3.0 / ≤4.0), <strong>Rosso</strong> = da correggere, <strong>Grigio spento</strong> = patch in regione <code>HDR Roll-Off</code> (escluso dalle medie ΔE calibrabili!). Se ci sono patch flaggati/roll-off, l'intestazione mostra <code>(N/M validi)</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>CMS 6 Assi</strong></td>
+        <td>Mostra le barre di errore ΔE raggruppate per i 6 assi <code>R · G · B · C · M · Y</code>: identifica subito quale asse nel menu CMS del TV ha l'errore più alto.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>Significato degli avvisi (Flag) nelle tabelle</h2>
+  <ul>
+    <li><code>[Bassa luce / XYZ incerto]</code> — Il patch è sotto la <em>Soglia bassa</em> (es. 0% nero sotto 0.1 nit con Spyder5): la misura è rumorosa e viene <strong>esclusa automaticamente</strong> dalle medie ΔE.</li>
+    <li><code>[Oltre soglia · saturazione possibile]</code> — Il patch supera la <em>Soglia alta</em> (es. &gt;200 nit con Spyder5): alza <em>Soglia alta</em> solo se usi una sonda certificata ad alta luminanza (es. i1Display Pro).</li>
+    <li><code>[Instabile]</code> — Le repliche sul patch hanno oscillato troppo (es. dimming FALD non fermo, luce ambiente o vibrazione sonda). D65Cal esegue automaticamente fino a <strong>2 retry</strong> con assestamento extra; se resta instabile, in <strong>AutoCal si ferma con rollback</strong>, mentre nelle serie di misura ti chiede se <em>Riprovare</em>, <em>Interrompere</em> o <em>Saltare</em> (escluso dalle medie).</li>
+    <li><code>[Gamut clip]</code> — In SDR Rec.709, il cartoncino fisico <code>CC 18 Cyan</code> del ColorChecker cade leggermente fuori dal triangolo Rec.709 (<code>R &lt; 0</code>) e viene clampato sul bordo Rec.709 (il ΔE è coerente con il codice effettivo inviato, ma il clip è dichiarato chiaramente).</li>
+    <li><code>[Roll-Off]</code> — In HDR10, lo stimolo supera il ginocchio <code>Roll-Off (nit)</code> impostato in <em>Targets</em>: è una misura informativa del tone mapping, esclusa dal ΔE della regione PQ lineare.</li>
+  </ul>
+</section>
+
+<!-- ════════════════════ CAPITOLO 7 & 8 ════════════════════ -->
+<section class="page-break">
+  <h1><span class="chap">Capitolo 07</span>Tutorial Passo-Passo: Calibrazione SDR Completa (Rec.709 / BT.1886)</h1>
+  <p>Segui questi <strong>9 passi in ordine</strong> per portare il tuo TV (es. Samsung QE65Q90T) a una calibrazione cinematografica di riferimento in circa 25–35 minuti.</p>
+
+  <ol class="step-list">
+    <li><span class="step-num">1</span><strong>Prepara PC e TV:</strong> Windows con <strong>Usa HDR = OFF</strong>, profilo colore/VCGT azzerati in <code>colorcpl</code>, Luce Notturna OFF, 4K 60 Hz RGB Full 8-bit. Sul TV: <em>Modalità Film</em>, <em>Warm2</em>, <em>Ottimizzazione contrasto = Off</em>, <em>Nitidezza = 0</em>, <em>Digital Clean View = Off</em>, <em>BT.1886</em>, <em>Segnale di ingresso Plus = ON</em>. Scalda il TV 20 minuti e posiziona la sonda al centro.</li>
+    <li><span class="step-num">2</span><strong>Configura Sonda e Controlla il Segnale:</strong> avvia <code>D65Cal.exe</code>. Verifica in alto a sinistra <code>SDR · Rec.709 / BT.1886</code>. Apri <span class="btn-chip">● Meter</span> → seleziona <em>Sonda ArgyllCMS + Pattern HDMI</em> → clicca <span class="btn-chip">Find Meter</span> → scegli il tuo <code>.ccss</code> (se disponibile). Poi apri <span class="btn-chip">● Source</span> (oppure clicca <code>Segnale 4:4:4 &amp; Clipping</code> a sinistra) → verifica i <strong>6 semafori</strong> del <strong>Signal Integrity Check</strong>: <strong>RGB 4:4:4</strong>, <strong>SDR</strong>, <strong>Luce Notturna Spenta</strong>, <strong>LUT 1:1</strong> e <strong>ICC senza VCGT/MHC2</strong> devono essere verdi (opzionale: clicca <span class="btn-chip">Test 4:4:4 (1px)</span> e <span class="btn-chip">Test Clipping</span> per una conferma visiva in 10 secondi).</li>
+    <li><span class="step-num">3</span><strong>Associa il Samsung Q90T e fai il Backup Integrale (OBBLIGATORIO!):</strong> apri <span class="btn-chip">● Display</span> → inserisci l'IP del TV → clicca <span class="btn-chip btn-primary">Associa e Leggi</span> (conferma SHA-256 + popup sul TV). Controlla l'Audit in basso (correggi eventuali avvisi gialli). Poi clicca <span class="btn-chip btn-primary">Crea Backup Completo (SHA-256)</span> e attendi la conferma dei 60 valori WB20 + 18 CMS salvati.</li>
+    <li><span class="step-num">4</span><strong>Misura Pre-Calibration (fotografia iniziale):</strong> vai su Pagina 1 (<code>Pre-Calibration</code>) e premi <span class="btn-chip btn-primary">▦ Leggi Serie</span> nella barra in basso. Al termine annota i KPI (es. <em>ΔE Medio Prima</em>). In automatico D65Cal ancora <code>Relative Y</code> al bianco e nero reali del tuo TV.</li>
+    <li><span class="step-num">5</span><strong>Regola la Luminosità pannello (<code>Backlight</code>):</strong> vai su Pagina 4 (<code>Luminance &amp; Black Level</code>), premi <code>Bianco 100%</code>, poi <span class="btn-chip">⟳ Continua</span> (<kbd>C</kbd>). Regola <code>Backlight</code> sul telecomando (o via <span class="btn-chip">⊞ DDC</span> se hai sbloccato la scrittura) fino a leggere <strong>100–120 nit</strong> (stanza buia) o <strong>140–160 nit</strong> (stanza con luce). Premi <kbd>Esc</kbd> per fermare, poi apri <span class="btn-chip">⚙ Targets</span> e premi <span class="btn-chip">Misura W/B</span> per fissare il nuovo ancoraggio <code>Relative Y</code>.</li>
+    <li><span class="step-num">6</span><strong>Bilanciamento del Bianco 2 Punti (e Gamma):</strong> vai su Pagina 5 (<code>Grayscale</code>).
+      <br>• <em>Manuale guidato:</em> premi <span class="btn-chip btn-primary">80% Gain</span> → <span class="btn-chip">⟳ Continua</span> → porta le 3 barre <code>R/G/B</code> nella fascia verde centrale (100% ±1%) usando <code>R-Gain</code> e <code>B-Gain</code> (tocca <code>G-Gain</code> il meno possibile). Poi premi <span class="btn-chip">25% Offset</span> e ripeti con <code>R-Offset</code> e <code>B-Offset</code>. Ripeti un secondo giro 80% → 25% finché entrambi hanno <code>ΔE &lt; 1.0</code>.
+      <br>• <em>Automatico su Samsung sbloccato:</em> in <code>Display</code> premi <span class="btn-chip btn-warn">Sblocca Scrittura</span> + <span class="btn-chip">Test ±1 Backlight</span>, vai su Pagina 7 (<code>Calibrazione Automatica</code>), spunta <code>1 · EOTF/Ombre</code>, <code>2 · WB 2pt</code>, <code>4 · CMS 6 Assi</code> e <code>Samsung TV Reale</code>, fai un <span class="btn-chip">Dry-Run</span> di prova e poi <span class="btn-chip btn-primary">⚡ Avvia Calibrazione a Stadi</span>!</li>
+    <li><span class="step-num">7</span><strong>Regolazione CMS 6 Assi (al 75% stimolo):</strong> vai su Pagina 6 (<code>Color Gamut &amp; CMS</code>), lascia spuntato <code>☑ Stimolo 75% (CMS)</code> e premi <span class="btn-chip btn-primary">▦ Leggi Serie</span>. Se un asse (es. Rosso o Magenta) ha <code>ΔE &gt; 2.0</code>, premi il suo tasto rapido (es. <code>Red 75%</code>), avvia <span class="btn-chip">⟳ Continua</span> e rifinisci i 3 cursori CMS di quell'asse (su Samsung: imposta <em>Spazio colore = Personalizzata</em>).</li>
+    <li><span class="step-num">8</span><strong>Verifica ColorChecker 24 BabelColor:</strong> vai su Pagina 8 (<code>ColorChecker 24</code>) e premi <span class="btn-chip btn-primary">▦ Leggi Serie</span>. Obiettivo: quasi tutti i 24 bordi <strong>verdi</strong> (<code>Avg ΔE &lt; 1.5</code>, incarnati CC 1 e CC 2 <code>&lt; 1.5</code>).</li>
+    <li><span class="step-num">9</span><strong>Post-Calibration &amp; Report finale:</strong> vai su Pagina 9 (<code>Post-Cal &amp; Report</code>), premi <span class="btn-chip btn-primary">Acquisisci Post-Cal (Dopo)</span>, controlla la riduzione dell'errore e il grafico sovrapposto Prima/Dopo, poi premi <span class="btn-chip">Esporta Report HTML / PDF</span> per archiviare il risultato (e ricordati di premere <span class="btn-chip">Blocca Scrittura</span> in <em>Display</em>!).</li>
+  </ol>
+
+  <h1><span class="chap">Capitolo 08</span>Tutorial Rapido: Calibrazione HDR10 (ST.2084 / BT.2020)</h1>
+  <p>La calibrazione HDR10 segue la stessa logica di SDR, ma con <strong>4 regole specifiche fondamentali</strong>:</p>
+  <ol>
+    <li><strong>Attiva HDR10 a 10 bpc veri in Windows:</strong> attiva <em>Usa HDR</em> in Windows e verifica in <em>Source → Signal Integrity Check</em> che compaia <span class="pill-ok">✓ HDR ON · 10 bpc</span> (se sei su HDMI 2.0 come RX 580 e vedi <code>8 bpc</code>, imposta <strong>30 Hz o 24 Hz</strong> in Windows oppure <code>YCbCr 4:2:2 10 bpc</code> nel pannello GPU).</li>
+    <li><strong>Seleziona HDR10 in D65Cal:</strong> nel menu in alto a sinistra scegli <code>HDR10 · ST.2084 / BT.2020</code>. In HDR10 la curva PQ è <strong>sempre Absolute Y</strong> (non si usa Relative Y) e l'errore è espresso in <strong>ΔE ITP</strong> (soglia ottima <code>≤ 2.0</code>, buona <code>≤ 4.0</code>).</li>
+    <li><strong>Imposta Bianco Diffuso e Roll-Off in <code>Targets</code>:</strong>
+      • Con <strong>Spyder5:</strong> lascia <code>100 nit · 50.8% PQ</code> e <code>Soglia alta = 200 nit</code> (la Spyder5 lavora pulita sotto i 200 nit; i nodi sopra non vengono forzati).
+      • Con <strong>i1Display Pro / spettrometro:</strong> scegli <code>203 nit · 58.0% PQ (ITU-R BT.2408)</code>, alza <code>Soglia alta = 1500</code> e imposta <code>Roll-Off (nit)</code> al ginocchio lineare del tuo TV (es. <code>600–800 nit</code> su Q90T).</li>
+    <li><strong>Non forzare mai i livelli oltre il Roll-Off:</strong> sopra il ginocchio del pannello il TV comprime volontariamente le alte luci per non tagliare i dettagli dei film HDR. D65Cal separa automaticamente questi patch (barre grigie <code>[Roll-Off]</code>) e inserisce pause di raffreddamento nere automatiche tra le repliche luminose (&gt;250 nit) per proteggere il pannello e stabilizzare l'ABL/FALD.</li>
+  </ol>
+</section>
+
+<!-- ════════════════════ CAPITOLO 9 & 10 ════════════════════ -->
+<section class="page-break">
+  <h1><span class="chap">Capitolo 09</span>Sicurezza, Backup Integrale SHA-256 e File salvati</h1>
+  <div class="two-col">
+    <div class="mini-card">
+      <h3>Protezioni hardware integrate</h3>
+      <ul>
+        <li><strong>Whitelist rigorosa:</strong> D65Cal ammette <em>solo</em> comandi immagine documentati; blocca a livello di codice <code>factoryReset</code>, <code>powerControl</code>, rete o menu di servizio.</li>
+        <li><strong>Verifica contesto continua:</strong> se durante una lettura o scrittura cambia ingresso HDMI, modalità immagine o curva gamma, D65Cal blocca immediatamente l'operazione.</li>
+        <li><strong>Readback su ogni scrittura:</strong> ogni valore scritto sul TV viene riletto e confrontato subito.</li>
+        <li><strong>Backup 20 punti senza modifiche RGB:</strong> sfoglia solo la tendina selettore (<code>WB20P.Interval</code> / <code>colorSpace.Color</code>) e la riporta sempre al valore iniziale nel blocco <code>finally</code>.</li>
+      </ul>
+    </div>
+    <div class="mini-card">
+      <h3>Dove D65Cal salva tutti i file</h3>
+      <ul>
+        <li><code>sessioni\MISURA-...</code> (o <code>SIM-...</code>): ogni serie salva <code>report.html</code>, <code>risultati.csv</code> (con <code>CCT</code>, <code>Duv</code>, <code>roll_off</code>, <code>valido</code>), <code>campioni.csv</code> (tutte le repliche grezze), <code>condizioni.json</code>, <code>registro.txt</code> e <code>backup.json</code>.</li>
+        <li><code>sessioni\TV-BACKUP-...\tv-backup-full.json</code>: backup integrale SHA-256 del Samsung TV (base + 60 valori WB20 + 18 CMS).</li>
+        <li><code>letture\*.txt</code>: estratti testuali leggibili di ogni lettura effettuata sul TV Samsung.</li>
+        <li><code>config-local.json</code>: ricorda solo l'ultimo IP LAN del TV sul tuo PC (escluso da Git).</li>
+      </ul>
+    </div>
+  </div>
+  <div class="box tip">
+    <div class="box-title">Come fare un ripristino completo d'emergenza sul Samsung TV</div>
+    1) Associa il TV su <em>Display</em> (stesso ingresso HDMI e stessa modalità immagine del backup) → 2) Clicca <span class="btn-chip btn-warn">Sblocca Scrittura</span> → 3) Vai su Pagina 0 (<code>Q90T · Backup &amp; 20pt</code>) e clicca <span class="btn-chip btn-danger">Ripristina da File Backup…</span> → scegli il tuo file <code>tv-backup-full.json</code>. D65Cal controlla l'integrità SHA-256 e riscrive/verifica uno per uno solo i valori cambiati (inclusi tutti i 60 canali WB20 e i 18 canali CMS).
+  </div>
+
+  <h1><span class="chap">Capitolo 10</span>Risoluzione Problemi, Validazione Numerica &amp; Glossario</h1>
+
+  <h2>10.1 Problemi comuni e soluzione rapida</h2>
+  <table>
+    <thead><tr><th style="width:30%">Problema / Messaggio</th><th style="width:32%">Causa più probabile</th><th style="width:38%">Soluzione in 10 secondi</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><code>HDR attivo ma uscita HDMI a 8 bpc</code></td>
+        <td>Banda HDMI 2.0 (18 Gbps) satura a 4K 60 Hz 4:4:4 (es. AMD RX 580).</td>
+        <td>Imposta Windows a <strong>30 Hz o 24 Hz</strong> (RGB 4:4:4 10 bpc) oppure nel pannello GPU metti <strong>YCbCr 4:2:2 · 10 bpc</strong>.</td>
+      </tr>
+      <tr>
+        <td>Windows non mostra "Usa HDR" e Signal Check dice <code>YCbCr 4:2:0</code></td>
+        <td>Sul TV Samsung è spento <code>Segnale di ingresso Plus</code> (o cavo HDMI vecchio).</td>
+        <td>Sul TV: <em>Impostazioni → Generali → Gestione dispositivi esterni → Segnale di ingresso Plus</em> → ON sulla porta HDMI del PC.</td>
+      </tr>
+      <tr>
+        <td>Signal Check rosso: <code>LUT GPU NON LINEARE</code> / <code>Profilo ICC</code></td>
+        <td>È attivo un profilo <code>CalibratedDisplayProfile</code> di Windows, DisplayCAL o Luce Notturna.</td>
+        <td><kbd>Win</kbd>+<kbd>R</kbd> → <code>colorcpl</code> → disattiva <em>"Usa calibrazione schermo di Windows"</em> e rimuovi profili custom; spegni Luce Notturna.</td>
+      </tr>
+      <tr>
+        <td>Spyder5 non rilevata o errore OEM</td>
+        <td>Driver USB Argyll non installato o <code>spyd4cal.bin</code> assente.</td>
+        <td>Verifica che <code>spyd4cal.bin</code> sia in <code>%APPDATA%\ArgyllCMS\</code> (controlla stato OEM verde nel pannello <em>Meter</em>) e collega la sonda direttamente al PC.</td>
+      </tr>
+      <tr>
+        <td><code>ΔE2000</code> altissimo su tutta la scala grigi SDR pur con RGB a 100%</td>
+        <td>Hai disattivato <code>SDR Relative Y</code> e il backlight del TV non è esattamente 100.0 nit.</td>
+        <td>In <em>Targets</em> attiva <strong>☑ SDR Relative Y</strong> e premi <span class="btn-chip">Misura W/B</span> (o esegui la serie Scala Grigi).</td>
+      </tr>
+      <tr>
+        <td>Samsung TV non si associa su porta 1516</td>
+        <td>IP cambiato, TV spento, PC su subnet diversa o popup non accettato sul TV.</td>
+        <td>Controlla IP nel menu rete del TV, premi <span class="btn-chip">Verifica</span>, poi <span class="btn-chip btn-primary">Associa e Leggi</span> e premi <strong>Consenti</strong> col telecomando entro 30s.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>10.2 Validazione Numerica Indipendente (<code>colour-science 0.4.7</code>)</h2>
+  <p>Tutti i calcoli colorimetrici e i generatori di target di D65Cal 0.5.1 sono verificati numericamente senza codice condiviso tramite lo script riproducibile <code>validation/verify_metrology.py</code> (dipendenze bloccate in <code>validation/requirements.txt</code>) contro la libreria scientifica <strong>colour-science 0.4.7</strong> (<strong>12/12 suite PASS</strong> — validazione numerica indipendente, distinta da una certificazione formale di laboratorio accreditato):</p>
+  <table>
+    <thead><tr><th>Verifica Indipendente</th><th>Campioni</th><th>Scarto Massimo Misurato</th><th>Esito</th></tr></thead>
+    <tbody>
+      <tr><td>RGB → XYZ (Rec.709 / P3-D65 / BT.2020) · XYZ → CIE L*a*b*</td><td>10.000</td><td><code>9.74e-11</code> (XYZ) · <code>3.21e-08</code> (Lab)</td><td><span class="pill-ok">PASS</span></td></tr>
+      <tr><td>CIEDE2000 (2.000 coppie casuali + 34 ufficiali Sharma 2005)</td><td>2.034</td><td><code>9.76e-10</code> (rand) · <code>0.000049</code> (Sharma)</td><td><span class="pill-ok">PASS</span></td></tr>
+      <tr><td>SMPTE ST.2084 PQ (tutti i 1.024 codici 10-bit, diretta + inversa)</td><td>1.024</td><td><code>0.00e+00 nit</code> · inv <code>0.00e+00</code></td><td><span class="pill-ok">PASS</span></td></tr>
+      <tr><td>SDR EOTF (BT.1886 / γ 2.2 / γ 2.4 · tutti i 256 codici 8-bit)</td><td>768</td><td><code>2.84e-14 nit</code></td><td><span class="pill-ok">PASS</span></td></tr>
+      <tr><td>ITU-R BT.2100 ICtCp &amp; BT.2124 ΔE ITP (0.01–4000 nit)</td><td>1.000</td><td><code>1.44e-10</code> (ICtCp) · <code>3.28e-08</code> (ITP)</td><td><span class="pill-ok">PASS</span></td></tr>
+      <tr><td>Ohno (2013) CCT &amp; Duv (CIE 1960 UCS · 2000–20000 K)</td><td>200</td><td><code>0.41 K</code> (4–10kK) · <code>0.000000 Duv</code></td><td><span class="pill-ok">PASS</span></td></tr>
+      <tr><td>BabelColor 24 (Bradford D50→D65 · SDR &amp; HDR) + Saturazioni CIE xy (distanza + tinta)</td><td>144</td><td><code>ΔE 0.0000</code> (CC24) · <code>r ±0.87% · ⊥ 0.0010 (1.33°)</code></td><td><span class="pill-ok">PASS</span></td></tr>
+    </tbody>
+  </table>
+
+  <h2>10.3 Mini-Glossario “For Dummies”</h2>
+  <p style="font-size:8.6pt;line-height:1.48;">
+    <strong>ABL / FALD:</strong> meccanismi con cui OLED (ABL) o LCD a zone LED (FALD) regolano la luminosità al variare della dimensione della finestra bianca. ·
+    <strong>APL:</strong> luminosità media dell'intero fotogramma (%). ·
+    <strong>bpc:</strong> bit per singolo canale colore (<code>8 bpc</code> = 256 livelli SDR; <code>10 bpc</code> = 1.024 livelli HDR10). ·
+    <strong>BT.1886:</strong> curva EOTF di riferimento per TV SDR (gamma ~2.4 adattata al nero reale). ·
+    <strong>BT.2408:</strong> raccomandazione ITU che fissa il bianco diffuso HDR10 a <code>203 nit</code> (58% PQ). ·
+    <strong>CCSS:</strong> file spettrale usato da ArgyllCMS per rendere preciso un colorimetro sul tuo specifico tipo di pannello. ·
+    <strong>CMS (Color Management System):</strong> menu del TV per regolare tinta, saturazione e luminanza di Rosso, Verde, Blu, Ciano, Magenta e Giallo. ·
+    <strong>DDC:</strong> controllo diretto via rete/cavo dei menu del TV dal software. ·
+    <strong>Duv:</strong> scostamento verde (+) o magenta (−) dal locus planckiano (su D65 vale <code>+0.0032</code>). ·
+    <strong>Gain / Offset:</strong> i 2 punti del Bilanciamento del Bianco — <em>Gain</em> agisce sulle alte luci (70–100%), <em>Offset</em> sulle basse luci (10–35%). ·
+    <strong>ICC / VCGT:</strong> profili colore e tabelle gamma software di Windows — devono essere spenti quando calibri i controlli hardware di un TV! ·
+    <strong>PQ (ST.2084):</strong> curva di luminanza assoluta dello standard HDR10 (0–10.000 nit). ·
+    <strong>Relative Y / Absolute Y:</strong> in Relative Y i target SDR si adattano al bianco/nero realmente misurati sul TV; in Absolute Y restano bloccati ai nit nominali (sempre obbligatorio in HDR10). ·
+    <strong>Roll-Off:</strong> curva morbida con cui il TV comprime le alte luci HDR oltre il proprio picco fisico. ·
+    <strong>SHA-256:</strong> impronta digitale crittografica che garantisce che un file di backup non sia stato modificato o corrotto.
+  </p>
+
+  <div class="footer-note">
+    <strong>D65Cal 0.5.1</strong> — Copyright © 2026 <strong>tommaso82</strong> · Software libero rilasciato sotto licenza <strong>GNU GPL-3.0</strong> · https://github.com/tommaso82/d65cal
+  </div>
+</section>
+
+</body>
+</html>

@@ -208,28 +208,29 @@ namespace D65Cal {
             for (int i = 0; i < 256; i++) nightB[i] = (ushort)(idB[i] * 0.72);
             Assert(!SignalAudit.AnalyzeRamp(idR, idG, nightB, out dev) && dev > 10000, "Rilevamento Luce Notturna / VCGT non lineare");
 
-            var cleanSdr = new SignalAuditResult { ColorEncoding = 0, BitsPerChannel = 8, HdrEnabled = false, GammaRampReadable = true, GammaRampLinear = true, IccProfile = "sRGB Color Space Profile.icm" };
+            var cleanIccInfo = new IccInspection { FileReadable = true, ValidHeader = true };
+            var cleanSdr = new SignalAuditResult { ColorEncoding = 0, BitsPerChannel = 8, HdrEnabled = false, GammaRampReadable = true, GammaRampLinear = true, IccQuerySucceeded = true, IccProfile = "sRGB Color Space Profile.icm", IccInfo = cleanIccInfo, NightLightKnown = true, NightLightEnabled = false };
             SignalAudit.Evaluate(cleanSdr, false);
             Assert(cleanSdr.AllOk && cleanSdr.IsRgb444, "Audit SDR RGB 4:4:4 pulito = AllOk");
 
-            var bad420 = new SignalAuditResult { ColorEncoding = 3, BitsPerChannel = 8, HdrEnabled = false, GammaRampReadable = true, GammaRampLinear = true };
+            var bad420 = new SignalAuditResult { ColorEncoding = 3, BitsPerChannel = 8, HdrEnabled = false, GammaRampReadable = true, GammaRampLinear = true, IccQuerySucceeded = true, NightLightKnown = true, NightLightEnabled = false };
             SignalAudit.Evaluate(bad420, false);
             Assert(bad420.HasFail && bad420.Items[0].Severity == "fail", "Audit YCbCr 4:2:0 segnalato fail");
 
-            var hdr8bpc = new SignalAuditResult { ColorEncoding = 1, BitsPerChannel = 8, HdrSupported = true, HdrEnabled = true, GammaRampReadable = true, GammaRampLinear = true };
+            var hdr8bpc = new SignalAuditResult { ColorEncoding = 1, BitsPerChannel = 8, HdrSupported = true, HdrEnabled = true, GammaRampReadable = true, GammaRampLinear = true, IccQuerySucceeded = true, NightLightKnown = true, NightLightEnabled = false };
             SignalAudit.Evaluate(hdr8bpc, true);
             Assert(hdr8bpc.HasFail && hdr8bpc.Items[1].Detail.Contains("HDMI 2.0"), "Audit HDR attivo ma 8 bpc spiega limite HDMI 2.0");
 
-            var hdr10ok = new SignalAuditResult { ColorEncoding = 0, BitsPerChannel = 10, HdrSupported = true, HdrEnabled = true, GammaRampReadable = true, GammaRampLinear = true };
+            var hdr10ok = new SignalAuditResult { ColorEncoding = 0, BitsPerChannel = 10, HdrSupported = true, HdrEnabled = true, GammaRampReadable = true, GammaRampLinear = true, IccQuerySucceeded = true, NightLightKnown = true, NightLightEnabled = false };
             SignalAudit.Evaluate(hdr10ok, true);
             Assert(hdr10ok.AllOk, "Audit HDR10 RGB 4:4:4 10 bpc = AllOk");
 
-            var customIcc = new SignalAuditResult { ColorEncoding = 0, BitsPerChannel = 8, GammaRampReadable = true, GammaRampLinear = false, GammaRampMaxDeviation = 2400, IccProfile = @"C:\Windows\System32\spool\drivers\color\MyDisplayCAL.icm" };
+            var customIcc = new SignalAuditResult { ColorEncoding = 0, BitsPerChannel = 8, GammaRampReadable = true, GammaRampLinear = false, GammaRampMaxDeviation = 2400, IccQuerySucceeded = true, IccProfile = @"C:\Windows\System32\spool\drivers\color\MyDisplayCAL.icm", IccInfo = cleanIccInfo, NightLightKnown = true, NightLightEnabled = false };
             SignalAudit.Evaluate(customIcc, false);
             Assert(customIcc.HasFail && customIcc.Items.Any(x => x.Check == "Profilo ICC" && x.Severity == "warn"), "Audit rileva VCGT fail + profilo ICC custom warn");
 
             var liveAudit = SignalAudit.Inspect("", false);
-            Assert(liveAudit.Width > 0 && liveAudit.Items.Count == 5, "Live Windows SignalAudit.Inspect eseguito");
+            Assert(liveAudit.Width > 0 && liveAudit.Items.Count == 6, "Live Windows SignalAudit.Inspect eseguito (6 controlli)");
         }
 
         static void SamsungReadWriteTests() {
@@ -406,6 +407,129 @@ namespace D65Cal {
             Assert(draws == 4 && pauses == 2, "nessuna pausa per grigio ordinario");
         }
 
+        sealed class CountingFlakyMeter : IMeter {
+            public int TotalReads;
+            public int UnstableCallsRemaining;
+            public V ConstantXyz = Science.D65 * 50.0;
+            int flip;
+            public V Read(Patch p, CancellationToken stop) {
+                TotalReads++;
+                if (UnstableCallsRemaining > 0) {
+                    UnstableCallsRemaining--;
+                    flip++;
+                    // Alternate huge +/- 15% luminance swings so Sigma > 2% Y and Flag == "Instabile"
+                    double mult = (flip % 2 == 0) ? 1.18 : 0.82;
+                    return p.Target * mult;
+                }
+                return p.Target.Y > 0.0001 ? p.Target : (Science.D65 * 0.012);
+            }
+            public void Dispose() { }
+        }
+
+        static byte[] MakeSyntheticIcc(params string[] tags) {
+            int n = tags.Length;
+            byte[] b = new byte[132 + n * 12];
+            b[36] = (byte)'a'; b[37] = (byte)'c'; b[38] = (byte)'s'; b[39] = (byte)'p';
+            b[128] = (byte)((n >> 24) & 0xFF);
+            b[129] = (byte)((n >> 16) & 0xFF);
+            b[130] = (byte)((n >> 8) & 0xFF);
+            b[131] = (byte)(n & 0xFF);
+            for (int i = 0; i < n; i++) {
+                int off = 132 + i * 12;
+                for (int k = 0; k < 4; k++) b[off + k] = (byte)tags[i][k];
+            }
+            return b;
+        }
+
+        static void Hardening051Tests() {
+            var sdr = new Setup { Hdr = false, White = 100.0, Black = 0.01, RelativeSdr = false, Repeat = 3, DarkRepeat = 5, DarkThreshold = 5.0 };
+
+            // 1) Zero fallback on invalid-only readings
+            var p80 = Patterns.Gray(sdr, 80);
+            var badR = new Reading(sdr, p80, new[] { Science.D65 * 0.01, Science.D65 * 0.01 }, "Prima");
+            Assert(!badR.IsStatisticValid, "reading sotto soglia non valido");
+            var emptySummary = Metrics.Summarize(new[] { badR });
+            Assert(!emptySummary.HasData && emptySummary.ValidCount == 0 && double.IsNaN(emptySummary.Avg), "zero fallback su letture invalide");
+
+            // 2) Strict paired Pre/Post intersection prevents fake improvement when a bad patch is dropped in Post
+            var p50 = Patterns.Gray(sdr, 50);
+            var preA = new Reading(sdr, p80, new[] { p80.Target * 1.06, p80.Target * 1.06 }, "Prima");
+            var preB = new Reading(sdr, p50, new[] { p50.Target * 1.25, p50.Target * 1.25 }, "Prima");
+            var postA = new Reading(sdr, p80, new[] { p80.Target * 1.06, p80.Target * 1.06 }, "Dopo");
+            var postBInvalid = new Reading(sdr, p50, new[] { Science.D65 * 0.02, Science.D65 * 0.02 }, "Dopo");
+            Assert(preA.IsStatisticValid && preB.IsStatisticValid && postA.IsStatisticValid && !postBInvalid.IsStatisticValid, "setup intersezione Pre/Post");
+            var cmp = Metrics.ComparePaired(new[] { preA, preB }, new[] { postA, postBInvalid });
+            Assert(cmp.CommonValidCount == 1 && Math.Abs(cmp.PreAvg - cmp.PostAvg) < 1e-6 && Math.Abs(cmp.ImprovementPct) < 1e-6, "intersezione Pre/Post senza finto miglioramento");
+
+            // 3) ColorChecker CC 18 Cyan gamut clipping disclosure in Rec.709 vs BT.2020
+            var cc18Sdr = Patterns.ColorCheckerPatch(sdr, 17, 100.0);
+            var cc01Sdr = Patterns.ColorCheckerPatch(sdr, 0, 100.0);
+            var hdr = new Setup { Hdr = true, HdrDiffuseWhite = 203.0, Ceiling = 2000.0 };
+            var cc18Hdr = Patterns.ColorCheckerPatch(hdr, 17, 203.0);
+            Assert(cc18Sdr.OutOfGamutClipped && !cc01Sdr.OutOfGamutClipped && !cc18Hdr.OutOfGamutClipped, "flag GamutClipped su CC 18 Rec.709");
+
+            // 4) Advisory HDR Roll-Off estimator
+            var hdrRows = new List<Reading>();
+            foreach (double nits in new[] { 100.0, 200.0, 350.0, 500.0, 750.0, 1000.0 }) {
+                var gp = Patterns.Gray(hdr, nits);
+                double meas = nits <= 400.0 ? nits : (400.0 + (nits - 400.0) * 0.45);
+                hdrRows.Add(new Reading(hdr, gp, new[] { Science.D65 * meas, Science.D65 * meas }, "HDR"));
+            }
+            double estKnee = Metrics.EstimateHdrRollOff(hdrRows);
+            Assert(!double.IsNaN(estKnee) && estKnee >= 350.0 && estKnee <= 600.0, "stima ginocchio Roll-Off HDR");
+
+            // 5) Binary ICC tag parser (vcgt / MHC2 / cicp) & failure handling (never fake OK!)
+            var iccMhc2 = SignalAudit.ParseIccBytes(MakeSyntheticIcc("desc", "MHC2", "cicp"));
+            Assert(iccMhc2.ValidHeader && iccMhc2.HasMhc2 && iccMhc2.HasCicp && !iccMhc2.HasVcgt, "parser binario ICC MHC2/cicp");
+            var iccVcgt = SignalAudit.ParseIccBytes(MakeSyntheticIcc("desc", "vcgt"));
+            Assert(iccVcgt.ValidHeader && iccVcgt.HasVcgt && !iccVcgt.HasMhc2, "parser binario ICC vcgt");
+            var iccClean = SignalAudit.ParseIccBytes(MakeSyntheticIcc("desc", "rXYZ", "gXYZ", "bXYZ"));
+            Assert(iccClean.ValidHeader && !iccClean.HasVcgt && !iccClean.HasMhc2, "parser binario ICC pulito");
+
+            var auditFailMhc2 = new SignalAuditResult { ColorEncoding = 0, BitsPerChannel = 10, HdrEnabled = true, IccQuerySucceeded = true, IccProfile = "win11_hdr.icm", IccInfo = iccMhc2, NightLightKnown = true, NightLightEnabled = false };
+            SignalAudit.Evaluate(auditFailMhc2, true);
+            Assert(auditFailMhc2.HasFail && auditFailMhc2.Items.Any(i => i.Check == "Profilo ICC" && i.Severity == "fail"), "ICC MHC2 marcato fail");
+
+            var auditNoIccQuery = new SignalAuditResult { ColorEncoding = 0, BitsPerChannel = 8, HdrEnabled = false, GammaRampReadable = true, GammaRampLinear = true, IccQuerySucceeded = false, NightLightKnown = true, NightLightEnabled = false };
+            SignalAudit.Evaluate(auditNoIccQuery, false);
+            Assert(auditNoIccQuery.Items.Any(i => i.Check == "Profilo ICC" && i.Severity == "warn"), "query ICC fallita non è mai OK");
+
+            // 6) Windows Night Light CloudStore binary parser (real Win10/11 OFF & ON payloads) + drift detection
+            byte[] nlOff = { 0x43, 0x42, 0x01, 0x00, 0x0A, 0x02, 0x01, 0x00, 0x2A, 0x06, 0xA8, 0xEF, 0xD7, 0xD8, 0x06, 0x2A, 0x2B, 0x0E, 0x13, 0x43, 0x42, 0x01, 0x00, 0xD0, 0x0A, 0x02, 0xC6 };
+            byte[] nlOn  = { 0x43, 0x42, 0x01, 0x00, 0x0A, 0x02, 0x01, 0x00, 0x2A, 0x06, 0xA8, 0xEF, 0xD7, 0xD8, 0x06, 0x2A, 0x2B, 0x0E, 0x15, 0x43, 0x42, 0x01, 0x00, 0x10, 0x00, 0xD0, 0x0A };
+            Assert(SignalAudit.ParseNightLightBytes(nlOff) == false, "parser Night Light OFF");
+            Assert(SignalAudit.ParseNightLightBytes(nlOn) == true, "parser Night Light ON");
+            Assert(SignalAudit.ParseNightLightBytes(new byte[] { 1, 2, 3 }) == null, "parser Night Light troncato");
+
+            var baseAud = new SignalAuditResult { Width = 3840, Height = 2160, RefreshHz = 30, ColorEncoding = 0, BitsPerChannel = 10, HdrEnabled = true, NightLightKnown = true, NightLightEnabled = false };
+            var drifted = new SignalAuditResult { Width = 3840, Height = 2160, RefreshHz = 30, ColorEncoding = 0, BitsPerChannel = 10, HdrEnabled = true, NightLightKnown = true, NightLightEnabled = true };
+            Assert(!string.IsNullOrEmpty(SignalAudit.DetectDrift(baseAud, drifted)), "rilevamento drift Luce Notturna in corsa");
+
+            // 7) Low Light Handler (3 bright / 5 dark), AnchorSdr multi-read (3W + 5B), and Instability Auto-Retry + Abort
+            var cm = new CountingFlakyMeter();
+            var eng = new Engine { C = sdr.Clone(), Meter = cm, Record = (ph, rd) => { } };
+            eng.Sample(Patterns.Gray(eng.C, 80), "Bright");
+            Assert(cm.TotalReads == 3, "LLH chiaro = 3 repliche");
+            eng.Sample(Patterns.Gray(eng.C, 10), "Dark");
+            Assert(cm.TotalReads == 3 + 5, "LLH scuro (<5 nit) = 5 repliche");
+
+            cm.TotalReads = 0;
+            eng.C.RelativeSdr = true;
+            eng.AnchorSdr(true);
+            Assert(cm.TotalReads == 3 + 5, "AnchorSdr media 3x Bianco + 5x Nero");
+
+            // Auto-retry recovers a transient unstable burst
+            cm.TotalReads = 0;
+            cm.UnstableCallsRemaining = 3; // First attempt (3 reads) unstable, second attempt clean!
+            var recovered = eng.Sample(Patterns.Gray(eng.C, 80), "RetryOK");
+            Assert(recovered.Flag == "" && eng.InstabilityRetries == 1 && cm.TotalReads == 6, "retry automatico recupera instabilità transitoria");
+
+            // Persistent instability aborts cleanly when AbortOnInstability = true
+            cm.UnstableCallsRemaining = 50;
+            eng.AbortOnInstability = true;
+            Throws<InvalidOperationException>(() => eng.Sample(Patterns.Gray(eng.C, 80), "AbortBad"));
+        }
+
         static void RenderWpfPreviews() {
             var app = new System.Windows.Application();
             var win = new MainWindow();
@@ -512,6 +636,7 @@ namespace D65Cal {
                 HardwareDriverTests();
                 SamsungReadWriteTests();
                 GuardsAndExposureTests();
+                Hardening051Tests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
                     foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {

@@ -1,0 +1,4 @@
+# Pinned dependencies for D65Cal independent numerical validation (verify_metrology.py)
+colour-science==0.4.7
+numpy==2.5.5
+scipy==1.18.1
