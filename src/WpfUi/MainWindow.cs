@@ -84,6 +84,7 @@ namespace D65Cal {
         double preRefBlack = double.NaN;
         double postRefBlack = double.NaN;
         SignalAuditResult lastSignalAudit;
+        string lastLutSessionSummary = "";
 
         readonly List<Reading> preReadings = new List<Reading>();
         readonly List<Reading> postReadings = new List<Reading>();
@@ -183,7 +184,7 @@ namespace D65Cal {
             sim = new VirtualTv(setup);
             activePatch = Patterns.Gray(setup, 80);
 
-            Title = "D65Cal 0.6.0";
+            Title = "D65Cal 0.6.1";
             if (StudioTheme.AppIcon != null) Icon = StudioTheme.AppIcon;
             Width = 1420;
             Height = 880;
@@ -1552,8 +1553,14 @@ namespace D65Cal {
         }
 
         GpuLutGuard TryCreateLutGuard(Setup cfg) {
-            if (!cfg.Hardware || cfg.Hdr || !cfg.TempLinearLutSdr) return null;
-            return new GpuLutGuard(cfg.Panel, cfg.Hdr, AddLog);
+            if (!cfg.Hardware || cfg.Hdr || cfg.PatternOnly) return null;
+            return new GpuLutGuard(cfg.Panel, cfg.Hdr, AddLog, null, cfg.TempLinearLutSdr);
+        }
+
+        static void VerifyLutOrThrow(GpuLutGuard guard, string stageContext) {
+            if (guard == null) return;
+            string err = guard.VerifyStillLinear(stageContext);
+            if (!string.IsNullOrEmpty(err)) throw new InvalidOperationException(err);
         }
 
         T ShowSafeDialog<T>(Func<T> show) {
@@ -1587,9 +1594,9 @@ namespace D65Cal {
             try {
                 await Task.Run(() => {
                     Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
-                    lutGuard = TryCreateLutGuard(cfg);
                     meter = AcquireMeter(cfg, ct, out owns);
                     OpenSurface(cfg, running);
+                    lutGuard = TryCreateLutGuard(cfg);
                     if (meter != null) {
                         var eng = new Engine {
                             C = cfg,
@@ -1598,6 +1605,7 @@ namespace D65Cal {
                             Log = AddLog,
                             BackendLabel = (meter is Argyll) ? ((Argyll)meter).BackendLabel : "VirtualTv",
                             SignalAuditFingerprint = lastSignalAudit != null ? lastSignalAudit.SummaryLine : "",
+                            CheckLutIntegrity = stage => lutGuard != null ? lutGuard.VerifyStillLinear(stage) : "",
                             OnReplicaProgress = prog => Dispatcher.BeginInvoke(new Action(() => UpdateReplicaTelemetry(prog)))
                         };
                         if (cfg.Hardware) {
@@ -1708,15 +1716,17 @@ namespace D65Cal {
             try {
                 await Task.Run(() => {
                     Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
-                    lutGuard = TryCreateLutGuard(cfg);
                     meter = AcquireMeter(cfg, ct, out owns);
                     OpenSurface(cfg, running);
+                    lutGuard = TryCreateLutGuard(cfg);
                     if (cfg.Hardware && surface != null) {
                         Dispatcher.Invoke(() => surface.PaintPatch(p));
                         if (ct.WaitHandle.WaitOne(cfg.Delay)) ct.ThrowIfCancellationRequested();
                     }
                     if (meter != null) {
+                        VerifyLutOrThrow(lutGuard, "prima di Singola (" + p.Name + ")");
                         V xyz = meter.Read(p, ct);
+                        VerifyLutOrThrow(lutGuard, "dopo Singola (" + p.Name + ")");
                         var r = new Reading(cfg, p, new[] { xyz }, "Singola");
                         Dispatcher.Invoke(() => UpdateLiveTelemetry(r));
                     }
@@ -1746,9 +1756,9 @@ namespace D65Cal {
             try {
                 await Task.Run(() => {
                     Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
-                    lutGuard = TryCreateLutGuard(cfg);
                     meter = AcquireMeter(cfg, ct, out owns);
                     OpenSurface(cfg, running);
+                    lutGuard = TryCreateLutGuard(cfg);
                     Patch last = null;
                     while (!ct.IsCancellationRequested && continuousActive) {
                         Patch cur = activePatch;
@@ -1758,7 +1768,9 @@ namespace D65Cal {
                             if (ct.WaitHandle.WaitOne(Math.Min(cfg.Delay, 800))) break;
                         }
                         if (meter == null) { if (ct.WaitHandle.WaitOne(250)) break; continue; }
+                        VerifyLutOrThrow(lutGuard, "prima di Continua (" + cur.Name + ")");
                         V xyz = meter.Read(cur, ct);
+                        VerifyLutOrThrow(lutGuard, "dopo Continua (" + cur.Name + ")");
                         var r = new Reading(cfg, cur, new[] { xyz }, "Continua");
                         Dispatcher.Invoke(() => UpdateLiveTelemetry(r));
                         if (!cfg.Hardware && ct.WaitHandle.WaitOne(280)) break;
@@ -1798,51 +1810,53 @@ namespace D65Cal {
             try {
                 await Task.Run(() => {
                     Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
-                    lutGuard = TryCreateLutGuard(cfg);
+                    var sessionAudit = cfg.Hardware ? SignalAudit.Inspect(cfg.Panel, cfg.Hdr) : lastSignalAudit;
                     meter = AcquireMeter(cfg, ct, out owns);
                     OpenSurface(cfg, running);
+                    lutGuard = TryCreateLutGuard(cfg);
                     using (var report = new Report(cfg, phase + " · " + Patterns.Names[kind])) {
-                        report.SignalCheck = lastSignalAudit;
-                        var engine = BuildEngine(cfg, meter, report, ct);
+                        report.SignalCheck = sessionAudit;
+                        var engine = BuildEngine(cfg, meter, report, ct, lutGuard);
                         engine.OnPersistentInstability = PromptOnInstability;
-                        bool lockToPre = phase == "Dopo" && !cfg.Hdr && cfg.RelativeSdr && !double.IsNaN(preRefWhite) && (bool)Dispatcher.Invoke(new Func<bool>(() => chkLockPreWhite.IsChecked == true));
-                        if (lockToPre) {
-                            cfg.MeasuredWhite = preRefWhite;
-                            if (!double.IsNaN(preRefBlack)) cfg.MeasuredBlack = preRefBlack;
-                        } else if (!cfg.Hdr && cfg.RelativeSdr && !cfg.PatternOnly && (kind == 1 || kind == 11 || !cfg.HasSdrAnchor)) {
-                            engine.AnchorSdr(true);
-                            Dispatcher.Invoke(() => {
-                                setup.MeasuredWhite = cfg.MeasuredWhite;
-                                setup.MeasuredBlack = cfg.MeasuredBlack;
-                                drawer.UpdateAnchorLabel();
-                            });
-                        }
-                        if (phase == "Prima") { preRefWhite = cfg.EffectiveWhite; preRefBlack = cfg.EffectiveBlack; }
-                        else if (phase == "Dopo") { postRefWhite = cfg.EffectiveWhite; postRefBlack = cfg.EffectiveBlack; }
-                        report.PreRefWhite = preRefWhite;
-                        report.PostRefWhite = postRefWhite;
-                        report.PreRefBlack = preRefBlack;
-                        report.PostRefBlack = postRefBlack;
-                        var seq = Patterns.Series(cfg, kind);
-                        totalPatches = seq.Count;
-                        engine.TotalPatchCount = seq.Count;
-                        int n = 0;
-                        report.Notify = (ph, r) => {
-                            n++;
-                            Dispatcher.Invoke(() => {
-                                liveReadings.Add(r);
-                                if (phase == "Prima") preReadings.Add(r);
-                                else if (phase == "Dopo") postReadings.Add(r);
-                                if (r.P.Name.StartsWith("CC ", StringComparison.OrdinalIgnoreCase)) ccReadings.Add(r);
-                                var row = ReadingRow.From(r);
-                                allRows.Add(row);
-                                if (r.P.Grey) greyRows.Add(row); else colorRows.Add(row);
-                                UpdateLiveTelemetry(r);
-                                RefreshAllCharts();
-                                txtLiveAdvice.Text = string.Format("{0} {1}/{2} · {3} · {4}", phase, n, seq.Count, r.P.Name, engine.BackendLabel);
-                            });
-                        };
+                        string finalStatus = "Completata";
                         try {
+                            bool lockToPre = phase == "Dopo" && !cfg.Hdr && cfg.RelativeSdr && !double.IsNaN(preRefWhite) && (bool)Dispatcher.Invoke(new Func<bool>(() => chkLockPreWhite.IsChecked == true));
+                            if (lockToPre) {
+                                cfg.MeasuredWhite = preRefWhite;
+                                if (!double.IsNaN(preRefBlack)) cfg.MeasuredBlack = preRefBlack;
+                            } else if (!cfg.Hdr && cfg.RelativeSdr && !cfg.PatternOnly && (kind == 1 || kind == 11 || !cfg.HasSdrAnchor)) {
+                                engine.AnchorSdr(true);
+                                Dispatcher.Invoke(() => {
+                                    setup.MeasuredWhite = cfg.MeasuredWhite;
+                                    setup.MeasuredBlack = cfg.MeasuredBlack;
+                                    drawer.UpdateAnchorLabel();
+                                });
+                            }
+                            if (phase == "Prima") { preRefWhite = cfg.EffectiveWhite; preRefBlack = cfg.EffectiveBlack; }
+                            else if (phase == "Dopo") { postRefWhite = cfg.EffectiveWhite; postRefBlack = cfg.EffectiveBlack; }
+                            report.PreRefWhite = preRefWhite;
+                            report.PostRefWhite = postRefWhite;
+                            report.PreRefBlack = preRefBlack;
+                            report.PostRefBlack = postRefBlack;
+                            var seq = Patterns.Series(cfg, kind);
+                            totalPatches = seq.Count;
+                            engine.TotalPatchCount = seq.Count;
+                            int n = 0;
+                            report.Notify = (ph, r) => {
+                                n++;
+                                Dispatcher.Invoke(() => {
+                                    liveReadings.Add(r);
+                                    if (phase == "Prima") preReadings.Add(r);
+                                    else if (phase == "Dopo") postReadings.Add(r);
+                                    if (r.P.Name.StartsWith("CC ", StringComparison.OrdinalIgnoreCase)) ccReadings.Add(r);
+                                    var row = ReadingRow.From(r);
+                                    allRows.Add(row);
+                                    if (r.P.Grey) greyRows.Add(row); else colorRows.Add(row);
+                                    UpdateLiveTelemetry(r);
+                                    RefreshAllCharts();
+                                    txtLiveAdvice.Text = string.Format("{0} {1}/{2} · {3} · {4}", phase, n, seq.Count, r.P.Name, engine.BackendLabel);
+                                });
+                            };
                             for (int i = 0; i < seq.Count; i++) {
                                 var p = seq[i];
                                 ct.ThrowIfCancellationRequested();
@@ -1851,11 +1865,20 @@ namespace D65Cal {
                                 else engine.Sample(p, phase, false, true);
                                 if (cfg.Hardware && p.Hot(cfg)) engine.CoolDown();
                             }
-                            report.Complete("Completata");
-                            lastReportPath = report.FileName("report.html");
                         } catch (Exception ex) {
-                            report.Complete(ct.IsCancellationRequested ? "Interrotta" : "Errore · " + ex.GetBaseException().Message);
+                            finalStatus = ct.IsCancellationRequested ? "Interrotta" : "Errore · " + ex.GetBaseException().Message;
                             throw;
+                        } finally {
+                            CloseSurface();
+                            if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
+                            report.LutSessionSummary = lutGuard != null
+                                ? lutGuard.BuildSessionSummary()
+                                : GpuLutGuard.BuildAuditOnlySummary(report.SignalCheck, cfg.Hdr);
+                            lastLutSessionSummary = report.LutSessionSummary;
+                            try {
+                                report.Complete(finalStatus);
+                                lastReportPath = report.FileName("report.html");
+                            } catch { }
                         }
                     }
                 });
@@ -1899,18 +1922,18 @@ namespace D65Cal {
             try {
                 await Task.Run(() => {
                     Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+                    var baselineAudit = realTv ? SignalAudit.Inspect(cfg.Panel, cfg.Hdr) : lastSignalAudit;
                     IControls controls;
                     if (realTv) {
-                        lutGuard = TryCreateLutGuard(cfg);
                         meter = AcquireMeter(cfg, ct, out owns);
                         OpenSurface(cfg, running);
+                        lutGuard = TryCreateLutGuard(cfg);
                         controls = new SamsungTvControls(tvClient, cfg, ct);
                     } else {
                         cfg.Meter = "VirtualTv";
                         meter = sim; controls = sim;
                     }
                     using (var report = new Report(cfg, dryRun ? "Dry-Run Calibrazione" : "Calibrazione a Stadi")) {
-                        var baselineAudit = realTv ? SignalAudit.Inspect(cfg.Panel, cfg.Hdr) : lastSignalAudit;
                         report.SignalCheck = baselineAudit;
                         report.Notify = (ph, r) => Dispatcher.Invoke(() => {
                             if (ph == "Prima") preReadings.Add(r);
@@ -1922,7 +1945,7 @@ namespace D65Cal {
                             UpdateLiveTelemetry(r);
                             RefreshAllCharts();
                         });
-                        var engine = BuildEngine(cfg, meter, report, ct);
+                        var engine = BuildEngine(cfg, meter, report, ct, lutGuard);
                         engine.AbortOnInstability = true;
                         if (realTv && baselineAudit != null) {
                             engine.CheckSignalHealth = () => SignalAudit.DetectDrift(baselineAudit, SignalAudit.Inspect(cfg.Panel, cfg.Hdr));
@@ -1933,6 +1956,7 @@ namespace D65Cal {
                                 prog.StageIndex, prog.StageCount, prog.Trials, prog.PatchReads, prog.BeforeRms, prog.CurrentRms);
                             pbAuto.Value = prog.StageCount > 0 ? Math.Min(100, 100.0 * prog.StageIndex / prog.StageCount) : 0;
                         }));
+                        string finalStatus = "Ripristinato";
                         try {
                             engine.Auto(controls, report.FileName("backup.json"), opts);
                             preRefWhite = cfg.EffectiveWhite;
@@ -1943,8 +1967,7 @@ namespace D65Cal {
                             report.PostRefWhite = postRefWhite;
                             report.PreRefBlack = preRefBlack;
                             report.PostRefBlack = postRefBlack;
-                            report.Complete(engine.Accepted ? "Completata · accettata" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato"));
-                            lastReportPath = report.FileName("report.html");
+                            finalStatus = engine.Accepted ? "Completata · accettata" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato");
                             Dispatcher.Invoke(() => {
                                 setup.MeasuredWhite = cfg.MeasuredWhite;
                                 setup.MeasuredBlack = cfg.MeasuredBlack;
@@ -1954,8 +1977,19 @@ namespace D65Cal {
                                 pbAuto.Value = 100;
                             });
                         } catch (Exception ex) {
-                            report.Complete(ct.IsCancellationRequested ? "Interrotta" : "Errore · " + ex.GetBaseException().Message);
+                            finalStatus = ct.IsCancellationRequested ? "Interrotta" : "Errore · " + ex.GetBaseException().Message;
                             throw;
+                        } finally {
+                            CloseSurface();
+                            if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
+                            report.LutSessionSummary = lutGuard != null
+                                ? lutGuard.BuildSessionSummary()
+                                : GpuLutGuard.BuildAuditOnlySummary(report.SignalCheck, cfg.Hdr);
+                            lastLutSessionSummary = report.LutSessionSummary;
+                            try {
+                                report.Complete(finalStatus);
+                                lastReportPath = report.FileName("report.html");
+                            } catch { }
                         }
                     }
                 });
@@ -1971,7 +2005,7 @@ namespace D65Cal {
             }
         }
 
-        Engine BuildEngine(Setup cfg, IMeter meter, Report report, CancellationToken ct) {
+        Engine BuildEngine(Setup cfg, IMeter meter, Report report, CancellationToken ct, GpuLutGuard lutGuard = null) {
             string backend = (meter is Argyll) ? ((Argyll)meter).BackendLabel : (cfg.PatternOnly ? "Solo Pattern" : "VirtualTv");
             var engine = new Engine {
                 C = cfg,
@@ -1981,6 +2015,7 @@ namespace D65Cal {
                 Stop = ct,
                 BackendLabel = backend,
                 SignalAuditFingerprint = lastSignalAudit != null ? lastSignalAudit.SummaryLine : "",
+                CheckLutIntegrity = stage => lutGuard != null ? lutGuard.VerifyStillLinear(stage) : "",
                 OnReplicaProgress = prog => Dispatcher.BeginInvoke(new Action(() => UpdateReplicaTelemetry(prog)))
             };
             if (cfg.Hardware) {
@@ -2023,6 +2058,9 @@ namespace D65Cal {
             }
             using (var rep = new Report(setup.Clone(), "Report Comparativo Pre / Post")) {
                 rep.SignalCheck = lastSignalAudit;
+                rep.LutSessionSummary = !string.IsNullOrWhiteSpace(lastLutSessionSummary)
+                    ? lastLutSessionSummary
+                    : GpuLutGuard.BuildAuditOnlySummary(lastSignalAudit, setup.Hdr);
                 rep.PreRefWhite = preRefWhite;
                 rep.PostRefWhite = postRefWhite;
                 rep.PreRefBlack = preRefBlack;

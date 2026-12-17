@@ -259,7 +259,7 @@ namespace D65Cal {
                 Content = "LUT GPU 1:1 temporanea (solo SDR)",
                 IsChecked = false,
                 Margin = new Thickness(0, 2, 0, 6),
-                ToolTip = "Opzionale (solo SDR, mai in HDR): salva la LUT GPU corrente su disco (gpu-lut-recovery.json), imposta una ramp lineare 1:1 con verifica readback e ripristina automaticamente a fine sessione o dopo eventuale crash."
+                ToolTip = "Opzionale (solo SDR, mai in HDR): salva la LUT GPU corrente su disco (gpu-lut-recovery.json), imposta una ramp 1:1 fail-closed con verifica prima e dopo ogni singola replica e ripristino verificato via readback. Se disattiva, D65Cal monitora comunque la stabilità della LUT di sistema rispetto alla baseline di sessione."
             };
             ChkTempLinearLut.Checked += (s, e) => { if (!suppressingEvents) cfg.TempLinearLutSdr = true; };
             ChkTempLinearLut.Unchecked += (s, e) => { if (!suppressingEvents) cfg.TempLinearLutSdr = false; };

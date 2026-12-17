@@ -1,6 +1,7 @@
 // D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: GPL-3.0-or-later
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -22,6 +23,8 @@ namespace D65Cal {
         public bool ValidHeader;
         public bool HasVcgt;
         public bool HasMhc2;
+        public bool HasMs00;
+        public bool Ms00HasCalibration;
         public bool HasCicp;
         public List<string> NotableTags = new List<string>();
     }
@@ -47,6 +50,9 @@ namespace D65Cal {
         public IccInspection IccInfo = new IccInspection();
         public bool NightLightKnown;
         public bool NightLightEnabled;
+        public bool WcsCalibrationKnown;
+        public bool WcsCalibrationEnabled;
+        public List<string> ActiveLutLockers = new List<string>();
         public List<SignalAuditItem> Items = new List<SignalAuditItem>();
 
         public string ColorEncodingName {
@@ -70,14 +76,19 @@ namespace D65Cal {
         public string SummaryLine {
             get {
                 string nl = !NightLightKnown ? "n/d" : (NightLightEnabled ? "ON!" : "OFF");
-                string iccTag = IccInfo != null && IccInfo.HasMhc2 ? "MHC2!" : (IccInfo != null && IccInfo.HasVcgt ? "VCGT!" : (IccQuerySucceeded ? "OK" : "n/d"));
+                string iccTag = IccInfo != null && IccInfo.HasMhc2 ? "MHC2!"
+                    : (IccInfo != null && IccInfo.HasVcgt ? "VCGT!"
+                    : (IccInfo != null && IccInfo.HasMs00 && IccInfo.Ms00HasCalibration ? "MS00!"
+                    : (IccQuerySucceeded ? "OK" : "n/d")));
+                string wcs = !WcsCalibrationKnown ? "" : (WcsCalibrationEnabled ? " · WCS ON" : "");
+                string lck = ActiveLutLockers != null && ActiveLutLockers.Count > 0 ? (" · Sospetti:" + string.Join(",", ActiveLutLockers)) : "";
                 return string.Format(CultureInfo.InvariantCulture,
-                    "{0} · {1}×{2}@{3}Hz · {4} · {5} bpc · HDR {6} · LUT {7} · NL {8} · ICC {9}",
+                    "{0} · {1}×{2}@{3}Hz · {4} · {5} bpc · HDR {6} · LUT {7} · NL {8} · ICC {9}{10}{11}",
                     string.IsNullOrEmpty(DisplayName) ? "Display" : DisplayName.Replace(@"\\.\DISPLAY", "Display "),
                     Width, Height, RefreshHz, ColorEncodingName, BitsPerChannel,
                     HdrEnabled ? "ON" : (WcgEnforced ? "ACM" : "OFF"),
                     !GammaRampReadable ? "n/d" : (GammaRampLinear ? "1:1" : "ALTERATA"),
-                    nl, iccTag);
+                    nl, iccTag, wcs, lck);
             }
         }
 
@@ -98,10 +109,15 @@ namespace D65Cal {
                 { "gammaRampMaxDev", GammaRampMaxDeviation },
                 { "nightLightKnown", NightLightKnown },
                 { "nightLightEnabled", NightLightEnabled },
+                { "wcsCalibrationKnown", WcsCalibrationKnown },
+                { "wcsCalibrationEnabled", WcsCalibrationEnabled },
+                { "activeLutLockers", ActiveLutLockers != null ? ActiveLutLockers.ToArray() : new string[0] },
                 { "iccQuerySucceeded", IccQuerySucceeded },
                 { "iccProfile", string.IsNullOrEmpty(IccProfile) ? "" : Path.GetFileName(IccProfile) },
                 { "iccHasVcgt", IccInfo != null && IccInfo.HasVcgt },
                 { "iccHasMhc2", IccInfo != null && IccInfo.HasMhc2 },
+                { "iccHasMs00", IccInfo != null && IccInfo.HasMs00 },
+                { "iccMs00HasCalibration", IccInfo != null && IccInfo.Ms00HasCalibration },
                 { "iccHasCicp", IccInfo != null && IccInfo.HasCicp },
                 { "allOk", AllOk },
                 { "hasFail", HasFail },
@@ -222,6 +238,9 @@ namespace D65Cal {
         [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
         static extern bool GetICMProfile(IntPtr hdc, ref uint lpcbName, StringBuilder lpszFilename);
 
+        [DllImport("mscms.dll", SetLastError = true)]
+        static extern bool WcsGetCalibrationManagementState(out bool isEnabled);
+
         static string OutputTechName(uint tech) {
             switch (tech) {
                 case 5: return "HDMI";
@@ -238,7 +257,7 @@ namespace D65Cal {
             return ((uint)b[off] << 24) | ((uint)b[off + 1] << 16) | ((uint)b[off + 2] << 8) | b[off + 3];
         }
 
-        // Pure binary ICC tag parser (ICC.1): verifies 'acsp' header and scans tag table for vcgt, MHC2, cicp.
+        // Pure binary ICC tag parser (ICC.1): verifies 'acsp' header and scans tag table for vcgt, MHC2, MS00 (Microsoft WCS), cicp.
         public static IccInspection ParseIccBytes(byte[] data) {
             var info = new IccInspection();
             if (data == null || data.Length < 132) return info;
@@ -259,12 +278,75 @@ namespace D65Cal {
                 } else if (string.Equals(sig, "MHC2", StringComparison.OrdinalIgnoreCase)) {
                     info.HasMhc2 = true;
                     if (!info.NotableTags.Contains("MHC2")) info.NotableTags.Add("MHC2");
+                } else if (string.Equals(sig, "MS00", StringComparison.OrdinalIgnoreCase)) {
+                    info.HasMs00 = true;
+                    if (!info.NotableTags.Contains("MS00")) info.NotableTags.Add("MS00");
+                    uint tOff = ReadBE32(data, off + 4);
+                    uint tLen = ReadBE32(data, off + 8);
+                    if (tOff >= 132 && tLen >= 32 && tOff + tLen <= (uint)data.Length) {
+                        int scanStart = (int)tOff;
+                        int scanLen = (int)Math.Min(tLen, 65536u);
+                        // Microsoft WCS MS00 embeds UTF-16LE XML (ColorDeviceModel / Calibration / OneDimensionLut)
+                        string xml = Encoding.Unicode.GetString(data, scanStart, scanLen - (scanLen & 1));
+                        if (xml.IndexOf("OneDimensionLut", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            xml.IndexOf("Calibration", StringComparison.OrdinalIgnoreCase) >= 0) {
+                            info.Ms00HasCalibration = true;
+                        }
+                    }
                 } else if (string.Equals(sig, "cicp", StringComparison.OrdinalIgnoreCase)) {
                     info.HasCicp = true;
                     if (!info.NotableTags.Contains("cicp")) info.NotableTags.Add("cicp");
                 }
             }
             return info;
+        }
+
+        static readonly string[] KnownLutLockerNames = {
+            "CPKeeper",
+            "ColorProfileKeeper",
+            "DisplayCAL-apply-profiles",
+            "dispcalGUI-apply-profiles",
+            "flux",
+            "lutmanager",
+            "GammaPanel",
+            "novideo_srgb",
+            "MonitorCalibrationWizard"
+        };
+
+        // Pure helper: identifies known background LUT-enforcement tools from a list of running process names.
+        // Presence is treated as a SUSPECT (potential interference), never proof of active LUT modification by itself.
+        public static List<string> DetectLutLockers(IEnumerable<string> processNames) {
+            var found = new List<string>();
+            if (processNames == null) return found;
+            foreach (string raw in processNames) {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                string name = raw.Trim();
+                foreach (string known in KnownLutLockerNames) {
+                    if (string.Equals(name, known, StringComparison.OrdinalIgnoreCase)) {
+                        if (!found.Contains(known, StringComparer.OrdinalIgnoreCase)) found.Add(known);
+                    }
+                }
+            }
+            return found;
+        }
+
+        public static List<string> FindActiveLutLockers() {
+            try {
+                var names = Process.GetProcesses().Select(p => {
+                    try { return p.ProcessName; } catch { return ""; }
+                }).ToList();
+                return DetectLutLockers(names);
+            } catch {
+                return new List<string>();
+            }
+        }
+
+        static bool? ReadWcsCalibrationState() {
+            try {
+                bool enabled;
+                if (WcsGetCalibrationManagementState(out enabled)) return enabled;
+            } catch { }
+            return null;
         }
 
         public static IccInspection InspectIccFile(string path) {
@@ -461,6 +543,16 @@ namespace D65Cal {
                 res.NightLightEnabled = nl.Value;
             }
 
+            // 5) Windows WCS Calibration Management state (read-only mscms.dll)
+            var wcs = ReadWcsCalibrationState();
+            if (wcs.HasValue) {
+                res.WcsCalibrationKnown = true;
+                res.WcsCalibrationEnabled = wcs.Value;
+            }
+
+            // 6) Suspect background LUT-management processes (read-only process list; suspect only, not proof of interference)
+            res.ActiveLutLockers = FindActiveLutLockers();
+
             Evaluate(res, sessionHdr);
             return res;
         }
@@ -638,16 +730,23 @@ namespace D65Cal {
                     Severity = "fail",
                     Detail = "Il profilo contiene il tag VCGT (LUT gamma software): può alterare bilanciamento RGB e gamma! Rimuovilo in colorcpl prima di calibrare."
                 });
+            } else if (icc.HasMs00 && icc.Ms00HasCalibration) {
+                r.Items.Add(new SignalAuditItem {
+                    Check = "Profilo ICC",
+                    Value = iccFile + " [MS00 · WCS]",
+                    Severity = "fail",
+                    Detail = "Il profilo contiene il tag Microsoft WCS MS00 con curva di calibrazione (es. dccw.exe): può alterare la LUT di Windows! Rimuovilo in colorcpl o disattiva la calibrazione Windows."
+                });
             } else if (icc.FileReadable && icc.ValidHeader) {
                 bool stdName = iccFile.IndexOf("sRGB", StringComparison.OrdinalIgnoreCase) >= 0;
-                string extra = icc.HasCicp ? " [cicp]" : "";
+                string extra = (icc.HasMs00 ? " [MS00]" : "") + (icc.HasCicp ? " [cicp]" : "");
                 r.Items.Add(new SignalAuditItem {
                     Check = "Profilo ICC",
                     Value = iccFile + extra + " (no VCGT/MHC2)",
-                    Severity = (stdName && !icc.HasCicp) ? "ok" : "warn",
-                    Detail = (stdName && !icc.HasCicp)
-                        ? "Profilo standard verificato a livello binario: nessun tag VCGT o MHC2 presente."
-                        : "Profilo ICC personalizzato (nessun tag VCGT/MHC2 rilevato, ma app color-managed/ACM potrebbero usarlo)."
+                    Severity = (stdName && !icc.HasCicp && !icc.HasMs00) ? "ok" : "warn",
+                    Detail = (stdName && !icc.HasCicp && !icc.HasMs00)
+                        ? "Profilo standard verificato a livello binario: nessun tag VCGT, MHC2 o MS00 presente."
+                        : "Profilo ICC personalizzato (nessun tag VCGT/MHC2/MS00-cal rilevato, ma app color-managed/ACM potrebbero usarlo)."
                 });
             } else {
                 r.Items.Add(new SignalAuditItem {
@@ -658,7 +757,34 @@ namespace D65Cal {
                 });
             }
 
-            // 6. Physical Resolution & Refresh
+            // 6. Windows WCS Calibration Management state
+            if (r.WcsCalibrationKnown && r.WcsCalibrationEnabled) {
+                r.Items.Add(new SignalAuditItem {
+                    Check = "Calibrazione WCS",
+                    Value = "ATTIVA (Windows)",
+                    Severity = "warn",
+                    Detail = "'Usa calibrazione schermo di Windows' è attivo in colorcpl (Avanzate): Windows può applicare curve VCGT/MS00 sulla LUT."
+                });
+            } else if (r.WcsCalibrationKnown) {
+                r.Items.Add(new SignalAuditItem {
+                    Check = "Calibrazione WCS",
+                    Value = "Disattivata",
+                    Severity = "ok",
+                    Detail = "Gestione calibrazione schermo di Windows (WCS) disattivata."
+                });
+            }
+
+            // 7. Suspect background LUT tools (distinguish SUSPECT from confirmed runtime interference!)
+            if (r.ActiveLutLockers != null && r.ActiveLutLockers.Count > 0) {
+                r.Items.Add(new SignalAuditItem {
+                    Check = "Software LUT (sospetti)",
+                    Value = "Rilevati: " + string.Join(", ", r.ActiveLutLockers),
+                    Severity = "warn",
+                    Detail = "Processo noto in esecuzione (sospetto, non prova di interferenza attiva). Se blocca la LUT (es. Lock profile), disattivalo prima di misurare: D65Cal verificherà la stabilità della LUT prima e dopo ogni singola replica."
+                });
+            }
+
+            // 8. Physical Resolution & Refresh
             r.Items.Add(new SignalAuditItem {
                 Check = "Uscita Fisica",
                 Value = string.Format(CultureInfo.InvariantCulture, "{0}×{1} @ {2} Hz", r.Width, r.Height, r.RefreshHz),
@@ -684,23 +810,37 @@ namespace D65Cal {
         }
     }
 
-    // Opt-in SDR-only crash-safe temporary 1:1 GPU Gamma Ramp guard:
+    // Opt-in SDR-only crash-safe temporary 1:1 GPU Gamma Ramp guard (fail-closed):
     // 1) Refuses HDR sessions completely (Windows HDR uses DWM/MHC2, GDI gamma ramp is undefined in HDR).
     // 2) Persists original ramp + monitor identity atomically to gpu-lut-recovery.json BEFORE calling SetDeviceGammaRamp.
-    // 3) Verifies via immediate GetDeviceGammaRamp readback that the driver actually accepted the 1:1 ramp.
-    // 4) Restores original ramp in Dispose() and detects crash leftovers on next app startup.
+    // 3) Fail-closed on init: if linearization cannot be applied or verified via readback, restores & verifies original
+    //    (keeping gpu-lut-recovery.json if restore cannot be verified!) and throws so measurement never proceeds silently.
+    // 4) Provides VerifyStillLinear() before and after EVERY probe replica to catch external interference (e.g. CPKeeper).
+    // 5) Verifies original ramp restoration via readback in Dispose() before deleting gpu-lut-recovery.json.
     public sealed class GpuLutGuard : IDisposable {
         public const string RecoveryFileName = "gpu-lut-recovery.json";
 
         readonly string displayName;
         readonly string recoveryPath;
         readonly Action<string> log;
+        readonly bool enforceLinear;
         SignalAudit.RAMP originalRamp;
+        bool hasBaseline;
         bool hasBackup;
         bool disposed;
 
+        public bool EnforceLinear { get { return enforceLinear; } }
+        public bool HasBaseline { get { return hasBaseline; } }
         public bool Active { get; private set; }
         public bool VerifiedLinear { get; private set; }
+        public bool WasAlreadyLinear { get; private set; }
+        public int InitialDeviation { get; private set; }
+        public int VerifiedLinearDeviation { get; private set; }
+        public bool InterferenceDetected { get; private set; }
+        public string InterferenceDetail { get; private set; }
+        public bool RestoreAttempted { get; private set; }
+        public bool RestoreVerified { get; private set; }
+        public int RestoreDiff { get; private set; }
         public string StatusMessage { get; private set; }
 
         public static string SerializeRecovery(GpuLutRecoveryData data) {
@@ -731,6 +871,12 @@ namespace D65Cal {
             string path = string.IsNullOrEmpty(customPath) ? Local.PathOf(RecoveryFileName) : customPath;
             try { if (File.Exists(path)) File.Delete(path); } catch { }
             try { if (File.Exists(path + ".prev")) File.Delete(path + ".prev"); } catch { }
+        }
+
+        static IntPtr OpenDisplayDc(string devName) {
+            IntPtr hdc = SignalAudit.CreateDC("DISPLAY", devName, null, IntPtr.Zero);
+            if (hdc == IntPtr.Zero) hdc = SignalAudit.CreateDC(devName, null, null, IntPtr.Zero);
+            return hdc;
         }
 
         static SignalAudit.RAMP BuildLinearRamp(bool mult257) {
@@ -780,6 +926,14 @@ namespace D65Cal {
             return maxDiff <= 256;
         }
 
+        static bool TryRestoreAndVerify(IntPtr hdc, SignalAudit.RAMP target, out int diff) {
+            diff = 9999;
+            if (!SignalAudit.SetDeviceGammaRamp(hdc, ref target)) return false;
+            var check = new SignalAudit.RAMP { Red = new ushort[256], Green = new ushort[256], Blue = new ushort[256] };
+            if (!SignalAudit.GetDeviceGammaRamp(hdc, ref check)) return false;
+            return RampEquals(target, check, out diff);
+        }
+
         public static bool RestorePendingRecovery(out string message, string customPath = null) {
             string path = string.IsNullOrEmpty(customPath) ? Local.PathOf(RecoveryFileName) : customPath;
             var data = LoadPendingRecovery(path);
@@ -788,60 +942,93 @@ namespace D65Cal {
                 return false;
             }
             var ramp = FromRecoveryData(data);
-            IntPtr hdc = SignalAudit.CreateDC(data.DisplayName, null, null, IntPtr.Zero);
+            IntPtr hdc = OpenDisplayDc(data.DisplayName);
             if (hdc == IntPtr.Zero) {
                 message = "Impossibile aprire il contesto grafico per " + data.DisplayName + ".";
                 return false;
             }
             try {
-                if (!SignalAudit.SetDeviceGammaRamp(hdc, ref ramp)) {
-                    message = "Il driver GPU ha rifiutato SetDeviceGammaRamp su " + data.DisplayName + ".";
-                    return false;
+                int diff;
+                bool verified = TryRestoreAndVerify(hdc, ramp, out diff);
+                if (verified) {
+                    DiscardPendingRecovery(path);
+                    message = "LUT GPU originale ripristinata e verificata su " + data.DisplayName + " (diff " + diff + ").";
+                    return true;
                 }
-                var check = new SignalAudit.RAMP { Red = new ushort[256], Green = new ushort[256], Blue = new ushort[256] };
-                int diff = 0;
-                bool readOk = SignalAudit.GetDeviceGammaRamp(hdc, ref check) && RampEquals(ramp, check, out diff);
-                DiscardPendingRecovery(path);
-                message = readOk
-                    ? "LUT GPU originale ripristinata e verificata su " + data.DisplayName + " (diff " + diff + ")."
-                    : "LUT GPU originale inviata a " + data.DisplayName + " (readback non confermato dal driver).";
-                return true;
+                message = "ATTENZIONE: ripristino LUT GPU su " + data.DisplayName + " non confermato dal readback (diff " + diff + "). Il file " + RecoveryFileName + " è stato conservato.";
+                return false;
             } finally {
                 SignalAudit.DeleteDC(hdc);
             }
         }
 
-        public GpuLutGuard(string deviceName, bool sessionHdr, Action<string> logger = null, string customRecoveryPath = null) {
+        public static string BuildAuditOnlySummary(SignalAuditResult audit, bool sessionHdr) {
+            if (sessionHdr) return "LUT GPU (GDI): non gestita in HDR10 (pipeline DWM/MHC2).";
+            if (audit == null || !audit.GammaRampReadable) return "LUT GPU: originale di sistema non leggibile (LUT 1:1 temporanea disattiva).";
+            return audit.GammaRampLinear
+                ? string.Format(CultureInfo.InvariantCulture, "LUT GPU: originale di sistema già lineare 1:1 (dev {0}).", audit.GammaRampMaxDeviation)
+                : string.Format(CultureInfo.InvariantCulture, "LUT GPU: originale di sistema NON LINEARE (dev {0} · LUT 1:1 temporanea disattiva).", audit.GammaRampMaxDeviation);
+        }
+
+        public GpuLutGuard(string deviceName, bool sessionHdr, Action<string> logger = null, string customRecoveryPath = null, bool enforceLinearMode = true) {
             log = logger;
+            enforceLinear = enforceLinearMode;
             recoveryPath = string.IsNullOrEmpty(customRecoveryPath) ? Local.PathOf(RecoveryFileName) : customRecoveryPath;
+            InterferenceDetail = "";
             if (sessionHdr) {
-                throw new InvalidOperationException("LUT GPU 1:1 temporanea non consentita in HDR (usare solo in SDR).");
+                if (enforceLinear) {
+                    throw new InvalidOperationException("LUT GPU 1:1 temporanea non consentita in HDR (usare solo in SDR).");
+                }
+                StatusMessage = "LUT GPU (GDI): non applicabile in HDR10 (pipeline DWM/MHC2).";
+                return;
             }
             var scr = DisplayInfo.FindScreen(deviceName);
             displayName = scr.DeviceName;
 
-            IntPtr hdc = SignalAudit.CreateDC(displayName, null, null, IntPtr.Zero);
+            IntPtr hdc = OpenDisplayDc(displayName);
             if (hdc == IntPtr.Zero) {
-                StatusMessage = "Impossibile accedere a GDI per " + displayName + ": LUT non modificata.";
+                if (enforceLinear) {
+                    throw new InvalidOperationException("LUT GPU 1:1 richiesta ma impossibile aprire il contesto GDI per " + displayName + ".");
+                }
+                StatusMessage = "LUT GPU: contesto GDI non disponibile per baseline su " + displayName + ".";
                 if (log != null) log(StatusMessage);
                 return;
             }
             try {
                 originalRamp = new SignalAudit.RAMP { Red = new ushort[256], Green = new ushort[256], Blue = new ushort[256] };
                 if (!SignalAudit.GetDeviceGammaRamp(hdc, ref originalRamp)) {
-                    StatusMessage = "Driver non espone GetDeviceGammaRamp su " + displayName + ": LUT non modificata.";
+                    if (enforceLinear) {
+                        throw new InvalidOperationException("LUT GPU 1:1 richiesta ma il driver non espone GetDeviceGammaRamp su " + displayName + ". Sessione interrotta per evitare misure con LUT ignota.");
+                    }
+                    StatusMessage = "LUT GPU: GetDeviceGammaRamp non esposto dal driver su " + displayName + " (baseline non monitorabile).";
                     if (log != null) log(StatusMessage);
                     return;
                 }
+                hasBaseline = true;
                 int origDev;
-                if (SignalAudit.AnalyzeRamp(originalRamp.Red, originalRamp.Green, originalRamp.Blue, out origDev)) {
-                    VerifiedLinear = true;
-                    StatusMessage = "LUT GPU già lineare 1:1 (dev " + origDev + "): nessuna modifica necessaria.";
+                bool origIsLinear = SignalAudit.AnalyzeRamp(originalRamp.Red, originalRamp.Green, originalRamp.Blue, out origDev);
+                InitialDeviation = origDev;
+                WasAlreadyLinear = origIsLinear;
+
+                if (!enforceLinear) {
+                    VerifiedLinear = origIsLinear;
+                    VerifiedLinearDeviation = origDev;
+                    StatusMessage = origIsLinear
+                        ? string.Format(CultureInfo.InvariantCulture, "LUT GPU: baseline di sistema lineare 1:1 su {0} (dev {1}) · monitorata prima/dopo ogni replica.", displayName, origDev)
+                        : string.Format(CultureInfo.InvariantCulture, "LUT GPU: baseline di sistema NON LINEARE su {0} (dev {1}) · stabilità monitorata prima/dopo ogni replica.", displayName, origDev);
                     if (log != null) log(StatusMessage);
                     return;
                 }
 
-                // Persist original ramp BEFORE writing linear ramp so even a hard crash/power loss can recover!
+                if (origIsLinear) {
+                    VerifiedLinearDeviation = origDev;
+                    VerifiedLinear = true;
+                    StatusMessage = "LUT GPU già lineare 1:1 (dev " + origDev + "): nessuna modifica necessaria (monitorata prima/dopo ogni replica).";
+                    if (log != null) log(StatusMessage);
+                    return;
+                }
+
+                // Persist original ramp BEFORE writing linear ramp so even a hard crash/init failure can recover!
                 Local.VerifiedOverwrite(recoveryPath, SerializeRecovery(ToRecoveryData(displayName, originalRamp)));
                 hasBackup = true;
 
@@ -852,30 +1039,37 @@ namespace D65Cal {
                     applied = SignalAudit.SetDeviceGammaRamp(hdc, ref lin256);
                 }
                 if (!applied) {
-                    DiscardPendingRecovery(recoveryPath);
-                    hasBackup = false;
-                    StatusMessage = "ATTENZIONE: il driver GPU ha rifiutato SetDeviceGammaRamp su " + displayName + " (LUT non modificata).";
-                    if (log != null) log(StatusMessage);
-                    return;
+                    // Keep backup unless readback proves the ramp remained untouched!
+                    var cur = new SignalAudit.RAMP { Red = new ushort[256], Green = new ushort[256], Blue = new ushort[256] };
+                    int unchangedDiff = 9999;
+                    bool untouched = SignalAudit.GetDeviceGammaRamp(hdc, ref cur) && RampEquals(originalRamp, cur, out unchangedDiff);
+                    if (untouched) { DiscardPendingRecovery(recoveryPath); hasBackup = false; }
+                    string err = "LUT GPU 1:1 richiesta ma SetDeviceGammaRamp è stato rifiutato dal driver su " + displayName +
+                        (untouched ? "." : " (backup " + RecoveryFileName + " conservato per sicurezza).");
+                    if (log != null) log("ERRORE · " + err);
+                    throw new InvalidOperationException(err);
                 }
 
-                // Immediate readback verification: confirm driver truly applied the linear LUT
+                // Immediate readback verification: confirm driver truly applied the linear LUT (fail-closed!)
                 var check = new SignalAudit.RAMP { Red = new ushort[256], Green = new ushort[256], Blue = new ushort[256] };
                 int checkDev = 9999;
                 bool readOk = SignalAudit.GetDeviceGammaRamp(hdc, ref check);
                 bool isLin = readOk && SignalAudit.AnalyzeRamp(check.Red, check.Green, check.Blue, out checkDev);
                 if (!isLin) {
-                    // Driver accepted call but ignored/overrode ramp -> restore original cleanly & warn
-                    try { SignalAudit.SetDeviceGammaRamp(hdc, ref originalRamp); } catch { }
-                    DiscardPendingRecovery(recoveryPath);
-                    hasBackup = false;
-                    StatusMessage = "ATTENZIONE: readback LUT fallito (dev " + checkDev + ") — il driver/Windows blocca la LUT temporanea.";
-                    if (log != null) log(StatusMessage);
-                    return;
+                    int rDiff;
+                    bool restored = TryRestoreAndVerify(hdc, originalRamp, out rDiff);
+                    if (restored) { DiscardPendingRecovery(recoveryPath); hasBackup = false; }
+                    string err = string.Format(CultureInfo.InvariantCulture,
+                        "LUT GPU 1:1 richiesta ma non confermata dal readback su {0} (dev {1}). Sessione interrotta per evitare misure falsate{2}",
+                        displayName, checkDev,
+                        restored ? " (LUT originale ripristinata e verificata)." : " (ATTENZIONE: backup " + RecoveryFileName + " conservato!).");
+                    if (log != null) log("ERRORE · " + err);
+                    throw new InvalidOperationException(err);
                 }
 
                 Active = true;
                 VerifiedLinear = true;
+                VerifiedLinearDeviation = checkDev;
                 StatusMessage = string.Format(CultureInfo.InvariantCulture,
                     "LUT GPU 1:1 temporanea attiva e verificata su {0} (dev {1}→{2}; backup crash-safe salvato).",
                     displayName, origDev, checkDev);
@@ -885,22 +1079,126 @@ namespace D65Cal {
             }
         }
 
+        // Pure helper: evaluates whether a live gamma ramp matches expected state (linear 1:1 OR unchanged baseline).
+        public static bool CheckRampMatchesExpected(bool enforceLinearMode, ushort[] baselineR, ushort[] baselineG, ushort[] baselineB,
+            ushort[] currentR, ushort[] currentG, ushort[] currentB, out int measuredDeviation) {
+            if (enforceLinearMode) {
+                return SignalAudit.AnalyzeRamp(currentR, currentG, currentB, out measuredDeviation);
+            }
+            measuredDeviation = 0;
+            if (baselineR == null || baselineG == null || baselineB == null ||
+                currentR == null || currentG == null || currentB == null ||
+                baselineR.Length != 256 || currentR.Length != 256) {
+                return false;
+            }
+            for (int i = 0; i < 256; i++) {
+                measuredDeviation = Math.Max(measuredDeviation, Math.Abs(baselineR[i] - currentR[i]));
+                measuredDeviation = Math.Max(measuredDeviation, Math.Abs(baselineG[i] - currentG[i]));
+                measuredDeviation = Math.Max(measuredDeviation, Math.Abs(baselineB[i] - currentB[i]));
+            }
+            return measuredDeviation <= 256;
+        }
+
+        // Checks live Gamma Ramp immediately before/after every single probe replica (both 1:1 enforced AND baseline modes).
+        // Never tries to fight external tools by rewriting the ramp; instead flags confirmed interference to halt cleanly.
+        public string VerifyStillLinear(string stageContext) {
+            if (!hasBaseline || disposed) return "";
+            if (enforceLinear && !VerifiedLinear) return "";
+            IntPtr hdc = OpenDisplayDc(displayName);
+            if (hdc == IntPtr.Zero) {
+                return RecordInterference("Impossibile verificare la LUT GPU (" + stageContext + "): contesto GDI non disponibile.");
+            }
+            try {
+                var cur = new SignalAudit.RAMP { Red = new ushort[256], Green = new ushort[256], Blue = new ushort[256] };
+                if (!SignalAudit.GetDeviceGammaRamp(hdc, ref cur)) {
+                    return RecordInterference("Impossibile leggere la LUT GPU (" + stageContext + "): misura invalidata.");
+                }
+                int drift;
+                bool ok = CheckRampMatchesExpected(enforceLinear,
+                    originalRamp.Red, originalRamp.Green, originalRamp.Blue,
+                    cur.Red, cur.Green, cur.Blue, out drift);
+                if (!ok) {
+                    var suspects = SignalAudit.FindActiveLutLockers();
+                    string suspectNote = suspects.Count > 0
+                        ? " Possibile responsabile rilevato in esecuzione: " + string.Join(", ", suspects) + " — disattivalo o mettilo in pausa prima di ripetere."
+                        : " Verifica che nessun gestore profili (es. CPKeeper, DisplayCAL, f.lux o Windows Calibration Loader) stia modificando la LUT.";
+                    string detail = enforceLinear
+                        ? string.Format(CultureInfo.InvariantCulture,
+                            "INTERFERENZA LUT ACCERTATA ({0}): la Gamma Ramp di {1} è stata modificata esternamente durante la sessione (dev 0→{2}). Misura invalidata e sessione sospesa.{3}",
+                            stageContext, displayName, drift, suspectNote)
+                        : string.Format(CultureInfo.InvariantCulture,
+                            "VARIAZIONE LUT ACCERTATA ({0}): la Gamma Ramp di {1} è cambiata rispetto alla baseline di sessione (diff {2}). Misura invalidata e sessione sospesa.{3}",
+                            stageContext, displayName, drift, suspectNote);
+                    return RecordInterference(detail);
+                }
+                return "";
+            } finally {
+                SignalAudit.DeleteDC(hdc);
+            }
+        }
+
+        string RecordInterference(string msg) {
+            InterferenceDetected = true;
+            InterferenceDetail = msg;
+            if (log != null) log(msg);
+            return msg;
+        }
+
+        public string BuildSessionSummary() {
+            if (InterferenceDetected) {
+                string rest = !RestoreAttempted ? "nessun ripristino necessario"
+                    : (RestoreVerified ? string.Format(CultureInfo.InvariantCulture, "ripristino originale VERIFICATO (diff {0})", RestoreDiff)
+                    : string.Format(CultureInfo.InvariantCulture, "ripristino NON confermato (diff {0}; {1} conservato)", RestoreDiff, RecoveryFileName));
+                return "LUT GPU: INTERFERENZA ACCERTATA — " + InterferenceDetail + " · " + rest;
+            }
+            if (!hasBaseline) {
+                return StatusMessage ?? "LUT GPU: non monitorabile via GDI.";
+            }
+            if (!enforceLinear) {
+                return WasAlreadyLinear
+                    ? string.Format(CultureInfo.InvariantCulture, "LUT GPU: originale di sistema lineare 1:1 (dev {0}) · stabilità verificata prima e dopo ogni replica.", InitialDeviation)
+                    : string.Format(CultureInfo.InvariantCulture, "LUT GPU: originale di sistema NON LINEARE (dev {0} · LUT 1:1 temporanea disattiva) · stabilità rispetto alla baseline verificata prima e dopo ogni replica.", InitialDeviation);
+            }
+            if (WasAlreadyLinear) {
+                return string.Format(CultureInfo.InvariantCulture,
+                    "LUT GPU: 1:1 nativa di sistema (dev {0}) · verificata prima e dopo ogni replica.", InitialDeviation);
+            }
+            string restoreState = !RestoreAttempted
+                ? "ripristino in attesa"
+                : (RestoreVerified
+                    ? string.Format(CultureInfo.InvariantCulture, "ripristino originale VERIFICATO (diff {0})", RestoreDiff)
+                    : string.Format(CultureInfo.InvariantCulture, "ripristino NON confermato (diff {0}; file {1} conservato)", RestoreDiff, RecoveryFileName));
+            return string.Format(CultureInfo.InvariantCulture,
+                "LUT GPU: 1:1 temporanea applicata e verificata prima e dopo ogni replica (dev {0}→{1}) · {2}.",
+                InitialDeviation, VerifiedLinearDeviation, restoreState);
+        }
+
         public void Dispose() {
             if (disposed) return;
             disposed = true;
             if (!Active || !hasBackup) return;
-            IntPtr hdc = SignalAudit.CreateDC(displayName, null, null, IntPtr.Zero);
+            RestoreAttempted = true;
+            IntPtr hdc = OpenDisplayDc(displayName);
             if (hdc != IntPtr.Zero) {
                 try {
-                    if (SignalAudit.SetDeviceGammaRamp(hdc, ref originalRamp)) {
+                    int diff;
+                    bool verified = TryRestoreAndVerify(hdc, originalRamp, out diff);
+                    RestoreVerified = verified;
+                    RestoreDiff = diff;
+                    if (verified) {
                         DiscardPendingRecovery(recoveryPath);
-                        if (log != null) log("LUT GPU originale ripristinata su " + displayName + ".");
+                        if (log != null) log(string.Format(CultureInfo.InvariantCulture,
+                            "LUT GPU originale ripristinata e verificata su {0} (diff {1}).", displayName, diff));
                     } else if (log != null) {
-                        log("ATTENZIONE: ripristino LUT GPU rifiutato dal driver; file di ripristino mantenuto (" + RecoveryFileName + ").");
+                        log(string.Format(CultureInfo.InvariantCulture,
+                            "ATTENZIONE: ripristino LUT GPU NON verificato su {0} (diff {1}); file di ripristino mantenuto ({2}).",
+                            displayName, diff, RecoveryFileName));
                     }
                 } finally {
                     SignalAudit.DeleteDC(hdc);
                 }
+            } else if (log != null) {
+                log("ATTENZIONE: impossibile aprire GDI per ripristinare la LUT GPU su " + displayName + "; file di ripristino mantenuto (" + RecoveryFileName + ").");
             }
             Active = false;
         }

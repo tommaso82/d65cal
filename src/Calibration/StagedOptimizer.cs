@@ -65,6 +65,7 @@ namespace D65Cal {
         public Action<ReplicaProgress> OnReplicaProgress;
         public Func<Patch, Reading, InstabilityAction> OnPersistentInstability;
         public Func<string> CheckSignalHealth;
+        public Func<string, string> CheckLutIntegrity;
         public int MaxInstabilityRetries = 2;
         public bool AbortOnInstability;
         public CancellationToken Stop;
@@ -131,21 +132,36 @@ namespace D65Cal {
             }
         }
 
-        V ReadWithPatchBudget(Patch p, Stopwatch patchWatch, int patchLimitMs) {
+        void AssertLutClean(string stageContext) {
+            if (CheckLutIntegrity == null) return;
+            string issue = CheckLutIntegrity(stageContext);
+            if (!string.IsNullOrEmpty(issue)) {
+                if (Log != null) Log(issue);
+                throw new InvalidOperationException(issue);
+            }
+        }
+
+        V ReadWithPatchBudget(Patch p, Stopwatch patchWatch, int patchLimitMs, string replicaLabel) {
             Stop.ThrowIfCancellationRequested();
             int remaining = patchLimitMs - (int)patchWatch.ElapsedMilliseconds;
             if (remaining <= 0) {
                 throw new TimeoutException("Timeout complessivo patch " + p.Name + " (" + (patchLimitMs / 1000) + " s)");
             }
+            // Verify GPU LUT integrity immediately BEFORE every single probe replica
+            AssertLutClean("prima di " + replicaLabel);
+            V result;
             using (var budget = CancellationTokenSource.CreateLinkedTokenSource(Stop)) {
                 budget.CancelAfter(remaining);
                 try {
-                    return Meter.Read(p, budget.Token);
+                    result = Meter.Read(p, budget.Token);
                 } catch (OperationCanceledException) {
                     if (Stop.IsCancellationRequested) throw;
                     throw new TimeoutException("Timeout complessivo patch " + p.Name + " (" + (patchLimitMs / 1000) + " s)");
                 }
             }
+            // Verify GPU LUT integrity immediately AFTER every single probe replica (invalidates sample if LUT changed during integration!)
+            AssertLutClean("dopo " + replicaLabel);
+            return result;
         }
 
         V[] CaptureAdaptiveOrFixed(Patch p, string phase, AcquisitionStrategy strat, bool forceStrict,
@@ -172,7 +188,8 @@ namespace D65Cal {
                 EmitReplica(phase, p.Name, patchIdx, patchTot, i + 1, targetN,
                     patchWatch.Elapsed.TotalSeconds, preMean, preSig, retryIdx, retryMax);
 
-                V sample = ReadWithPatchBudget(p, patchWatch, patchLimitMs);
+                string repLbl = string.Format(CultureInfo.InvariantCulture, "replica {0}/{1} su {2}", i + 1, targetN, p.Name);
+                V sample = ReadWithPatchBudget(p, patchWatch, patchLimitMs, repLbl);
                 samples.Add(sample);
 
                 // In AdaptiveHcfr (non-strict), sample #1's REAL measured Y decides total count (HCFR Low-Light Averager rule).
@@ -371,11 +388,15 @@ namespace D65Cal {
                         EmitReplica("Ancoraggio", "Nero 0%", 2, 2, i + 1, targetNB,
                             bWatch.Elapsed.TotalSeconds, preMean, preSig, 0, 0);
                         try {
-                            V bx = ReadWithPatchBudget(blackPatch, bWatch, patchLimitMs);
+                            string bLbl = string.Format(CultureInfo.InvariantCulture, "replica {0}/{1} su Ancoraggio Nero 0%", i + 1, targetNB);
+                            V bx = ReadWithPatchBudget(blackPatch, bWatch, patchLimitMs, bLbl);
                             if (!double.IsNaN(bx.Y) && !double.IsInfinity(bx.Y) && bx.Y >= 0.0 && bx.Y < C.EffectiveWhite * 0.15) {
                                 bSamples.Add(bx);
                             }
                         } catch (OperationCanceledException) {
+                            throw;
+                        } catch (InvalidOperationException) {
+                            // Never swallow confirmed LUT interference or hard safety abort!
                             throw;
                         } catch (TimeoutException) {
                             if (bSamples.Count > 0) break; // Keep already-acquired valid black samples if timeout hits late

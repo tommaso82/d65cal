@@ -24,6 +24,7 @@ namespace D65Cal {
         public double PreRefBlack = double.NaN;
         public double PostRefBlack = double.NaN;
         public SignalAuditResult SignalCheck;
+        public string LutSessionSummary = "";
         int id;
 
         // Approximate CIE 1931 2-deg spectral locus horseshoe (380nm..700nm) for offline SVG diagram
@@ -95,10 +96,26 @@ namespace D65Cal {
 
         static string Html(string s) { return WebUtility.HtmlEncode(s ?? ""); }
 
+        static string LutSummaryClass(string s) {
+            if (string.IsNullOrWhiteSpace(s)) return "";
+            if (s.IndexOf("INTERFERENZA", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("VARIAZIONE", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("NON confermato", StringComparison.OrdinalIgnoreCase) >= 0) return "bad";
+            if (s.IndexOf("NON LINEARE", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("non leggibile", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("non monitorabile", StringComparison.OrdinalIgnoreCase) >= 0) return "warn";
+            return "good";
+        }
+
         public void Complete(string status) {
+            if (!string.IsNullOrWhiteSpace(LutSessionSummary)) Log(LutSessionSummary);
             Log(status);
-            if (SignalCheck != null) {
-                try { Local.VerifiedOverwrite(FileName("signal-audit.json"), new JavaScriptSerializer().Serialize(SignalCheck.ToDto())); } catch { }
+            if (SignalCheck != null || !string.IsNullOrWhiteSpace(LutSessionSummary)) {
+                try {
+                    var dto = SignalCheck != null ? SignalCheck.ToDto() : new Dictionary<string, object>();
+                    if (!string.IsNullOrWhiteSpace(LutSessionSummary)) dto["lutSessionSummary"] = LutSessionSummary;
+                    Local.VerifiedOverwrite(FileName("signal-audit.json"), new JavaScriptSerializer().Serialize(dto));
+                } catch { }
             }
             var inv = CultureInfo.InvariantCulture;
             var b = new StringBuilder();
@@ -129,6 +146,9 @@ namespace D65Cal {
                 c.Limited ? (c.LimitedPassthrough ? "Limited (passthrough)" : "Limited (Studio)") : "Full",
                 Html(c.StrategyLabel),
                 c.Repeat, c.DarkRepeat, c.DarkThreshold, c.Delay, c.PatchTimeoutSec, c.Floor, c.Ceiling, string.IsNullOrEmpty(c.Correction) ? "assente" : Html(c.Correction));
+            if (!string.IsNullOrWhiteSpace(LutSessionSummary)) {
+                b.Append("<p class='" + LutSummaryClass(LutSessionSummary) + "' style='font-size:12.5px;margin:6px 0 0;font-weight:600'>" + Html(LutSessionSummary) + "</p>");
+            }
             b.Append("</div>");
 
             // Recorded Signal Integrity Audit snapshot
@@ -137,6 +157,9 @@ namespace D65Cal {
                 string sigHdr = SignalCheck.AllOk ? "OK · Pipeline pulita" : (SignalCheck.HasFail ? "AVVISO CRITICO RILEVATO" : "ATTENZIONE · Verificare note");
                 b.Append("<div class='card'><h2>Integrità Segnale PC → TV · <span class='" + sigCls + "'>" + Html(sigHdr) + "</span></h2>");
                 b.Append("<p style='color:#95aac0;font-size:12.5px;margin:0 0 8px'>" + Html(SignalCheck.SummaryLine) + "</p>");
+                if (!string.IsNullOrWhiteSpace(LutSessionSummary)) {
+                    b.Append("<p class='" + LutSummaryClass(LutSessionSummary) + "' style='font-size:12.5px;margin:0 0 8px;font-weight:600'>" + Html(LutSessionSummary) + "</p>");
+                }
                 b.Append("<table><tr><th>Controllo</th><th>Stato</th><th>Dettaglio</th></tr>");
                 foreach (var it in SignalCheck.Items) {
                     string cls = it.Severity == "ok" ? "good" : (it.Severity == "fail" ? "bad" : "warn");

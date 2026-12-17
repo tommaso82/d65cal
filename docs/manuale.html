@@ -2,7 +2,7 @@
 <html lang="it">
 <head>
 <meta charset="utf-8">
-<title>D65Cal 0.6.0 — Manuale Completo For Dummies</title>
+<title>D65Cal 0.6.1 — Manuale Completo For Dummies</title>
 <style>
   @page {
     size: A4;
@@ -233,6 +233,11 @@
     text-align: center;
     line-height: 19px;
   }
+  .compact-tbl th, .compact-tbl td {
+    padding: 3px 6px;
+    line-height: 1.24;
+    font-size: 7.9pt;
+  }
   .footer-note {
     margin-top: 14px;
     padding-top: 8px;
@@ -249,7 +254,7 @@
 <section class="cover">
   <div class="cover-top">
     <div class="cover-brand">D65Cal · STUDIO DI CALIBRAZIONE DISPLAY</div>
-    <div class="cover-ver">VERSIONE 0.6.0 · GPL-3.0</div>
+    <div class="cover-ver">VERSIONE 0.6.1 · GPL-3.0</div>
   </div>
   <div class="cover-hero">
     <div class="cover-kicker">Guida Completa “For Dummies” — Dalla A alla Z</div>
@@ -265,7 +270,7 @@
       <div class="cover-badge">Validazione colour-science 0.4.7 (12/12 PASS)</div>
     </div>
     <div class="cover-shot">
-      <img src="../.temp/d65-dark-grayscale-ddc.png" alt="Schermata principale D65Cal 0.6.0">
+      <img src="../.temp/d65-dark-grayscale-ddc.png" alt="Schermata principale D65Cal 0.6.1">
     </div>
   </div>
   <div class="cover-foot">
@@ -491,7 +496,7 @@
   <h2>4.2 Pannello <code>Source · Generatore &amp; HDMI</code> (+ Signal Integrity Check)</h2>
   <figure>
     <img src="../.temp/d65-dark-source-audit.png" alt="Pannello Source con Signal Integrity Check">
-    <figcaption><strong>Figura 2:</strong> Il pannello <em>Source</em> aperto a destra mostra i 6 semafori del <strong>Signal Integrity Check</strong> (nell'esempio reale ha rilevato <code>YCbCr 4:2:0</code>, <code>Luce Notturna: Spenta</code>, una LUT GPU alterata e ha ispezionato a livello binario il profilo ICC!) e i due pulsanti <code>Test 4:4:4 (1px)</code> e <code>Test Clipping (0–255)</code>.</figcaption>
+    <figcaption><strong>Figura 2:</strong> Il pannello <em>Source</em> aperto a destra mostra i semafori del <strong>Signal Integrity Check</strong> (nell'esempio reale ha rilevato <code>YCbCr 4:2:0</code>, <code>Luce Notturna: Spenta</code>, <code>LUT NON LINEARE (dev 4326)</code>, tag binario <code>MS00 · WCS</code> in <code>CalibratedDisplayProfile-5.icc</code> e <code>Calibrazione WCS: ATTIVA</code>!) più i test visivi 1:1.</figcaption>
   </figure>
   <table>
     <thead><tr><th style="width:31%">Controllo</th><th style="width:69%">Spiegazione completa</th></tr></thead>
@@ -500,14 +505,15 @@
       <tr><td><strong>Uscita HDMI (DirectX 11) + <span class="btn-chip">↻</span></strong></td><td>Sceglie su quale monitor/TV inviare i pattern a schermo intero (se hai 2 schermi, D65Cal preseleziona lo schermo esterno/TV). Il tasto <span class="btn-chip">↻</span> aggiorna la lista se colleghi il cavo HDMI a programma aperto.</td></tr>
       <tr><td><strong>Range Livelli Buffer</strong></td><td>• <strong>RGB Full (0–255 / 0–1023):</strong> scelta standard per PC Windows + TV su <em>Livello nero HDMI: Auto/Normale</em>.<br>• <strong>RGB Limited Passthrough (16–235 / 64–940):</strong> invia codici video Limited su swapchain Full (consente test BTB/WTW se il TV è impostato su <em>Livello nero HDMI: Basso</em>).<br>• <strong>RGB Limited DXGI Studio:</strong> delega lo spazio Studio al driver DXGI.</td></tr>
       <tr><td><strong>Finestra (%) · Sfondo (%) · APL (%) · ☑ APL costante</strong></td><td><strong>Finestra (%):</strong> dimensione del quadrato colorato al centro (<code>10%</code> è lo standard per TV FALD/OLED). <strong>Sfondo (%):</strong> livello grigio del contorno (<code>0%</code> = nero). <strong>☑ APL di segnale costante:</strong> calcola automaticamente lo sfondo in <em>luminanza fisica lineare</em> per mantenere costante l'Average Picture Level dello schermo (es. 20%) tra un patch e l'altro. Premi <span class="btn-chip btn-primary">Applica Sorgente</span> per confermare.</td></tr>
-      <tr><td><span class="btn-chip">Verifica RGB 4:4:4 / LUT / ICC</span></td><td>Esegue in tempo reale 6 controlli API Windows universali (AMD/NVIDIA/Intel) + <strong>Soft Gate</strong> prima delle misure reali (avvisa in caso di errori critici senza mai bloccare forzatamente, e salva lo stato nel report):<br>
-        1) <strong>Formato Pixel:</strong> verde solo se <code>RGB 4:4:4</code> (rosso se <code>YCbCr 4:2:0</code>!).<br>
-        2) <strong>SDR/HDR &amp; Profondità:</strong> usa <code>ADVANCED_COLOR_INFO_2</code> su Windows 11 24H2+ (con fallback Windows 10) e segnala subito se HDR è attivo ma bloccato a <code>8 bpc</code> per banda HDMI 2.0.<br>
-        3) <strong>Luce Notturna:</strong> legge in sola lettura lo stato di <em>Luce Notturna</em> Windows (intercetta alterazioni DWM anche in HDR!).<br>
-        4) <strong>LUT GPU / VCGT:</strong> legge la Gamma Ramp hardware (<code>GetDeviceGammaRamp</code>) con nota esplicita quando HDR è attivo.<br>
-        5) <strong>Profilo ICC (parser binario):</strong> apre realmente il file <code>.icc/.icm</code> e scansiona i tag binari <code>vcgt</code>, <code>MHC2</code> (Windows 11/HDR) e <code>cicp</code>.<br>
-        6) <strong>Uscita Fisica:</strong> risoluzione reale e frequenza in Hz.</td></tr>
-      <tr><td><strong>☐ LUT GPU 1:1 temporanea (solo SDR)</strong></td><td>Opzionale (disattiva di default, consentita <strong>solo in SDR</strong> e bloccata in HDR): salva su disco la LUT corrente del monitor (<code>gpu-lut-recovery.json</code>) <em>prima</em> di applicare una ramp lineare 1:1, verifica tramite readback immediato che il driver l'abbia accettata e la ripristina automaticamente a fine sessione (e propone il ripristino al riavvio in caso di crash anomalo).</td></tr>
+      <tr><td><span class="btn-chip">Verifica RGB 4:4:4 / LUT / ICC</span></td><td>Esegue in tempo reale i controlli API Windows universali (AMD/NVIDIA/Intel) + <strong>Soft Gate</strong> prima delle misure reali (salva l'audit e lo stato LUT effettivo nel report):<br>
+        1) <strong>Formato Pixel:</strong> verde solo se <code>RGB 4:4:4</code> (rosso se <code>YCbCr 4:2:0</code>).<br>
+        2) <strong>SDR/HDR &amp; Profondità:</strong> usa <code>ADVANCED_COLOR_INFO_2</code> su Win11 24H2+ (fallback Win10) e segnala subito HDR bloccato a <code>8 bpc</code> (HDMI 2.0).<br>
+        3) <strong>Luce Notturna:</strong> legge in sola lettura lo stato di <em>Luce Notturna</em> Windows (anche in HDR).<br>
+        4) <strong>LUT GPU / VCGT:</strong> legge la Gamma Ramp hardware (<code>GetDeviceGammaRamp</code>).<br>
+        5) <strong>Profilo ICC (parser binario):</strong> scansiona i tag <code>vcgt</code>, <code>MHC2</code>, <code>MS00</code> (Microsoft WCS / <code>dccw.exe</code>) e <code>cicp</code>.<br>
+        6) <strong>Calibrazione WCS &amp; Software LUT:</strong> legge lo stato WCS Windows (<code>mscms.dll</code>) e segnala in giallo (come <em>sospetti</em>, mai come interferenza accertata finché la LUT non cambia) processi noti quali <code>CPKeeper</code>, <code>DisplayCAL-apply-profiles</code> e <code>f.lux</code>.<br>
+        7) <strong>Uscita Fisica:</strong> risoluzione reale e frequenza in Hz.</td></tr>
+      <tr><td><strong>☐ LUT GPU 1:1 temporanea (solo SDR)</strong></td><td>Opzionale (disattiva di default, solo SDR, bloccata in HDR). Se <strong>attiva</strong>: salva la LUT corrente su disco (<code>gpu-lut-recovery.json</code>), impone una ramp 1:1 <strong>fail-closed</strong> (interrompe se non verificabile via readback), controlla la LUT <strong>prima e dopo ogni singola replica</strong> e verifica il ripristino via readback prima di finalizzare il report (conservando il backup in ogni percorso di errore). Se <strong>disattiva</strong>: monitora comunque la stabilità della LUT originale (anche non lineare) rispetto alla baseline di sessione. Se un software esterno (es. CPKeeper) modifica la LUT in corsa: invalida la lettura, sospende la sessione e in AutoCal esegue il rollback sicuro del TV.</td></tr>
       <tr><td><span class="btn-chip">Test 4:4:4 (1px)</span></td><td>Apre un pattern DirectX 11 bit-esatto a <strong>1 singolo pixel fisico</strong> (righe verticali/orizzontali Rosso/Blu, Magenta/Verde, scacchiera 1:1 e testo bitmap 1px senza smoothing). Se le righe/lettere da 1px sono nitide (con Nitidezza TV = 0), stai davvero uscendo in <strong>RGB 4:4:4 puro 1:1</strong>! Premi <kbd>Esc</kbd> o fai click sullo schermo per chiudere.</td></tr>
       <tr><td><span class="btn-chip">Test Clipping (0–255)</span></td><td>Mostra nella metà alta le barre <em>Near-Black</em> (<code>0..32</code> con marcatore su <code>16</code>) e nella metà bassa le barre <em>Near-White</em> (<code>224..255</code> con marcatore su <code>235</code>) per verificare ad occhio che Full/Limited tra PC e TV siano allineati. Premi <kbd>Esc</kbd> o click per chiudere.</td></tr>
       <tr><td><strong>Generatore Manuale RGB</strong></td><td>Tre caselle <code>R</code>, <code>G</code>, <code>B</code> (0–255 in SDR, 0–1023 in HDR10) + <span class="btn-chip">Misura</span> per proiettare e misurare un colore esatto scelto da te.</td></tr>
@@ -692,7 +698,7 @@
 
   <ol class="step-list">
     <li><span class="step-num">1</span><strong>Prepara PC e TV:</strong> Windows con <strong>Usa HDR = OFF</strong>, profilo colore/VCGT azzerati in <code>colorcpl</code>, Luce Notturna OFF, 4K 60 Hz RGB Full 8-bit. Sul TV: <em>Modalità Film</em>, <em>Warm2</em>, <em>Ottimizzazione contrasto = Off</em>, <em>Nitidezza = 0</em>, <em>Digital Clean View = Off</em>, <em>BT.1886</em>, <em>Segnale di ingresso Plus = ON</em>. Scalda il TV 20 minuti e posiziona la sonda al centro.</li>
-    <li><span class="step-num">2</span><strong>Configura Sonda e Controlla il Segnale:</strong> avvia <code>D65Cal.exe</code>. Verifica in alto a sinistra <code>SDR · Rec.709 / BT.1886</code>. Apri <span class="btn-chip">● Meter</span> → seleziona <em>Sonda ArgyllCMS + Pattern HDMI</em> → clicca <span class="btn-chip">Find Meter</span> → scegli il tuo <code>.ccss</code> (se disponibile). Poi apri <span class="btn-chip">● Source</span> (oppure clicca <code>Segnale 4:4:4 &amp; Clipping</code> a sinistra) → verifica i <strong>6 semafori</strong> del <strong>Signal Integrity Check</strong>: <strong>RGB 4:4:4</strong>, <strong>SDR</strong>, <strong>Luce Notturna Spenta</strong>, <strong>LUT 1:1</strong> e <strong>ICC senza VCGT/MHC2</strong> devono essere verdi (opzionale: clicca <span class="btn-chip">Test 4:4:4 (1px)</span> e <span class="btn-chip">Test Clipping</span> per una conferma visiva in 10 secondi).</li>
+    <li><span class="step-num">2</span><strong>Configura Sonda e Controlla il Segnale:</strong> avvia <code>D65Cal.exe</code>. Verifica in alto a sinistra <code>SDR · Rec.709 / BT.1886</code>. Apri <span class="btn-chip">● Meter</span> → seleziona <em>Sonda ArgyllCMS + Pattern HDMI</em> → clicca <span class="btn-chip">Find Meter</span> → scegli il tuo <code>.ccss</code> (se disponibile). Poi apri <span class="btn-chip">● Source</span> (oppure clicca <code>Segnale 4:4:4 &amp; Clipping</code> a sinistra) → verifica i semafori del <strong>Signal Integrity Check</strong>: <strong>RGB 4:4:4</strong>, <strong>SDR</strong>, <strong>Luce Notturna Spenta</strong>, <strong>LUT 1:1</strong>, <strong>ICC senza VCGT/MHC2/MS00</strong> e nessun locker LUT attivo (es. CPKeeper in pausa). Opzionale: clicca <span class="btn-chip">Test 4:4:4 (1px)</span> e <span class="btn-chip">Test Clipping</span> per una conferma visiva in 10 secondi.</li>
     <li><span class="step-num">3</span><strong>Associa il Samsung Q90T e fai il Backup Integrale (OBBLIGATORIO!):</strong> apri <span class="btn-chip">● Display</span> → inserisci l'IP del TV → clicca <span class="btn-chip btn-primary">Associa e Leggi</span> (conferma SHA-256 + popup sul TV). Controlla l'Audit in basso (correggi eventuali avvisi gialli). Poi clicca <span class="btn-chip btn-primary">Crea Backup Completo (SHA-256)</span> e attendi la conferma dei 60 valori WB20 + 18 CMS salvati.</li>
     <li><span class="step-num">4</span><strong>Misura Pre-Calibration (fotografia iniziale):</strong> vai su Pagina 1 (<code>Pre-Calibration</code>) e premi <span class="btn-chip btn-primary">▦ Leggi Serie</span> nella barra in basso. Al termine annota i KPI (es. <em>ΔE Medio Prima</em>). In automatico D65Cal ancora <code>Relative Y</code> al bianco e nero reali del tuo TV.</li>
     <li><span class="step-num">5</span><strong>Regola la Luminosità pannello (<code>Backlight</code>):</strong> vai su Pagina 4 (<code>Luminance &amp; Black Level</code>), premi <code>Bianco 100%</code>, poi <span class="btn-chip">⟳ Continua</span> (<kbd>C</kbd>). Regola <code>Backlight</code> sul telecomando (o via <span class="btn-chip">⊞ DDC</span> se hai sbloccato la scrittura) fino a leggere <strong>100–120 nit</strong> (stanza buia) o <strong>140–160 nit</strong> (stanza con luce). Premi <kbd>Esc</kbd> per fermare, poi apri <span class="btn-chip">⚙ Targets</span> e premi <span class="btn-chip">Misura W/B</span> per fissare il nuovo ancoraggio <code>Relative Y</code>.</li>
@@ -747,7 +753,7 @@
   <h1><span class="chap">Capitolo 10</span>Risoluzione Problemi, Validazione Numerica &amp; Glossario</h1>
 
   <h2>10.1 Problemi comuni e soluzione rapida</h2>
-  <table>
+  <table class="compact-tbl" style="margin:4px 0 8px">
     <thead><tr><th style="width:30%">Problema / Messaggio</th><th style="width:32%">Causa più probabile</th><th style="width:38%">Soluzione in 10 secondi</th></tr></thead>
     <tbody>
       <tr>
@@ -761,9 +767,9 @@
         <td>Sul TV: <em>Impostazioni → Generali → Gestione dispositivi esterni → Segnale di ingresso Plus</em> → ON sulla porta HDMI del PC.</td>
       </tr>
       <tr>
-        <td>Signal Check rosso: <code>LUT GPU NON LINEARE</code> / <code>Profilo ICC</code></td>
-        <td>È attivo un profilo <code>CalibratedDisplayProfile</code> di Windows, DisplayCAL o Luce Notturna.</td>
-        <td><kbd>Win</kbd>+<kbd>R</kbd> → <code>colorcpl</code> → disattiva <em>"Usa calibrazione schermo di Windows"</em> e rimuovi profili custom; spegni Luce Notturna.</td>
+        <td>Signal Check rosso: <code>LUT GPU NON LINEARE</code> / <code>Profilo ICC [MS00]</code> o <code>INTERFERENZA LUT ACCERTATA</code></td>
+        <td>È attivo un profilo <code>CalibratedDisplayProfile</code> (MS00/WCS), DisplayCAL, Luce Notturna o un locker in background (es. <code>CPKeeper</code>) che riscrive la LUT durante la misura.</td>
+        <td>Metti in pausa/chiudi temporaneamente <code>CPKeeper</code> (o DisplayCAL loader); in <kbd>Win</kbd>+<kbd>R</kbd> → <code>colorcpl</code> disattiva <em>"Usa calibrazione schermo di Windows"</em> (oppure abilita <em>LUT GPU 1:1 temporanea</em> con locker fermo).</td>
       </tr>
       <tr>
         <td>Spyder5 non rilevata o errore OEM</td>
@@ -783,9 +789,9 @@
     </tbody>
   </table>
 
-  <h2>10.2 Validazione Numerica Indipendente (<code>colour-science 0.4.7</code>)</h2>
-  <p>Tutti i calcoli colorimetrici e i generatori di target di D65Cal 0.6.0 sono verificati numericamente senza codice condiviso tramite lo script riproducibile <code>validation/verify_metrology.py</code> (dipendenze bloccate in <code>validation/requirements.txt</code>) contro la libreria scientifica <strong>colour-science 0.4.7</strong> (<strong>12/12 suite PASS</strong> — validazione numerica indipendente, distinta da una certificazione formale di laboratorio accreditato):</p>
-  <table>
+  <h2 style="margin-top:8px">10.2 Validazione Numerica Indipendente (<code>colour-science 0.4.7</code>)</h2>
+  <p style="margin-bottom:4px">Tutti i calcoli colorimetrici e i generatori di target di D65Cal 0.6.1 sono verificati numericamente senza codice condiviso tramite lo script riproducibile <code>validation/verify_metrology.py</code> (dipendenze bloccate in <code>validation/requirements.txt</code>) contro la libreria scientifica <strong>colour-science 0.4.7</strong> (<strong>12/12 suite PASS</strong> — validazione numerica indipendente, distinta da una certificazione formale di laboratorio accreditato):</p>
+  <table class="compact-tbl" style="margin:4px 0 6px">
     <thead><tr><th>Verifica Indipendente</th><th>Campioni</th><th>Scarto Massimo Misurato</th><th>Esito</th></tr></thead>
     <tbody>
       <tr><td>RGB → XYZ (Rec.709 / P3-D65 / BT.2020) · XYZ → CIE L*a*b*</td><td>10.000</td><td><code>9.74e-11</code> (XYZ) · <code>3.21e-08</code> (Lab)</td><td><span class="pill-ok">PASS</span></td></tr>
@@ -798,8 +804,8 @@
     </tbody>
   </table>
 
-  <h2>10.3 Mini-Glossario “For Dummies”</h2>
-  <p style="font-size:8.0pt;line-height:1.40;margin-bottom:4px;">
+  <h2 style="margin-top:6px">10.3 Mini-Glossario “For Dummies”</h2>
+  <p style="font-size:7.6pt;line-height:1.34;margin-bottom:3px;">
     <strong>ABL / FALD:</strong> meccanismi con cui OLED (ABL) o LCD a zone LED (FALD) regolano la luminosità al variare della dimensione della finestra bianca. ·
     <strong>APL:</strong> luminosità media dell'intero fotogramma (%). ·
     <strong>bpc:</strong> bit per singolo canale colore (<code>8 bpc</code> = 256 livelli SDR; <code>10 bpc</code> = 1.024 livelli HDR10). ·
@@ -817,8 +823,8 @@
     <strong>SHA-256:</strong> impronta digitale crittografica che garantisce che un file di backup non sia stato modificato o corrotto.
   </p>
 
-  <div class="footer-note">
-    <strong>D65Cal 0.6.0</strong> — Copyright © 2026 <strong>tommaso82</strong> · Software libero rilasciato sotto licenza <strong>GNU GPL-3.0</strong> · https://github.com/tommaso82/d65cal
+  <div class="footer-note" style="margin-top:6px;padding-top:4px">
+    <strong>D65Cal 0.6.1</strong> — Copyright © 2026 <strong>tommaso82</strong> · Software libero rilasciato sotto licenza <strong>GNU GPL-3.0</strong> · https://github.com/tommaso82/d65cal
   </div>
 </section>
 

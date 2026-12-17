@@ -230,7 +230,7 @@ namespace D65Cal {
             Assert(customIcc.HasFail && customIcc.Items.Any(x => x.Check == "Profilo ICC" && x.Severity == "warn"), "Audit rileva VCGT fail + profilo ICC custom warn");
 
             var liveAudit = SignalAudit.Inspect("", false);
-            Assert(liveAudit.Width > 0 && liveAudit.Items.Count == 6, "Live Windows SignalAudit.Inspect eseguito (6 controlli)");
+            Assert(liveAudit.Width > 0 && liveAudit.Items.Count >= 6, "Live Windows SignalAudit.Inspect eseguito (>=6 controlli)");
         }
 
         static void SamsungReadWriteTests() {
@@ -1140,6 +1140,236 @@ namespace D65Cal {
             Assert(StudioTheme.AppIcon != null && StudioTheme.AppIcon.Width >= 16, "icona embedded D65Cal.icon.ico caricata correttamente");
         }
 
+        static byte[] MakeSyntheticIccWithTagPayload(string tag, byte[] payload) {
+            int dataOffset = 144;
+            byte[] b = new byte[dataOffset + payload.Length];
+            b[36] = (byte)'a'; b[37] = (byte)'c'; b[38] = (byte)'s'; b[39] = (byte)'p';
+            b[131] = 1; // 1 tag
+            for (int k = 0; k < 4; k++) b[132 + k] = (byte)tag[k];
+            b[136] = (byte)((dataOffset >> 24) & 0xFF);
+            b[137] = (byte)((dataOffset >> 16) & 0xFF);
+            b[138] = (byte)((dataOffset >> 8) & 0xFF);
+            b[139] = (byte)(dataOffset & 0xFF);
+            int len = payload.Length;
+            b[140] = (byte)((len >> 24) & 0xFF);
+            b[141] = (byte)((len >> 16) & 0xFF);
+            b[142] = (byte)((len >> 8) & 0xFF);
+            b[143] = (byte)(len & 0xFF);
+            Buffer.BlockCopy(payload, 0, b, dataOffset, payload.Length);
+            return b;
+        }
+
+        static void Hardening061Tests() {
+            // 1) Microsoft WCS ICC MS00 tag parsing (calibration OneDimensionLut -> fail; generic MS00 -> warn)
+            byte[] ms00CalPayload = Encoding.Unicode.GetBytes("<ColorDeviceModel><OneDimensionLut><Calibration/></OneDimensionLut></ColorDeviceModel>");
+            var iccMs00Cal = SignalAudit.ParseIccBytes(MakeSyntheticIccWithTagPayload("MS00", ms00CalPayload));
+            Assert(iccMs00Cal.ValidHeader && iccMs00Cal.HasMs00 && iccMs00Cal.Ms00HasCalibration,
+                   "0.6.1 parser ICC MS00 rileva OneDimensionLut/Calibration UTF-16LE");
+            var audMs00Cal = new SignalAuditResult {
+                ColorEncoding = 0, BitsPerChannel = 8, HdrEnabled = false,
+                GammaRampReadable = true, GammaRampLinear = true,
+                IccQuerySucceeded = true, IccProfile = "CalibratedDisplayProfile-5.icc", IccInfo = iccMs00Cal,
+                NightLightKnown = true, NightLightEnabled = false
+            };
+            SignalAudit.Evaluate(audMs00Cal, false);
+            Assert(audMs00Cal.HasFail && audMs00Cal.Items.Any(i => i.Check == "Profilo ICC" && i.Severity == "fail" && i.Value.Contains("MS00")),
+                   "0.6.1 profilo ICC con MS00 calibration valutato fail");
+
+            byte[] ms00PlainPayload = Encoding.Unicode.GetBytes("<ColorDeviceModel><GamutBoundary/></ColorDeviceModel>");
+            var iccMs00Plain = SignalAudit.ParseIccBytes(MakeSyntheticIccWithTagPayload("MS00", ms00PlainPayload));
+            Assert(iccMs00Plain.ValidHeader && iccMs00Plain.HasMs00 && !iccMs00Plain.Ms00HasCalibration,
+                   "0.6.1 parser ICC MS00 senza LUT calibrazione");
+            var audMs00Plain = new SignalAuditResult {
+                ColorEncoding = 0, BitsPerChannel = 8, HdrEnabled = false,
+                GammaRampReadable = true, GammaRampLinear = true,
+                IccQuerySucceeded = true, IccProfile = "CustomWcs.icc", IccInfo = iccMs00Plain,
+                NightLightKnown = true, NightLightEnabled = false
+            };
+            SignalAudit.Evaluate(audMs00Plain, false);
+            Assert(!audMs00Plain.HasFail && audMs00Plain.Items.Any(i => i.Check == "Profilo ICC" && i.Severity == "warn" && i.Value.Contains("MS00")),
+                   "0.6.1 profilo ICC MS00 generico valutato warn");
+
+            // 2) WCS Calibration Management state (warn when enabled, ok when disabled)
+            var audWcsOn = new SignalAuditResult {
+                ColorEncoding = 0, BitsPerChannel = 8, HdrEnabled = false,
+                GammaRampReadable = true, GammaRampLinear = true,
+                IccQuerySucceeded = true, IccProfile = "sRGB Color Space Profile.icm", IccInfo = new IccInspection { FileReadable = true, ValidHeader = true },
+                NightLightKnown = true, NightLightEnabled = false,
+                WcsCalibrationKnown = true, WcsCalibrationEnabled = true
+            };
+            SignalAudit.Evaluate(audWcsOn, false);
+            Assert(!audWcsOn.HasFail && audWcsOn.Items.Any(i => i.Check == "Calibrazione WCS" && i.Severity == "warn"),
+                   "0.6.1 WCS Calibration Management attivo valutato warn");
+            audWcsOn.WcsCalibrationEnabled = false;
+            SignalAudit.Evaluate(audWcsOn, false);
+            Assert(audWcsOn.AllOk && audWcsOn.Items.Any(i => i.Check == "Calibrazione WCS" && i.Severity == "ok"),
+                   "0.6.1 WCS Calibration Management disattivo valutato ok");
+
+            // 3) Suspect background LUT processes vs Confirmed interference (presence alone is warn, never fail!)
+            var det = SignalAudit.DetectLutLockers(new[] { "explorer", "CPKeeper", "DisplayCAL-apply-profiles", "flux", "D65Cal" });
+            Assert(det.Count == 3 && det.Any(x => x.Contains("CPKeeper")) && det.Any(x => x.Contains("DisplayCAL")) && det.Any(x => x.Contains("flux")),
+                   "0.6.1 DetectLutLockers riconosce CPKeeper, DisplayCAL e flux");
+            Assert(SignalAudit.DetectLutLockers(new[] { "explorer", "D65Cal", "svchost" }).Count == 0,
+                   "0.6.1 DetectLutLockers pulito senza processi LUT");
+            var audSuspect = new SignalAuditResult {
+                ColorEncoding = 0, BitsPerChannel = 8, HdrEnabled = false,
+                GammaRampReadable = true, GammaRampLinear = true,
+                IccQuerySucceeded = true, IccProfile = "sRGB Color Space Profile.icm", IccInfo = new IccInspection { FileReadable = true, ValidHeader = true },
+                NightLightKnown = true, NightLightEnabled = false,
+                ActiveLutLockers = new List<string> { "CPKeeper (Color Profile Keeper)" }
+            };
+            SignalAudit.Evaluate(audSuspect, false);
+            Assert(!audSuspect.HasFail && audSuspect.Items.Any(i => i.Check == "Software LUT (sospetti)" && i.Severity == "warn" && i.Detail.IndexOf("non prova di interferenza", StringComparison.OrdinalIgnoreCase) >= 0),
+                   "0.6.1 presenza processo LUT segnalata come sospetto (warn) e mai come interferenza accertata (fail)");
+
+            // 4) GpuLutGuard.CheckRampMatchesExpected: 1:1 enforced AND non-linear baseline stability + HDR handling
+            ushort[] linR = new ushort[256], linG = new ushort[256], linB = new ushort[256];
+            ushort[] nonLinR = new ushort[256], nonLinG = new ushort[256], nonLinB = new ushort[256];
+            ushort[] driftedG = new ushort[256];
+            for (int i = 0; i < 256; i++) {
+                linR[i] = linG[i] = linB[i] = (ushort)(i * 257);
+                nonLinR[i] = (ushort)(i * 250);
+                nonLinG[i] = (ushort)(i * 240);
+                nonLinB[i] = (ushort)(i * 255);
+                driftedG[i] = (ushort)(i == 200 ? Math.Min(65535, nonLinG[i] + 900) : nonLinG[i]);
+            }
+            int d;
+            Assert(GpuLutGuard.CheckRampMatchesExpected(true, nonLinR, nonLinG, nonLinB, linR, linG, linB, out d) && d == 0,
+                   "0.6.1 CheckRampMatchesExpected(1:1) accetta ramp lineare");
+            Assert(!GpuLutGuard.CheckRampMatchesExpected(true, nonLinR, nonLinG, nonLinB, nonLinR, nonLinG, nonLinB, out d) && d > 128,
+                   "0.6.1 CheckRampMatchesExpected(1:1) rifiuta ramp non lineare");
+            Assert(GpuLutGuard.CheckRampMatchesExpected(false, nonLinR, nonLinG, nonLinB, nonLinR, nonLinG, nonLinB, out d) && d == 0,
+                   "0.6.1 CheckRampMatchesExpected(baseline) accetta LUT non lineare stabile");
+            Assert(!GpuLutGuard.CheckRampMatchesExpected(false, nonLinR, nonLinG, nonLinB, nonLinR, driftedG, nonLinB, out d) && d >= 900,
+                   "0.6.1 CheckRampMatchesExpected(baseline) rileva variazione rispetto a baseline non lineare");
+            // HDR: enforceLinearMode=true throws, enforceLinearMode=false safely becomes no-op
+            Throws<InvalidOperationException>(() => new GpuLutGuard("", true, null, null, true));
+            using (var hdrNoOp = new GpuLutGuard("", true, null, null, false)) {
+                Assert(!hdrNoOp.HasBaseline && !hdrNoOp.Active && hdrNoOp.VerifyStillLinear("test") == "",
+                       "0.6.1 GpuLutGuard(HDR, enforceLinear=false) resta no-op sicuro");
+            }
+            Assert(GpuLutGuard.BuildAuditOnlySummary(null, true).Contains("HDR10"), "0.6.1 BuildAuditOnlySummary HDR10");
+            Assert(GpuLutGuard.BuildAuditOnlySummary(audMs00Plain, false).Contains("lineare 1:1"), "0.6.1 BuildAuditOnlySummary SDR lineare");
+
+            // 5) Per-replica LUT verification (before & after EVERY replica) + strict measurement invalidation
+            var sdr = new Setup { Hdr = false, White = 100.0, Black = 0.01, RelativeSdr = false, Repeat = 3, DarkRepeat = 5, Strategy = AcquisitionStrategy.StrictLab };
+            var cm = new CountingFlakyMeter();
+            var stages = new List<string>();
+            int recorded = 0;
+            var engOk = new Engine {
+                C = sdr,
+                Meter = cm,
+                Record = (ph, rd) => recorded++,
+                CheckLutIntegrity = st => { stages.Add(st); return ""; }
+            };
+            engOk.Sample(Patterns.Gray(sdr, 80), "Test");
+            Assert(cm.TotalReads == 3 && recorded == 1 && stages.Count == 6 &&
+                   stages[0].Contains("prima di") && stages[1].Contains("dopo") &&
+                   stages[4].Contains("replica 3/3") && stages[5].Contains("replica 3/3"),
+                   "0.6.1 verifica LUT eseguita prima e dopo OGNI singola replica (6 check per 3 repliche)");
+
+            // Interference BEFORE replica 2/3 -> throws immediately, stops before meter read #2, 0 records saved!
+            cm.TotalReads = 0; recorded = 0; int callIdx = 0;
+            var engFailPre = new Engine {
+                C = sdr,
+                Meter = cm,
+                Record = (ph, rd) => recorded++,
+                CheckLutIntegrity = st => (++callIdx == 3) ? "INTERFERENZA LUT ACCERTATA (" + st + "): simulata pre-replica 2" : ""
+            };
+            Throws<InvalidOperationException>(() => engFailPre.Sample(Patterns.Gray(sdr, 80), "Test"));
+            Assert(cm.TotalReads == 1 && recorded == 0,
+                   "0.6.1 interferenza prima della replica 2/3 interrompe subito senza leggere ne registrare il patch");
+
+            // Interference AFTER replica 1/3 -> throws immediately after read #1, 0 records saved (invalidated!)
+            cm.TotalReads = 0; recorded = 0; callIdx = 0;
+            var engFailPost = new Engine {
+                C = sdr,
+                Meter = cm,
+                Record = (ph, rd) => recorded++,
+                CheckLutIntegrity = st => (++callIdx == 2) ? "INTERFERENZA LUT ACCERTATA (" + st + "): simulata post-replica 1" : ""
+            };
+            Throws<InvalidOperationException>(() => engFailPost.Sample(Patterns.Gray(sdr, 80), "Test"));
+            Assert(cm.TotalReads == 1 && recorded == 0,
+                   "0.6.1 interferenza dopo la replica 1/3 invalida la misura senza mai registrarla");
+
+            // AnchorSdr black loop MUST NOT swallow InvalidOperationException from LUT interference!
+            var sdrRel = sdr.Clone();
+            sdrRel.RelativeSdr = true;
+            cm.TotalReads = 0;
+            var engAnchorFail = new Engine {
+                C = sdrRel,
+                Meter = cm,
+                CheckLutIntegrity = st => st.Contains("Nero 0%") ? "INTERFERENZA LUT ACCERTATA (" + st + "): nero" : ""
+            };
+            Throws<InvalidOperationException>(() => engAnchorFail.AnchorSdr(true));
+
+            // 6) AutoCal safe TV rollback on mid-calibration LUT interference!
+            var autoCfg = new Setup { Hdr = false, RelativeSdr = false, Repeat = 2, DarkRepeat = 2, Limit = 40, Meter = "SIM" };
+            var autoTv = new VirtualTv(autoCfg);
+            int[] origSnap = (int[])autoTv.Snapshot().Clone();
+            bool tvModifiedWhenFaultHit = false;
+            string autoErr = "";
+            string repHtmlPath, repLogPath, repAudPath;
+            using (var repAuto = new Report(autoCfg, "Test 0.6.1 AutoCal Rollback su Interferenza LUT")) {
+                var engAuto = new Engine {
+                    C = autoCfg,
+                    Meter = autoTv,
+                    Log = repAuto.Log,
+                    Record = repAuto.Record,
+                    CheckLutIntegrity = st => {
+                        if (!autoTv.Snapshot().SequenceEqual(origSnap)) {
+                            tvModifiedWhenFaultHit = true;
+                            return "INTERFERENZA LUT ACCERTATA (" + st + "): CPKeeper simulato mid-AutoCal";
+                        }
+                        return "";
+                    }
+                };
+                try {
+                    engAuto.Auto(autoTv, repAuto.FileName("backup.json"), false);
+                } catch (InvalidOperationException ex) {
+                    autoErr = ex.Message;
+                }
+                repAuto.LutSessionSummary = "LUT GPU: INTERFERENZA ACCERTATA — " + autoErr + " · ripristino originale VERIFICATO (diff 0)";
+                repAuto.Complete("Errore · " + autoErr);
+                repHtmlPath = repAuto.FileName("report.html");
+                repLogPath = repAuto.FileName("registro.txt");
+                repAudPath = repAuto.FileName("signal-audit.json");
+            }
+
+            Assert(tvModifiedWhenFaultHit && autoErr.Contains("INTERFERENZA LUT ACCERTATA"),
+                   "0.6.1 AutoCal rileva interferenza LUT dopo modifica registri TV");
+            Assert(autoTv.Snapshot().SequenceEqual(origSnap),
+                   "0.6.1 AutoCal esegue rollback completo del TV su interferenza LUT");
+
+            string html = File.ReadAllText(repHtmlPath);
+            string logTxt = File.ReadAllText(repLogPath);
+            string audJson = File.ReadAllText(repAudPath);
+            Assert(html.Contains("INTERFERENZA ACCERTATA") && html.Contains("ripristino originale VERIFICATO (diff 0)") && html.Contains("class='bad'"),
+                   "0.6.1 report.html riporta stato LUT effettivo e ripristino verificato con evidenziazione");
+            Assert(logTxt.Contains("ripristino originale VERIFICATO (diff 0)") && logTxt.Contains("Rollback"),
+                   "0.6.1 registro.txt documenta rollback TV e ripristino LUT verificato");
+            Assert(audJson.Contains("\"lutSessionSummary\"") && audJson.Contains("ripristino originale VERIFICATO"),
+                   "0.6.1 signal-audit.json include lutSessionSummary");
+
+            // 7) Report finalization with clean 1:1 verified restore + MS00/WCS/lockers DTO fields
+            using (var repOk = new Report(sdr, "Test 0.6.1 Report LUT 1:1 Verificata")) {
+                audMs00Cal.WcsCalibrationKnown = true;
+                audMs00Cal.WcsCalibrationEnabled = true;
+                audMs00Cal.ActiveLutLockers = new List<string> { "CPKeeper (Color Profile Keeper)" };
+                SignalAudit.Evaluate(audMs00Cal, false);
+                repOk.SignalCheck = audMs00Cal;
+                repOk.LutSessionSummary = "LUT GPU: 1:1 temporanea applicata e verificata prima e dopo ogni replica (dev 4326→0) · ripristino originale VERIFICATO (diff 0).";
+                repOk.Complete("Completata");
+                string htmlOk = File.ReadAllText(repOk.FileName("report.html"));
+                string jsonOk = File.ReadAllText(repOk.FileName("signal-audit.json"));
+                Assert(htmlOk.Contains("1:1 temporanea applicata e verificata") && htmlOk.Contains("ripristino originale VERIFICATO (diff 0)"),
+                       "0.6.1 report.html finale documenta LUT 1:1 effettiva e ripristino verificato");
+                Assert(jsonOk.Contains("\"iccMs00HasCalibration\":true") && jsonOk.Contains("\"wcsCalibrationEnabled\":true") &&
+                       jsonOk.Contains("CPKeeper") && jsonOk.Contains("\"lutSessionSummary\""),
+                       "0.6.1 signal-audit.json esporta iccMs00HasCalibration, wcsCalibrationEnabled, activeLutLockers e lutSessionSummary");
+            }
+        }
+
         static void RenderWpfPreviews() {
             var app = new System.Windows.Application();
             var win = new MainWindow();
@@ -1251,6 +1481,7 @@ namespace D65Cal {
                 Hardening053Tests();
                 Hardening054Tests();
                 Hardening060Tests();
+                Hardening061Tests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
                     foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {
