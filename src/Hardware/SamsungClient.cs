@@ -169,6 +169,11 @@ namespace D65Cal {
         string grant;
         int serial;
 
+        static readonly HashSet<string> GridInspectionWhitelist = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "WB20PointMode", "WB20P.Interval", "colorSpace", "colorSpace.Color"
+        };
+        int gridInspectionDepth;
+
         public const int PerOperationTimeoutMs = 7000;
         public const int PairOperationTimeoutMs = 45000;
         public const int GridFinallyTimeoutMs = 30000;
@@ -179,9 +184,18 @@ namespace D65Cal {
         public string CertFingerprint { get { return pin ?? ""; } }
         public bool IsPaired { get { return !string.IsNullOrEmpty(grant); } }
         public bool WriteUnlocked { get; private set; }
+        public bool IsGridInspectionActive { get { return gridInspectionDepth > 0; } }
         public SamsungSnapshot LastSnapshot { get; private set; }
         public RestoreVerificationReport LastRestoreVerification { get; private set; }
         internal bool IsMockTransport { get { return customTransport != null; } }
+
+        public static bool IsGridInspectionKey(string key) {
+            return !string.IsNullOrEmpty(key) && GridInspectionWhitelist.Contains(key);
+        }
+
+        bool CanWriteKey(string key) {
+            return WriteUnlocked || (gridInspectionDepth > 0 && IsGridInspectionKey(key));
+        }
 
         // Computes an overall rollback/restore + certification timeout proportional to the actual number of
         // base controls, WB20 nodes, and CMS axes (while each individual HTTP RPC enforces PerOperationTimeoutMs = 7s).
@@ -640,8 +654,10 @@ namespace D65Cal {
 
         // Write a single verified control with context check and readback confirmation!
         public Dictionary<string, object> WriteVerified(string key, object newValue, string expectedContext, CancellationToken cancel) {
-            if (!WriteUnlocked) {
-                throw new InvalidOperationException("Modalità scrittura TV bloccata. Sbloccare esplicitamente prima di modificare il TV.");
+            if (!CanWriteKey(key)) {
+                throw new InvalidOperationException(gridInspectionDepth > 0
+                    ? ("Ispezione griglie: scrittura bloccata sul controllo immagine '" + key + "' (consentiti solo i 4 selettori/toggle WB20 e CMS).")
+                    : "Modalità scrittura TV bloccata. Sbloccare esplicitamente prima di modificare il TV.");
             }
             var spec = SamsungProtocol.FindSpec(key);
             if (spec == null || !spec.Writable) {
@@ -983,11 +999,11 @@ namespace D65Cal {
         }
 
         // Moves ONLY a navigation selector (WB20P.Interval or colorSpace.Color) to read all grid points
-        // without touching any calibration slider value. Strictly forbidden in Read-Only mode (0 writes)
-        // and always requires an explicit non-empty TV context check + readback verification.
+        // without touching any calibration slider value. Strictly forbidden outside WriteUnlocked or an active
+        // scoped grid-inspection pass, and always requires an explicit non-empty TV context check + readback verification.
         public void SelectGridCursor(string selectorKey, string targetValue, string expectedContext, CancellationToken cancel) {
-            if (!WriteUnlocked) {
-                throw new InvalidOperationException("Modalità sola lettura (0 scritture): impossibile spostare il selettore " + selectorKey + ". Sbloccare prima la scrittura TV.");
+            if (!CanWriteKey(selectorKey)) {
+                throw new InvalidOperationException("Modalità sola lettura (0 scritture): impossibile spostare il selettore " + selectorKey + ".");
             }
             if (selectorKey != "WB20P.Interval" && selectorKey != "colorSpace.Color") {
                 throw new InvalidOperationException("Selettore non ammesso: " + selectorKey);
@@ -1049,18 +1065,17 @@ namespace D65Cal {
         }
 
         // Reads ALL 20 WB intervals (60 values) and ALL 6 CMS axes (18 values).
-        // When probeInactiveGrids == true and WriteUnlocked == true, follows the crash-safe 6-step protocol:
-        //   1) Persists & verifies read-only pre-probe backup (incl. initial toggles) to preProbePath BEFORE touching TV;
-        //   2) Temporarily activates inactive WB20 / CMS grids;
-        //   3) Reads all real stored values (validating ranges);
-        //   4) Restores selectors AND initial toggles in finally with fresh timeout token + readback verification.
+        // When allowGridInspection == true (default for 1-click Backup Completo / Leggi 20pt), opens an ephemeral
+        // 4-key navigation/toggle whitelist scope (WB20PointMode, WB20P.Interval, colorSpace, colorSpace.Color ONLY —
+        // NEVER any picture/RGB calibration slider!), persists a SHA-256 pre-probe state BEFORE touching the TV,
+        // restores selectors and toggles in finally, and immediately returns to Read-Only if WriteUnlocked was false.
         public SamsungSnapshot CaptureFullWithGrids(bool includeExtra, CancellationToken cancel, Action<string> progress) {
-            return CaptureFullWithGrids(includeExtra, false, null, cancel, progress, null, true, true);
+            return CaptureFullWithGrids(includeExtra, true, null, cancel, progress, null, true, true, true);
         }
 
         public SamsungSnapshot CaptureFullWithGrids(bool includeExtra, bool probeInactiveGrids, string preProbePath,
             CancellationToken cancel, Action<string> progress, Action<string> log = null,
-            bool readWb20 = true, bool readCms = true) {
+            bool readWb20 = true, bool readCms = true, bool allowGridInspection = true) {
             // STEP 1: Pure read-only capture of base + extended + toggles + device identity
             var snap = CaptureStructured(includeExtra, cancel, progress);
             if (!snap.ContextVerified) {
@@ -1076,9 +1091,9 @@ namespace D65Cal {
 
             bool wb20AlreadyOn = IsEq(wb20Mode, "On");
             bool cmsAlreadyCustom = IsEq(csMode, "Custom");
-            bool canStepSelectors = WriteUnlocked;
-            bool needTempWb20 = readWb20 && !wb20AlreadyOn && probeInactiveGrids && WriteUnlocked;
-            bool needTempCms = readCms && !cmsAlreadyCustom && probeInactiveGrids && WriteUnlocked;
+            bool canStepSelectors = WriteUnlocked || allowGridInspection;
+            bool needTempWb20 = readWb20 && !wb20AlreadyOn && probeInactiveGrids && canStepSelectors;
+            bool needTempCms = readCms && !cmsAlreadyCustom && probeInactiveGrids && canStepSelectors;
 
             // STEP 1B: Fail-closed disk persistence of pre-probe state BEFORE any temporary toggle on TV!
             if ((needTempWb20 || needTempCms) && string.IsNullOrEmpty(preProbePath)) {
@@ -1091,217 +1106,225 @@ namespace D65Cal {
                 if (log != null) log("Backup iniziale pre-ispezione salvato e verificato (SHA-256) su " + preProbePath);
             }
 
-            // STEP 2-4 (WB20): strictly ZERO writes when !WriteUnlocked; otherwise read active OR temporarily activate -> read 60 values -> restore & verify in finally!
-            if (readWb20 && !canStepSelectors) {
-                if (wb20AlreadyOn) {
-                    string activeInt, rs, gs, bs;
-                    int r, g, b;
-                    if (snap.Values.TryGetValue("WB20P.Interval", out activeInt) && SamsungProtocol.IsValidWb20Interval(activeInt) &&
-                        snap.Values.TryGetValue("WB20P.Red", out rs) && snap.Values.TryGetValue("WB20P.Green", out gs) && snap.Values.TryGetValue("WB20P.Blue", out bs) &&
-                        int.TryParse(rs, NumberStyles.Integer, CultureInfo.InvariantCulture, out r) &&
-                        int.TryParse(gs, NumberStyles.Integer, CultureInfo.InvariantCulture, out g) &&
-                        int.TryParse(bs, NumberStyles.Integer, CultureInfo.InvariantCulture, out b) &&
-                        r >= -50 && r <= 50 && g >= -50 && g <= 50 && b >= -50 && b <= 50) {
-                        snap.Wb20Grid[activeInt] = new[] { r, g, b };
-                        snap.Missing["WB20Grid"] = "modalità sola lettura (0 scritture): letto solo l'intervallo attivo " + activeInt + " (1/20); sbloccare scrittura per scorrere tutti i 20 intervalli";
-                    } else {
-                        snap.Missing["WB20Grid"] = "modalità sola lettura (0 scritture): navigazione 20 intervalli bloccata; sbloccare scrittura per backup integrale";
-                    }
-                } else {
-                    snap.Missing["WB20Grid"] = "WB20PointMode=" + (string.IsNullOrEmpty(wb20Mode) ? "sconosciuto" : wb20Mode) +
-                        " (griglia 20pt inattiva non letta in sola lettura 0 scritture; sbloccare scrittura per backup integrale o pre-AutoCal)";
-                }
-            } else if (readWb20 && (wb20AlreadyOn || needTempWb20)) {
-                string origInterval;
-                snap.Values.TryGetValue("WB20P.Interval", out origInterval);
-                bool tempActivated = false;
-                Exception restoreErr = null;
-                extraReport.AppendLine("\n— Griglia Completa WB 20 Punti (60 valori" + (needTempWb20 ? " · acquisita da inattiva" : "") + ") —");
-                try {
-                    if (needTempWb20) {
-                        if (string.IsNullOrEmpty(wb20Mode)) {
-                            throw new InvalidOperationException("Impossibile attivare WB20 temporaneamente: valore originale di WB20PointMode sconosciuto.");
-                        }
-                        if (progress != null) progress("Attivazione temporanea WB 20pt (stato iniziale salvato)…");
-                        // Record activation write-intent BEFORE sending RPC so drop-after-write STILL restores wb20Mode!
-                        tempActivated = true;
-                        WriteVerified("WB20PointMode", "On", ctx, cancel);
-                        if (string.IsNullOrEmpty(origInterval)) {
-                            origInterval = ReadSingleValue("WB20P.Interval", cancel) ?? "";
-                            if (!string.IsNullOrEmpty(origInterval)) snap.Values["WB20P.Interval"] = origInterval;
-                        }
-                        snap.InactiveGridsCaptured = true;
-                    }
-                    for (int step = 5; step <= 100; step += 5) {
-                        cancel.ThrowIfCancellationRequested();
-                        string interval = step.ToString(CultureInfo.InvariantCulture) + "%";
-                        if (progress != null) progress("Lettura WB 20pt · " + interval);
-                        if (!IsEq(ReadSingleValue("WB20P.Interval", cancel), interval)) {
-                            SelectGridCursor("WB20P.Interval", interval, ctx, cancel);
-                        }
-                        string rs = ReadSingleValue("WB20P.Red", cancel);
-                        string gs = ReadSingleValue("WB20P.Green", cancel);
-                        string bs = ReadSingleValue("WB20P.Blue", cancel);
-                        string verifyInt = ReadSingleValue("WB20P.Interval", cancel);
+            // Ephemeral Level-1 scope: authorizes ONLY the 4 navigation/toggle keys while reading/restoring grids,
+            // leaving WriteUnlocked unchanged (false in Read-Only mode) and blocking all picture/RGB writes!
+            bool enteredInspection = !WriteUnlocked && canStepSelectors;
+            if (enteredInspection) gridInspectionDepth++;
+            try {
+                // STEP 2-4 (WB20): strictly ZERO writes when !canStepSelectors; otherwise read active OR temporarily activate -> read 60 values -> restore & verify in finally!
+                if (readWb20 && !canStepSelectors) {
+                    if (wb20AlreadyOn) {
+                        string activeInt, rs, gs, bs;
                         int r, g, b;
-                        if (IsEq(verifyInt, interval) &&
+                        if (snap.Values.TryGetValue("WB20P.Interval", out activeInt) && SamsungProtocol.IsValidWb20Interval(activeInt) &&
+                            snap.Values.TryGetValue("WB20P.Red", out rs) && snap.Values.TryGetValue("WB20P.Green", out gs) && snap.Values.TryGetValue("WB20P.Blue", out bs) &&
                             int.TryParse(rs, NumberStyles.Integer, CultureInfo.InvariantCulture, out r) &&
                             int.TryParse(gs, NumberStyles.Integer, CultureInfo.InvariantCulture, out g) &&
                             int.TryParse(bs, NumberStyles.Integer, CultureInfo.InvariantCulture, out b) &&
                             r >= -50 && r <= 50 && g >= -50 && g <= 50 && b >= -50 && b <= 50) {
-                            snap.Wb20Grid[interval] = new[] { r, g, b };
-                            extraReport.AppendFormat(CultureInfo.InvariantCulture, "  {0,4} · R {1,3}  G {2,3}  B {3,3}\n", interval, r, g, b);
+                            snap.Wb20Grid[activeInt] = new[] { r, g, b };
+                            snap.Missing["WB20Grid"] = "modalità 0 scritture: letto solo l'intervallo attivo " + activeInt + " (1/20)";
                         } else {
-                            throw new IOException("Lettura incoerente o fuori intervallo [-50..50] WB 20 punti su " + interval +
-                                " (letto: " + (rs ?? "?") + "/" + (gs ?? "?") + "/" + (bs ?? "?") + ")");
+                            snap.Missing["WB20Grid"] = "modalità 0 scritture: navigazione 20 intervalli disabilitata";
                         }
-                    }
-                } finally {
-                    using (var rCts = new CancellationTokenSource(GridFinallyTimeoutMs)) {
-                        var rct = rCts.Token;
-                        Exception cursorErr = null;
-                        if (!string.IsNullOrEmpty(origInterval) && SamsungProtocol.IsValidWb20Interval(origInterval)) {
-                            try {
-                                string curMode = ReadSingleValue("WB20PointMode", rct);
-                                if (IsEq(curMode, "On")) {
-                                    if (progress != null) progress("Ripristino cursore WB 20pt su " + origInterval);
-                                    bool wInt;
-                                    WriteVerifiedIdempotentWithRetry("WB20P.Interval", origInterval, ctx, rct, log, out wInt);
-                                }
-                            } catch (Exception ex) {
-                                cursorErr = ex;
-                                if (log != null) log("ATTENZIONE · errore ripristino cursore WB20P.Interval: " + ex.Message);
-                            }
-                        }
-                        if (tempActivated) {
-                            try {
-                                if (progress != null) progress("Ripristino WB20PointMode → " + wb20Mode);
-                                bool w;
-                                WriteVerifiedIdempotentWithRetry("WB20PointMode", wb20Mode, ctx, rct, log, out w);
-                                string checkMode = ReadSingleValue("WB20PointMode", rct);
-                                if (!IsEq(checkMode, wb20Mode)) {
-                                    throw new IOException("Ripristino WB20PointMode non confermato (atteso " + wb20Mode + ", letto " + (checkMode ?? "null") + ").");
-                                }
-                            } catch (Exception ex) {
-                                restoreErr = ex;
-                                if (log != null) log("ATTENZIONE · errore ripristino stato iniziale WB20 dopo ispezione: " + ex.Message);
-                            }
-                        }
-                        if (restoreErr == null && cursorErr != null) restoreErr = cursorErr;
-                    }
-                }
-                if (restoreErr != null) {
-                    throw new IOException("Ripristino stato iniziale WB20 fallito dopo acquisizione griglia (backup pre-ispezione conservato): " + restoreErr.Message, restoreErr);
-                }
-            } else if (readWb20 && !wb20AlreadyOn) {
-                snap.Missing["WB20Grid"] = "WB20PointMode=" + (string.IsNullOrEmpty(wb20Mode) ? "sconosciuto" : wb20Mode) +
-                    " (griglia 20pt inattiva non letta; attivare l'ispezione delle griglie inattive per backup integrale o pre-AutoCal)";
-            }
-
-            // STEP 2-4 (CMS): strictly ZERO writes when !WriteUnlocked; otherwise read active OR temporarily activate -> read 18 values -> restore & verify in finally!
-            if (readCms && !canStepSelectors) {
-                if (cmsAlreadyCustom) {
-                    string activeAx, rs, gs, bs;
-                    int r, g, b;
-                    if (snap.Values.TryGetValue("colorSpace.Color", out activeAx) && !string.IsNullOrEmpty(activeAx) &&
-                        snap.Values.TryGetValue("colorSpace.Red", out rs) && snap.Values.TryGetValue("colorSpace.Green", out gs) && snap.Values.TryGetValue("colorSpace.Blue", out bs) &&
-                        int.TryParse(rs, NumberStyles.Integer, CultureInfo.InvariantCulture, out r) &&
-                        int.TryParse(gs, NumberStyles.Integer, CultureInfo.InvariantCulture, out g) &&
-                        int.TryParse(bs, NumberStyles.Integer, CultureInfo.InvariantCulture, out b) &&
-                        r >= 0 && r <= 100 && g >= 0 && g <= 100 && b >= 0 && b <= 100) {
-                        snap.CmsGrid[activeAx] = new[] { r, g, b };
-                        snap.Missing["CmsGrid"] = "modalità sola lettura (0 scritture): letto solo l'asse attivo " + activeAx + " (1/6); sbloccare scrittura per scorrere tutti i 6 assi";
                     } else {
-                        snap.Missing["CmsGrid"] = "modalità sola lettura (0 scritture): navigazione 6 assi CMS bloccata; sbloccare scrittura per backup integrale";
+                        snap.Missing["WB20Grid"] = "WB20PointMode=" + (string.IsNullOrEmpty(wb20Mode) ? "sconosciuto" : wb20Mode) +
+                            " (griglia 20pt inattiva non letta in modalità 0 scritture)";
                     }
-                } else {
-                    snap.Missing["CmsGrid"] = "colorSpace=" + (string.IsNullOrEmpty(csMode) ? "sconosciuto" : csMode) +
-                        " (griglia CMS inattiva non letta in sola lettura 0 scritture; sbloccare scrittura per backup integrale o pre-AutoCal)";
+                } else if (readWb20 && (wb20AlreadyOn || needTempWb20)) {
+                    string origInterval;
+                    snap.Values.TryGetValue("WB20P.Interval", out origInterval);
+                    bool tempActivated = false;
+                    Exception restoreErr = null;
+                    extraReport.AppendLine("\n— Griglia Completa WB 20 Punti (60 valori" + (needTempWb20 ? " · acquisita da inattiva" : "") + ") —");
+                    try {
+                        if (needTempWb20) {
+                            if (string.IsNullOrEmpty(wb20Mode)) {
+                                throw new InvalidOperationException("Impossibile attivare WB20 temporaneamente: valore originale di WB20PointMode sconosciuto.");
+                            }
+                            if (progress != null) progress("Attivazione temporanea WB 20pt (stato iniziale salvato)…");
+                            // Record activation write-intent BEFORE sending RPC so drop-after-write STILL restores wb20Mode!
+                            tempActivated = true;
+                            WriteVerified("WB20PointMode", "On", ctx, cancel);
+                            if (string.IsNullOrEmpty(origInterval)) {
+                                origInterval = ReadSingleValue("WB20P.Interval", cancel) ?? "";
+                                if (!string.IsNullOrEmpty(origInterval)) snap.Values["WB20P.Interval"] = origInterval;
+                            }
+                            snap.InactiveGridsCaptured = true;
+                        }
+                        for (int step = 5; step <= 100; step += 5) {
+                            cancel.ThrowIfCancellationRequested();
+                            string interval = step.ToString(CultureInfo.InvariantCulture) + "%";
+                            if (progress != null) progress("Lettura WB 20pt · " + interval);
+                            if (!IsEq(ReadSingleValue("WB20P.Interval", cancel), interval)) {
+                                SelectGridCursor("WB20P.Interval", interval, ctx, cancel);
+                            }
+                            string rs = ReadSingleValue("WB20P.Red", cancel);
+                            string gs = ReadSingleValue("WB20P.Green", cancel);
+                            string bs = ReadSingleValue("WB20P.Blue", cancel);
+                            string verifyInt = ReadSingleValue("WB20P.Interval", cancel);
+                            int r, g, b;
+                            if (IsEq(verifyInt, interval) &&
+                                int.TryParse(rs, NumberStyles.Integer, CultureInfo.InvariantCulture, out r) &&
+                                int.TryParse(gs, NumberStyles.Integer, CultureInfo.InvariantCulture, out g) &&
+                                int.TryParse(bs, NumberStyles.Integer, CultureInfo.InvariantCulture, out b) &&
+                                r >= -50 && r <= 50 && g >= -50 && g <= 50 && b >= -50 && b <= 50) {
+                                snap.Wb20Grid[interval] = new[] { r, g, b };
+                                extraReport.AppendFormat(CultureInfo.InvariantCulture, "  {0,4} · R {1,3}  G {2,3}  B {3,3}\n", interval, r, g, b);
+                            } else {
+                                throw new IOException("Lettura incoerente o fuori intervallo [-50..50] WB 20 punti su " + interval +
+                                    " (letto: " + (rs ?? "?") + "/" + (gs ?? "?") + "/" + (bs ?? "?") + ")");
+                            }
+                        }
+                    } finally {
+                        using (var rCts = new CancellationTokenSource(GridFinallyTimeoutMs)) {
+                            var rct = rCts.Token;
+                            Exception cursorErr = null;
+                            if (!string.IsNullOrEmpty(origInterval) && SamsungProtocol.IsValidWb20Interval(origInterval)) {
+                                try {
+                                    string curMode = ReadSingleValue("WB20PointMode", rct);
+                                    if (IsEq(curMode, "On")) {
+                                        if (progress != null) progress("Ripristino cursore WB 20pt su " + origInterval);
+                                        bool wInt;
+                                        WriteVerifiedIdempotentWithRetry("WB20P.Interval", origInterval, ctx, rct, log, out wInt);
+                                    }
+                                } catch (Exception ex) {
+                                    cursorErr = ex;
+                                    if (log != null) log("ATTENZIONE · errore ripristino cursore WB20P.Interval: " + ex.Message);
+                                }
+                            }
+                            if (tempActivated) {
+                                try {
+                                    if (progress != null) progress("Ripristino WB20PointMode → " + wb20Mode);
+                                    bool w;
+                                    WriteVerifiedIdempotentWithRetry("WB20PointMode", wb20Mode, ctx, rct, log, out w);
+                                    string checkMode = ReadSingleValue("WB20PointMode", rct);
+                                    if (!IsEq(checkMode, wb20Mode)) {
+                                        throw new IOException("Ripristino WB20PointMode non confermato (atteso " + wb20Mode + ", letto " + (checkMode ?? "null") + ").");
+                                    }
+                                } catch (Exception ex) {
+                                    restoreErr = ex;
+                                    if (log != null) log("ATTENZIONE · errore ripristino stato iniziale WB20 dopo ispezione: " + ex.Message);
+                                }
+                            }
+                            if (restoreErr == null && cursorErr != null) restoreErr = cursorErr;
+                        }
+                    }
+                    if (restoreErr != null) {
+                        throw new IOException("Ripristino stato iniziale WB20 fallito dopo acquisizione griglia (backup pre-ispezione conservato): " + restoreErr.Message, restoreErr);
+                    }
+                } else if (readWb20 && !wb20AlreadyOn) {
+                    snap.Missing["WB20Grid"] = "WB20PointMode=" + (string.IsNullOrEmpty(wb20Mode) ? "sconosciuto" : wb20Mode) +
+                        " (griglia 20pt inattiva non letta; attivare l'ispezione delle griglie inattive per backup integrale o pre-AutoCal)";
                 }
-            } else if (readCms && (cmsAlreadyCustom || needTempCms)) {
-                string origAxis;
-                snap.Values.TryGetValue("colorSpace.Color", out origAxis);
-                bool tempActivated = false;
-                Exception restoreErr = null;
-                extraReport.AppendLine("\n— Griglia Completa CMS 6 Assi (18 valori" + (needTempCms ? " · acquisita da inattiva" : "") + ") —");
-                try {
-                    if (needTempCms) {
-                        if (string.IsNullOrEmpty(csMode)) {
-                            throw new InvalidOperationException("Impossibile attivare CMS temporaneamente: valore originale di colorSpace sconosciuto.");
-                        }
-                        if (progress != null) progress("Attivazione temporanea CMS Custom (stato iniziale salvato)…");
-                        // Record activation write-intent BEFORE sending RPC so drop-after-write STILL restores csMode!
-                        tempActivated = true;
-                        WriteVerified("colorSpace", "Custom", ctx, cancel);
-                        if (string.IsNullOrEmpty(origAxis)) {
-                            origAxis = ReadSingleValue("colorSpace.Color", cancel) ?? "";
-                            if (!string.IsNullOrEmpty(origAxis)) snap.Values["colorSpace.Color"] = origAxis;
-                        }
-                        snap.InactiveGridsCaptured = true;
-                    }
-                    foreach (string axis in new[] { "Red", "Green", "Blue", "Cyan", "Magenta", "Yellow" }) {
-                        cancel.ThrowIfCancellationRequested();
-                        if (progress != null) progress("Lettura CMS · " + axis);
-                        if (!IsEq(ReadSingleValue("colorSpace.Color", cancel), axis)) {
-                            SelectGridCursor("colorSpace.Color", axis, ctx, cancel);
-                        }
-                        string rs = ReadSingleValue("colorSpace.Red", cancel);
-                        string gs = ReadSingleValue("colorSpace.Green", cancel);
-                        string bs = ReadSingleValue("colorSpace.Blue", cancel);
-                        string verifyAx = ReadSingleValue("colorSpace.Color", cancel);
+
+                // STEP 2-4 (CMS): strictly ZERO writes when !canStepSelectors; otherwise read active OR temporarily activate -> read 18 values -> restore & verify in finally!
+                if (readCms && !canStepSelectors) {
+                    if (cmsAlreadyCustom) {
+                        string activeAx, rs, gs, bs;
                         int r, g, b;
-                        if (IsEq(verifyAx, axis) &&
+                        if (snap.Values.TryGetValue("colorSpace.Color", out activeAx) && !string.IsNullOrEmpty(activeAx) &&
+                            snap.Values.TryGetValue("colorSpace.Red", out rs) && snap.Values.TryGetValue("colorSpace.Green", out gs) && snap.Values.TryGetValue("colorSpace.Blue", out bs) &&
                             int.TryParse(rs, NumberStyles.Integer, CultureInfo.InvariantCulture, out r) &&
                             int.TryParse(gs, NumberStyles.Integer, CultureInfo.InvariantCulture, out g) &&
                             int.TryParse(bs, NumberStyles.Integer, CultureInfo.InvariantCulture, out b) &&
                             r >= 0 && r <= 100 && g >= 0 && g <= 100 && b >= 0 && b <= 100) {
-                            snap.CmsGrid[axis] = new[] { r, g, b };
-                            extraReport.AppendFormat(CultureInfo.InvariantCulture, "  {0,-8} · R {1,3}  G {2,3}  B {3,3}\n", axis, r, g, b);
+                            snap.CmsGrid[activeAx] = new[] { r, g, b };
+                            snap.Missing["CmsGrid"] = "modalità 0 scritture: letto solo l'asse attivo " + activeAx + " (1/6)";
                         } else {
-                            throw new IOException("Lettura incoerente o fuori intervallo [0..100] CMS su " + axis +
-                                " (letto: " + (rs ?? "?") + "/" + (gs ?? "?") + "/" + (bs ?? "?") + ")");
+                            snap.Missing["CmsGrid"] = "modalità 0 scritture: navigazione 6 assi CMS disabilitata";
                         }
+                    } else {
+                        snap.Missing["CmsGrid"] = "colorSpace=" + (string.IsNullOrEmpty(csMode) ? "sconosciuto" : csMode) +
+                            " (griglia CMS inattiva non letta in modalità 0 scritture)";
                     }
-                } finally {
-                    using (var rCts = new CancellationTokenSource(GridFinallyTimeoutMs)) {
-                        var rct = rCts.Token;
-                        Exception cursorErr = null;
-                        if (!string.IsNullOrEmpty(origAxis)) {
-                            try {
-                                string curMode = ReadSingleValue("colorSpace", rct);
-                                if (IsEq(curMode, "Custom")) {
-                                    if (progress != null) progress("Ripristino cursore CMS su " + origAxis);
-                                    bool wAx;
-                                    WriteVerifiedIdempotentWithRetry("colorSpace.Color", origAxis, ctx, rct, log, out wAx);
-                                }
-                            } catch (Exception ex) {
-                                cursorErr = ex;
-                                if (log != null) log("ATTENZIONE · errore ripristino cursore colorSpace.Color: " + ex.Message);
+                } else if (readCms && (cmsAlreadyCustom || needTempCms)) {
+                    string origAxis;
+                    snap.Values.TryGetValue("colorSpace.Color", out origAxis);
+                    bool tempActivated = false;
+                    Exception restoreErr = null;
+                    extraReport.AppendLine("\n— Griglia Completa CMS 6 Assi (18 valori" + (needTempCms ? " · acquisita da inattiva" : "") + ") —");
+                    try {
+                        if (needTempCms) {
+                            if (string.IsNullOrEmpty(csMode)) {
+                                throw new InvalidOperationException("Impossibile attivare CMS temporaneamente: valore originale di colorSpace sconosciuto.");
+                            }
+                            if (progress != null) progress("Attivazione temporanea CMS Custom (stato iniziale salvato)…");
+                            // Record activation write-intent BEFORE sending RPC so drop-after-write STILL restores csMode!
+                            tempActivated = true;
+                            WriteVerified("colorSpace", "Custom", ctx, cancel);
+                            if (string.IsNullOrEmpty(origAxis)) {
+                                origAxis = ReadSingleValue("colorSpace.Color", cancel) ?? "";
+                                if (!string.IsNullOrEmpty(origAxis)) snap.Values["colorSpace.Color"] = origAxis;
+                            }
+                            snap.InactiveGridsCaptured = true;
+                        }
+                        foreach (string axis in new[] { "Red", "Green", "Blue", "Cyan", "Magenta", "Yellow" }) {
+                            cancel.ThrowIfCancellationRequested();
+                            if (progress != null) progress("Lettura CMS · " + axis);
+                            if (!IsEq(ReadSingleValue("colorSpace.Color", cancel), axis)) {
+                                SelectGridCursor("colorSpace.Color", axis, ctx, cancel);
+                            }
+                            string rs = ReadSingleValue("colorSpace.Red", cancel);
+                            string gs = ReadSingleValue("colorSpace.Green", cancel);
+                            string bs = ReadSingleValue("colorSpace.Blue", cancel);
+                            string verifyAx = ReadSingleValue("colorSpace.Color", cancel);
+                            int r, g, b;
+                            if (IsEq(verifyAx, axis) &&
+                                int.TryParse(rs, NumberStyles.Integer, CultureInfo.InvariantCulture, out r) &&
+                                int.TryParse(gs, NumberStyles.Integer, CultureInfo.InvariantCulture, out g) &&
+                                int.TryParse(bs, NumberStyles.Integer, CultureInfo.InvariantCulture, out b) &&
+                                r >= 0 && r <= 100 && g >= 0 && g <= 100 && b >= 0 && b <= 100) {
+                                snap.CmsGrid[axis] = new[] { r, g, b };
+                                extraReport.AppendFormat(CultureInfo.InvariantCulture, "  {0,-8} · R {1,3}  G {2,3}  B {3,3}\n", axis, r, g, b);
+                            } else {
+                                throw new IOException("Lettura incoerente o fuori intervallo [0..100] CMS su " + axis +
+                                    " (letto: " + (rs ?? "?") + "/" + (gs ?? "?") + "/" + (bs ?? "?") + ")");
                             }
                         }
-                        if (tempActivated) {
-                            try {
-                                if (progress != null) progress("Ripristino colorSpace → " + csMode);
-                                bool w;
-                                WriteVerifiedIdempotentWithRetry("colorSpace", csMode, ctx, rct, log, out w);
-                                string checkMode = ReadSingleValue("colorSpace", rct);
-                                if (!IsEq(checkMode, csMode)) {
-                                    throw new IOException("Ripristino colorSpace non confermato (atteso " + csMode + ", letto " + (checkMode ?? "null") + ").");
+                    } finally {
+                        using (var rCts = new CancellationTokenSource(GridFinallyTimeoutMs)) {
+                            var rct = rCts.Token;
+                            Exception cursorErr = null;
+                            if (!string.IsNullOrEmpty(origAxis)) {
+                                try {
+                                    string curMode = ReadSingleValue("colorSpace", rct);
+                                    if (IsEq(curMode, "Custom")) {
+                                        if (progress != null) progress("Ripristino cursore CMS su " + origAxis);
+                                        bool wAx;
+                                        WriteVerifiedIdempotentWithRetry("colorSpace.Color", origAxis, ctx, rct, log, out wAx);
+                                    }
+                                } catch (Exception ex) {
+                                    cursorErr = ex;
+                                    if (log != null) log("ATTENZIONE · errore ripristino cursore colorSpace.Color: " + ex.Message);
                                 }
-                            } catch (Exception ex) {
-                                restoreErr = ex;
-                                if (log != null) log("ATTENZIONE · errore ripristino stato iniziale CMS dopo ispezione: " + ex.Message);
                             }
+                            if (tempActivated) {
+                                try {
+                                    if (progress != null) progress("Ripristino colorSpace → " + csMode);
+                                    bool w;
+                                    WriteVerifiedIdempotentWithRetry("colorSpace", csMode, ctx, rct, log, out w);
+                                    string checkMode = ReadSingleValue("colorSpace", rct);
+                                    if (!IsEq(checkMode, csMode)) {
+                                        throw new IOException("Ripristino colorSpace non confermato (atteso " + csMode + ", letto " + (checkMode ?? "null") + ").");
+                                    }
+                                } catch (Exception ex) {
+                                    restoreErr = ex;
+                                    if (log != null) log("ATTENZIONE · errore ripristino stato iniziale CMS dopo ispezione: " + ex.Message);
+                                }
+                            }
+                            if (restoreErr == null && cursorErr != null) restoreErr = cursorErr;
                         }
-                        if (restoreErr == null && cursorErr != null) restoreErr = cursorErr;
                     }
+                    if (restoreErr != null) {
+                        throw new IOException("Ripristino stato iniziale CMS fallito dopo acquisizione griglia (backup pre-ispezione conservato): " + restoreErr.Message, restoreErr);
+                    }
+                } else if (readCms && !cmsAlreadyCustom) {
+                    snap.Missing["CmsGrid"] = "colorSpace=" + (string.IsNullOrEmpty(csMode) ? "sconosciuto" : csMode) +
+                        " (griglia CMS inattiva non letta; attivare l'ispezione delle griglie inattive per backup integrale o pre-AutoCal)";
                 }
-                if (restoreErr != null) {
-                    throw new IOException("Ripristino stato iniziale CMS fallito dopo acquisizione griglia (backup pre-ispezione conservato): " + restoreErr.Message, restoreErr);
-                }
-            } else if (readCms && !cmsAlreadyCustom) {
-                snap.Missing["CmsGrid"] = "colorSpace=" + (string.IsNullOrEmpty(csMode) ? "sconosciuto" : csMode) +
-                    " (griglia CMS inattiva non letta; attivare l'ispezione delle griglie inattive per backup integrale o pre-AutoCal)";
+            } finally {
+                if (enteredInspection) gridInspectionDepth--;
             }
 
             snap.FullGridsCaptured = canStepSelectors && (!readWb20 || snap.Wb20Grid.Count == 20) && (!readCms || snap.CmsGrid.Count == 6);
@@ -1310,9 +1333,9 @@ namespace D65Cal {
             return snap;
         }
 
-        public TvBackupRecord SaveBackup(string filePath, CancellationToken cancel, Action<string> progress = null, bool probeInactiveIfUnlocked = true) {
+        public TvBackupRecord SaveBackup(string filePath, CancellationToken cancel, Action<string> progress = null, bool allowGridInspection = true) {
             string preProbePath = string.IsNullOrEmpty(filePath) ? null : (filePath + ".pre-probe.json");
-            var snap = CaptureFullWithGrids(true, probeInactiveIfUnlocked && WriteUnlocked, preProbePath, cancel, progress);
+            var snap = CaptureFullWithGrids(true, allowGridInspection, preProbePath, cancel, progress, null, true, true, allowGridInspection);
             if (!snap.ContextVerified) throw new IOException("Impossibile creare backup: contesto TV instabile.");
             bool complete = snap.ContextVerified &&
                 (!snap.Missing.ContainsKey("WB20Grid") && !snap.Missing.ContainsKey("CmsGrid")) &&

@@ -302,26 +302,31 @@ namespace D65Cal {
             Assert(snap.Audit.Any(a => a.Field == "digitalCleanView" && a.Severity == "warn"), "Audit flags digitalCleanView=Auto");
             Assert(!snap.ReportText.Contains(tok), "Token mai esposto nel report");
 
-            // Strict ZERO-WRITE Read-Only mode: even when WB20=On and CMS=Custom, SaveBackup sends 0 write RPCs!
+            // 1-click Complete Backup works BEFORE unlocking calibration writes using the 4-key navigation whitelist,
+            // leaving WriteUnlocked=false, while passive CaptureStructured & allowGridInspection=false stay strictly 0-write!
             string testDir = Local.Folder(@"verifiche\tv-test-" + Guid.NewGuid().ToString("N").Substring(0, 6));
-            string roBkpPath = Path.Combine(testDir, "tv-backup-ro.json");
+            string roBkpPath = Path.Combine(testDir, "tv-backup-ro-0write.json");
             mockWrites = 0;
-            var roBkp = client.SaveBackup(roBkpPath, CancellationToken.None);
+            var roBkp = client.SaveBackup(roBkpPath, CancellationToken.None, null, false);
             Assert(mockWrites == 0 && !roBkp.IsComplete && roBkp.Wb20Grid.Count == 1 && roBkp.CmsGrid.Count == 1,
-                "Modalità Sola Lettura garantisce 0 scritture anche con WB20=On e CMS=Custom (legge solo punto/asse attivo)");
+                "Modalità 0 scritture (allowGridInspection=false) invia 0 RPC di scrittura anche con WB20=On e CMS=Custom");
             Throws<InvalidOperationException>(() => client.SelectGridCursor("WB20P.Interval", "10%", snap.Context, CancellationToken.None));
-            Assert(mockWrites == 0, "SelectGridCursor bloccato in Sola Lettura (0 scritture)");
+            Assert(mockWrites == 0, "SelectGridCursor bloccato fuori scope in Sola Lettura (0 scritture)");
 
-            // Write refused while locked
-            Throws<InvalidOperationException>(() => client.WriteVerified("backlight", 20, snap.Context, CancellationToken.None));
-
-            // Unlock -> Full 20-point WB (60 values) + 6-axis CMS (18 values) backup -> Reversible Write Test -> Mutate -> Full Certified Restore!
-            client.SetWriteUnlocked(true);
+            // Complete 20pt WB (60 values) + 6-axis CMS (18 values) backup in 1 click BEFORE unlocking calibration writes!
             string bkpPath = Path.Combine(testDir, "tv-backup-full.json");
             var bkp = client.SaveBackup(bkpPath, CancellationToken.None);
-            Assert(bkp.IsComplete && bkp.Wb20Grid.Count == 20 && bkp.Wb20Grid["5%"][0] == 45 && bkp.Wb20Grid["5%"][2] == -3, "Backup integrale 20 punti WB (60 valori)");
+            Assert(bkp.IsComplete && !client.WriteUnlocked && !client.IsGridInspectionActive,
+                "Backup Completo funziona in 1 clic da Sola Lettura e lascia WriteUnlocked=false al termine");
+            Assert(bkp.Wb20Grid.Count == 20 && bkp.Wb20Grid["5%"][0] == 45 && bkp.Wb20Grid["5%"][2] == -3, "Backup integrale 20 punti WB (60 valori)");
             Assert(bkp.CmsGrid.Count == 6 && bkp.CmsGrid["Red"][0] == 52 && bkp.CmsGrid["Yellow"][2] == 46, "Backup integrale 6 assi CMS (18 valori)");
             Assert(Convert.ToString(store["WB20P.Interval"]) == "5%" && Convert.ToString(store["colorSpace.Color"]) == "Red", "Cursori originali WB20 e CMS ripristinati dopo backup");
+
+            // Image/calibration writes STILL refused while locked
+            Throws<InvalidOperationException>(() => client.WriteVerified("backlight", 20, snap.Context, CancellationToken.None));
+
+            // Unlock -> Reversible Write Test -> Mutate -> Full Certified Restore!
+            client.SetWriteUnlocked(true);
 
             var rev = client.TestReversibleWrite(CancellationToken.None);
             Assert((bool)rev["ok"] && Convert.ToInt32(store["backlight"]) == 13, "Test scrittura reversibile backlight");
@@ -1756,7 +1761,7 @@ namespace D65Cal {
             var mSchema = new FaultableMockQ90T();
             var tvRo = new SamsungClient(mSchema.Handle, tok); // Read-only (WriteUnlocked=false)
             string roPath = Path.Combine(Local.Folder(@"verifiche\schema-" + Guid.NewGuid().ToString("N").Substring(0, 6)), "ro-backup.json");
-            var roBkp = tvRo.SaveBackup(roPath, CancellationToken.None);
+            var roBkp = tvRo.SaveBackup(roPath, CancellationToken.None, null, false);
             Assert(mSchema.WriteCount == 0 && roBkp.SchemaVersion == 2 && !roBkp.IsComplete &&
                    roBkp.DeviceId == "UUID-Q90T-001" && roBkp.DeviceModel == "QE65Q90TATXZT" &&
                    roBkp.FirmwareVersion == "T-NKMDEUC-2505.1" && roBkp.SignalMode == "SDR" &&
@@ -2327,8 +2332,40 @@ namespace D65Cal {
                        "S19d Test ±1 Backlight: cambio ingresso blocca scrittura di ripristino su HDMI2 (0 scritture)");
             }
 
-            // 20) P1 Strict ZERO-WRITE Read-Only mode even when BOTH WB20=On AND CMS=Custom are already active!
+            // 20) 1-click Complete Backup in Read-Only mode (4-key navigation whitelist) + strict 0-write guarantee when disabled
             {
+                // 20a: 1-click Complete Backup from Read-Only with inactive WB20=Off & CMS=Auto -> captures ALL 60+18,
+                // writes ONLY the 4 whitelisted navigation/toggle keys, rejects RGB/image writes mid-scope, restores Off/Auto, keeps WriteUnlocked=false!
+                var mRoFull = new FaultableMockQ90T();
+                var tvRoFull = new SamsungClient(mRoFull.Handle, tok); // WriteUnlocked == false!
+                var nonWhitelistedWrites = new List<string>();
+                bool checkedImageWriteBlockedMidScope = false;
+                mRoFull.OnBeforeCall = (meth, p, isW) => {
+                    if (isW && p != null) {
+                        foreach (var kv in p) {
+                            if (kv.Key == "AccessToken") continue;
+                            if (!SamsungClient.IsGridInspectionKey(kv.Key)) nonWhitelistedWrites.Add(kv.Key);
+                        }
+                        if (!checkedImageWriteBlockedMidScope && tvRoFull.IsGridInspectionActive && meth == "WB20P.IntervalControl") {
+                            checkedImageWriteBlockedMidScope = true;
+                            Throws<InvalidOperationException>(() => tvRoFull.WriteVerified("backlight", 20, "HDMI1|Movie|BT.1886", CancellationToken.None));
+                            Throws<InvalidOperationException>(() => tvRoFull.WriteVerified("R-Gain", 15, "HDMI1|Movie|BT.1886", CancellationToken.None));
+                            Throws<InvalidOperationException>(() => tvRoFull.WriteVerified("WB20P.Red", 5, "HDMI1|Movie|BT.1886", CancellationToken.None));
+                            Throws<InvalidOperationException>(() => tvRoFull.WriteVerified("colorSpace.Red", 55, "HDMI1|Movie|BT.1886", CancellationToken.None));
+                        }
+                    }
+                    return null;
+                };
+                string fullRoPath = Path.Combine(Local.Folder(@"verifiche\s20a-" + Guid.NewGuid().ToString("N").Substring(0, 6)), "full-from-ro.json");
+                var fullRoBkp = tvRoFull.SaveBackup(fullRoPath, CancellationToken.None);
+                Assert(fullRoBkp.IsComplete && fullRoBkp.Wb20Grid.Count == 20 && fullRoBkp.CmsGrid.Count == 6,
+                       "S20a Backup Completo 1-clic da Sola Lettura acquisisce tutti i 20 nodi WB20 e 6 assi CMS anche da inattivi");
+                Assert(Convert.ToString(mRoFull.Store["WB20PointMode"]) == "Off" && Convert.ToString(mRoFull.Store["colorSpace"]) == "Auto",
+                       "S20a Toggle originali WB20=Off e colorSpace=Auto ripristinati al termine");
+                Assert(!tvRoFull.WriteUnlocked && !tvRoFull.IsGridInspectionActive && nonWhitelistedWrites.Count == 0 && checkedImageWriteBlockedMidScope,
+                       "S20a Whitelist 4 chiavi rispettata: 0 scritture immagine/RGB (bloccate anche mid-scope) e ritorno automatico a Sola Lettura");
+
+                // 20b: Strict 0-write mode (CaptureStructured & allowGridInspection=false) sends 0 writes even when WB20=On & CMS=Custom!
                 var mRoActive = new FaultableMockQ90T();
                 mRoActive.Store["WB20PointMode"] = "On";
                 mRoActive.Store["WB20P.Interval"] = "10%";
@@ -2337,18 +2374,19 @@ namespace D65Cal {
                 var tvRoActive = new SamsungClient(mRoActive.Handle, tok); // WriteUnlocked == false!
                 mRoActive.WriteCount = 0;
 
-                var roSnap = tvRoActive.CaptureFullWithGrids(true, CancellationToken.None, null);
-                string roActPath = Path.Combine(Local.Folder(@"verifiche\s20-" + Guid.NewGuid().ToString("N").Substring(0, 6)), "ro-active.json");
-                var roActBkp = tvRoActive.SaveBackup(roActPath, CancellationToken.None);
+                var roBase = tvRoActive.CaptureStructured(true, CancellationToken.None, null);
+                var roSnap = tvRoActive.CaptureFullWithGrids(true, false, null, CancellationToken.None, null, null, true, true, false);
+                string roActPath = Path.Combine(Local.Folder(@"verifiche\s20b-" + Guid.NewGuid().ToString("N").Substring(0, 6)), "ro-0write.json");
+                var roActBkp = tvRoActive.SaveBackup(roActPath, CancellationToken.None, null, false);
 
-                Assert(mRoActive.WriteCount == 0, "S20 Sola lettura con WB20=On e CMS=Custom invia ESATTAMENTE 0 comandi di scrittura al TV");
+                Assert(mRoActive.WriteCount == 0 && roBase.ContextVerified, "S20b CaptureStructured e allowGridInspection=false inviano ESATTAMENTE 0 scritture al TV");
                 Assert(!roSnap.FullGridsCaptured && roSnap.Wb20Grid.Count == 1 && roSnap.Wb20Grid.ContainsKey("10%") &&
                        roSnap.CmsGrid.Count == 1 && roSnap.CmsGrid.ContainsKey("Red"),
-                       "S20 Sola lettura legge solo il singolo punto WB20 (10%) e asse CMS (Red) già attivi");
+                       "S20b Modalità 0 scritture legge solo il singolo punto WB20 (10%) e asse CMS (Red) già attivi");
                 Assert(!roActBkp.IsComplete && roActBkp.Unreadable.ContainsKey("WB20Grid") && roActBkp.Unreadable.ContainsKey("CmsGrid"),
-                       "S20 Backup sola lettura dichiara esplicitamente in Unreadable il blocco navigazione selettori");
+                       "S20b Backup 0-scritture dichiara esplicitamente in Unreadable il blocco navigazione selettori");
                 Throws<InvalidOperationException>(() => tvRoActive.SelectGridCursor("WB20P.Interval", "15%", roSnap.Context, CancellationToken.None));
-                Assert(mRoActive.WriteCount == 0, "S20 SelectGridCursor bloccato in sola lettura con 0 scritture");
+                Assert(mRoActive.WriteCount == 0, "S20b SelectGridCursor diretto bloccato fuori scope con 0 scritture");
             }
         }
 

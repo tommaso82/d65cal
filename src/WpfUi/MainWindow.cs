@@ -565,7 +565,7 @@ namespace D65Cal {
             // Top strip: row 1 = status text (never clipped), row 2 = action buttons
             var topBarStack = new StackPanel();
             txtQ90Status = new TextBlock { Text = "Samsung TV non associato · apri Display in alto per inserire l'IP LAN e associare.", FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
-            txtQ90Progress = new TextBlock { Text = "In Sola Lettura (0 scritture) legge solo i parametri e il punto/asse attivo. Con Scrittura Sbloccata il Backup Completo legge tutti i 20 punti WB (60 valori) e i 6 assi CMS (18 valori) ripristinando selettori e toggle originali.", FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 6) };
+            txtQ90Progress = new TextBlock { Text = "Il Backup Completo legge tutti i 20 punti WB (60 valori) e 6 assi CMS (18 valori) scorrendo i soli selettori menu senza modificare alcun valore RGB/immagine (ripristina selettori e toggle originali).", FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 6) };
             txtQ90Progress.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
             var btns = new WrapPanel();
             var bOpenDisp = new Button { Content = "Connetti Q90T…", Margin = new Thickness(0, 0, 6, 2) };
@@ -1453,12 +1453,11 @@ namespace D65Cal {
                 }))));
                 SaveTvExtract(snap, "completo-20pt");
                 ApplyTvSnapshot(snap);
-                AddLog(string.Format("Lettura griglie terminata ({0}): {1} nodi WB 20pt ({2} valori), {3} assi CMS.",
-                    tvClient.WriteUnlocked ? "scrittura sbloccata" : "sola lettura · 0 scritture",
-                    snap.Wb20Grid.Count, snap.Wb20Grid.Count * 3, snap.CmsGrid.Count));
-                txtQ90Progress.Text = tvClient.WriteUnlocked
-                    ? "Lettura completa riuscita · selettore originale ripristinato."
-                    : "Sola lettura (0 scritture): letto solo il punto/asse attivo. Sblocca Scrittura per scorrere tutti i 20 punti WB e 6 assi CMS.";
+                AddLog(string.Format("Griglia completa letta: {0} nodi WB 20pt ({1} valori), {2} assi CMS{3}.",
+                    snap.Wb20Grid.Count, snap.Wb20Grid.Count * 3, snap.CmsGrid.Count,
+                    tvClient.WriteUnlocked ? "" : " (TV rimasto in Sola Lettura)"));
+                txtQ90Progress.Text = "Lettura completa riuscita · selettori e toggle originali ripristinati" +
+                    (tvClient.WriteUnlocked ? "." : " · TV in Sola Lettura.");
             } catch (Exception ex) {
                 if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Lettura Griglia 20pt");
             } finally {
@@ -1505,7 +1504,7 @@ namespace D65Cal {
                 if (nrCnt > 0) AddLog("Non ripristinabili (sola lettura): " + string.Join(", ", b.NonRestorable.Keys.OrderBy(k => k)));
                 txtQ90Progress.Text = summary;
                 string extraMsg = "";
-                if (!b.IsComplete) extraMsg += "\n\n⚠ Nota: in modalità Sola Lettura (0 scritture) non viene inviato alcun comando al TV (nemmeno per spostare i selettori WB20/CMS o attivare griglie inattive). Per un backup integrale di tutti i 20 punti WB e 6 assi CMS sblocca prima la scrittura (o avvia AutoCal, che lo esegue automaticamente con la sequenza sicura a 6 passi).";
+                if (!b.IsComplete) extraMsg += "\n\n⚠ Nota: alcune griglie non sono risultate accessibili sul firmware corrente (vedi elenco Non leggibili).";
                 if (unrCnt > 0) extraMsg += "\n\nNon leggibili (" + unrCnt + "): " + string.Join(", ", b.Unreadable.Keys.OrderBy(k => k));
                 if (nrCnt > 0) extraMsg += "\nSola lettura / non ripristinabili (" + nrCnt + "): " + string.Join(", ", b.NonRestorable.Keys.OrderBy(k => k));
                 MessageBox.Show(this, summary + extraMsg + "\n\nFile: " + path, "Backup Completo Verificato", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -1524,7 +1523,7 @@ namespace D65Cal {
             if (!tvClient.WriteUnlocked) {
                 if (MessageBox.Show(this,
                     "Sbloccare la scrittura dei parametri immagine sul Samsung Q90T per questa sessione?\n\n" +
-                    "• In Sola Lettura non viene inviato alcun comando al TV (0 scritture). Dopo lo sblocco fai subito 'Backup Completo (SHA-256)' e poi 'Test ±1 Backlight'.\n" +
+                    "• Consigliato fare prima 'Backup Completo (SHA-256)' (funziona già in Sola Lettura) e dopo lo sblocco 'Test ±1 Backlight'.\n" +
                     "• Ogni scrittura verifica contesto e rilettura immediata.",
                     "Sblocco Scrittura Samsung TV", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
                 tvClient.SetWriteUnlocked(true);
@@ -1533,7 +1532,7 @@ namespace D65Cal {
                 tvClient.SetWriteUnlocked(false);
                 AddLog("Scrittura Samsung TV bloccata (sola lettura).");
             }
-            drawer.TxtTvSafety.Text = tvClient.WriteUnlocked ? "SCRITTURA SBLOCCATA · contesto e readback verificati." : "Sola lettura (0 scritture garantite).";
+            drawer.TxtTvSafety.Text = tvClient.WriteUnlocked ? "SCRITTURA SBLOCCATA · contesto e readback verificati." : "Sola lettura · nessuna modifica ai parametri immagine (il Backup Completo naviga e ripristina i soli selettori WB20/CMS).";
             UpdateHardwareLeds();
             if (drawer.ActiveTab == DrawerTab.Ddc) drawer.RebuildDdcControls();
         }
