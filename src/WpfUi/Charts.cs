@@ -343,6 +343,29 @@ namespace D65Cal {
 
     // 3) Explicit Gamma Tracking (SDR) + PQ ST.2084 EOTF Tracking (HDR10)
     public sealed class GammaChart : StudioChartBase {
+        public static void ComputeAxisBounds(double targetGamma, IEnumerable<double> measuredGammas, out double gMin, out double gMax, out double step) {
+            double lo = targetGamma > 0.0 ? targetGamma : 2.15;
+            double hi = targetGamma > 0.0 ? targetGamma : 2.40;
+            if (measuredGammas != null) {
+                foreach (double v in measuredGammas) {
+                    if (!double.IsNaN(v) && !double.IsInfinity(v) && v > 0.5 && v < 4.5) {
+                        if (v < lo) lo = v;
+                        if (v > hi) hi = v;
+                    }
+                }
+            }
+            if (lo >= 1.90 && hi <= 2.70) {
+                gMin = 1.8;
+                gMax = 2.8;
+                step = 0.2;
+                return;
+            }
+            gMin = Math.Max(1.2, Math.Min(1.8, Math.Floor((lo - 0.15) * 5.0) / 5.0));
+            gMax = Math.Min(3.4, Math.Max(2.8, Math.Ceiling((hi + 0.15) * 5.0) / 5.0));
+            if (gMax - gMin < 0.6) gMax = gMin + 0.6;
+            step = (gMax - gMin) > 1.41 ? 0.4 : 0.2;
+        }
+
         protected override void OnRender(DrawingContext dc) {
             double w = ActualWidth, h = ActualHeight;
             if (w < 80 || h < 80) return;
@@ -355,7 +378,7 @@ namespace D65Cal {
             var greys = Data.Where(r => r.P.Grey && !double.IsNaN(r.Gamma) && r.Gamma > 0.5 && r.Gamma < 4.5).OrderBy(r => r.P.Target.Y).ToList();
             var preGreys = PreData != null ? PreData.Where(r => r.P.Grey && !double.IsNaN(r.Gamma) && r.Gamma > 0.5 && r.Gamma < 4.5).OrderBy(r => r.P.Target.Y).ToList() : null;
             string yMode = Cfg.RelativeSdr ? "Rel Y" : "Abs Y";
-            string tgtLbl = (Cfg.Gamma == 0 ? "BT.1886" : "γ " + Cfg.Gamma.ToString("0.0", CultureInfo.InvariantCulture)) + " · " + yMode;
+            string tgtLbl = Cfg.GammaShortLabel + " · " + yMode;
             string avgStr = greys.Count > 0
                 ? string.Format(CultureInfo.InvariantCulture, "Avg γ {0:F2} · {1}", greys.Average(r => r.Gamma), tgtLbl)
                 : tgtLbl;
@@ -368,24 +391,28 @@ namespace D65Cal {
 
             double padL = 48, padR = 16, padT = 34, padB = 22;
             double pw = Math.Max(40, w - padL - padR), ph = Math.Max(40, h - padT - padB);
-            double gMin = 1.8, gMax = 2.8;
+            double gMin, gMax, gStep;
+            var allGammas = greys.Select(r => r.Gamma).Concat(preGreys != null ? preGreys.Select(r => r.Gamma) : Enumerable.Empty<double>());
+            ComputeAxisBounds(Cfg.EffectiveGamma, allGammas, out gMin, out gMax, out gStep);
             Func<double, double> sy = g => padT + ph - (Science.Clamp(g, gMin, gMax) - gMin) / (gMax - gMin) * ph;
 
-            foreach (double v in new[] { 1.8, 2.0, 2.2, 2.4, 2.6, 2.8 }) {
-                double y = sy(v);
+            for (double v = gMin; v <= gMax + 0.001; v += gStep) {
+                double vv = Math.Round(v, 2);
+                double y = sy(vv);
                 dc.DrawLine(new Pen(StudioTheme.ChartGrid, 1), new Point(padL, y), new Point(padL + pw, y));
-                DrawText(dc, v.ToString("0.0", CultureInfo.InvariantCulture), padL - 6, y - 5.5, 9.5, StudioTheme.TextMuted, TextAlignment.Right, false, true);
+                DrawText(dc, vv.ToString("0.0", CultureInfo.InvariantCulture), padL - 6, y - 5.5, 9.5, StudioTheme.TextMuted, TextAlignment.Right, false, true);
             }
 
-            // Target effective gamma curve (flat 2.2/2.4 or true BT.1886 effective gamma!)
+            // Target effective gamma curve (flat custom/preset power-law gamma or true BT.1886 effective gamma!)
             var refList = greys.Count > 0 ? greys : preGreys;
             Func<int, double> sx = i => refList.Count == 1 ? padL + pw * 0.5 : padL + (i + 0.5) * pw / refList.Count;
             if (refList.Count >= 2) {
                 var tg = new StreamGeometry();
                 using (var gc = tg.Open()) {
+                    double effG = Cfg.EffectiveGamma;
                     for (int i = 0; i < refList.Count; i++) {
                         double s = Cfg.Signal(refList[i].P.Codes.Y);
-                        double tgtG = (Cfg.Gamma != 0) ? Cfg.Gamma
+                        double tgtG = effG > 0.0 ? effG
                             : (s > 0 && s < 1 && refList[i].P.Target.Y > 0 ? Math.Log(refList[i].P.Target.Y / Cfg.EffectiveWhite) / Math.Log(s) : 2.4);
                         var pt = new Point(sx(i), sy(tgtG));
                         if (i == 0) gc.BeginFigure(pt, false, false);

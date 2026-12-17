@@ -20,6 +20,44 @@ namespace D65Cal {
     }
 
     public class Setup {
+        public const double MinCustomGamma = 1.60;
+        public const double MaxCustomGamma = 3.00;
+        public const double DefaultCustomGamma = 2.20;
+        public static readonly double[] GammaPresets = { 1.80, 2.00, 2.20, 2.40, 2.60 };
+
+        public static double ClampCustomGamma(double g) {
+            if (double.IsNaN(g) || double.IsInfinity(g) || g <= 0.0) return DefaultCustomGamma;
+            double clamped = Science.Clamp(g, MinCustomGamma, MaxCustomGamma);
+            return Math.Round(clamped * 100.0, MidpointRounding.AwayFromZero) / 100.0;
+        }
+
+        // 0.0 (or <=0 / NaN) represents distinct BT.1886 mode; positive values represent pure power-law gamma [1.60..3.00] at 0.01 precision.
+        public static double NormalizeGamma(double g) {
+            if (double.IsNaN(g) || double.IsInfinity(g) || g <= 0.0) return 0.0;
+            return ClampCustomGamma(g);
+        }
+
+        public static bool TryParseCustomGamma(string text, out double gamma) {
+            gamma = DefaultCustomGamma;
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            double raw;
+            if (!double.TryParse(text.Trim().Replace(',', '.'), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out raw)) {
+                return false;
+            }
+            if (double.IsNaN(raw) || double.IsInfinity(raw) || raw <= 0.0) return false;
+            gamma = ClampCustomGamma(raw);
+            return true;
+        }
+
+        public static int MatchGammaPresetIndex(double gamma) {
+            double g = NormalizeGamma(gamma);
+            if (g <= 0.0) return -1;
+            for (int i = 0; i < GammaPresets.Length; i++) {
+                if (Math.Abs(g - GammaPresets[i]) < 0.005) return i;
+            }
+            return -1;
+        }
+
         public bool Hdr;
         public bool Limited;
         public bool LimitedPassthrough;
@@ -158,18 +196,42 @@ namespace D65Cal {
             MeasuredBlack = double.NaN;
         }
 
+        public bool IsBt1886 {
+            get { return NormalizeGamma(Gamma) == 0.0; }
+        }
+
+        public double EffectiveGamma {
+            get { return NormalizeGamma(Gamma); }
+        }
+
+        public string GammaShortLabel {
+            get {
+                double g = EffectiveGamma;
+                return g == 0.0 ? "BT.1886" : "γ " + g.ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
+            }
+        }
+
+        public string GammaLabel {
+            get {
+                double g = EffectiveGamma;
+                return g == 0.0 ? "BT.1886" : "Gamma " + g.ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
+            }
+        }
+
         public double Decode(double v) {
             v = Science.Clamp(v, 0.0, 1.0);
             if (Hdr) return Science.Nits(v);
             double w = EffectiveWhite;
             double bl = EffectiveBlack;
-            return Gamma == 0.0 ? Science.BT1886(v, w, bl) : w * Math.Pow(v, Gamma);
+            double g = EffectiveGamma;
+            return g == 0.0 ? Science.BT1886(v, w, bl) : w * Math.Pow(v, g);
         }
 
         public double Encode(double n) {
             if (Hdr) return Science.PQ(n);
             double w = EffectiveWhite;
-            if (Gamma != 0.0) return Math.Pow(Math.Max(0.0, n) / w, 1.0 / Gamma);
+            double g = EffectiveGamma;
+            if (g > 0.0) return w > 0.0 ? Math.Pow(Math.Max(0.0, n) / w, 1.0 / g) : 0.0;
             double b = Math.Pow(Math.Max(0.0, EffectiveBlack), 1.0 / 2.4);
             double wp = Math.Pow(Math.Max(0.0, w), 1.0 / 2.4);
             return (wp > b) ? (Math.Pow(Math.Max(0.0, n), 1.0 / 2.4) - b) / (wp - b) : 0.0;
@@ -239,7 +301,7 @@ namespace D65Cal {
             Color = color;
             IsHdr = cfg.Hdr;
             IsLimited = cfg.Limited;
-            GammaSetting = cfg.Hdr ? -1.0 : cfg.Gamma;
+            GammaSetting = cfg.Hdr ? -1.0 : cfg.EffectiveGamma;
             Area = area > 0 ? area : cfg.Area;
             Master = master > 0 ? master : cfg.Master;
             CLL = master > 0 ? master : cfg.CLL;

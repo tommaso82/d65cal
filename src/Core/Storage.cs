@@ -12,8 +12,23 @@ using System.Web.Script.Serialization;
 namespace D65Cal {
     public class LocalPrefs {
         public const string NoneCorrectionSentinel = "NONE";
+        public const string GammaModeBt1886 = "BT1886";
+        public const string GammaModePower = "Power";
         public string TvIp = "192.168.1.100";
         public string CorrectionPath = "";
+        public string SdrGammaMode = "";
+        public double SdrGammaValue = Setup.DefaultCustomGamma;
+
+        public double ResolveSdrGamma() {
+            if (string.Equals((SdrGammaMode ?? "").Trim(), GammaModePower, StringComparison.OrdinalIgnoreCase)) {
+                return Setup.ClampCustomGamma(SdrGammaValue);
+            }
+            return 0.0; // BT.1886 default (also preserves backward compatibility with legacy config-local.json)
+        }
+
+        public double ResolveCustomGammaValue() {
+            return Setup.ClampCustomGamma(SdrGammaValue);
+        }
 
         public static bool IsExplicitNoneCorrection(string value) {
             return string.Equals((value ?? "").Trim(), NoneCorrectionSentinel, StringComparison.OrdinalIgnoreCase);
@@ -47,6 +62,8 @@ namespace D65Cal {
                     if (p != null) {
                         if (string.IsNullOrWhiteSpace(p.TvIp)) p.TvIp = "192.168.1.100";
                         if (p.CorrectionPath == null) p.CorrectionPath = "";
+                        if (p.SdrGammaMode == null) p.SdrGammaMode = "";
+                        p.SdrGammaValue = Setup.ClampCustomGamma(p.SdrGammaValue);
                         return p;
                     }
                 }
@@ -63,6 +80,14 @@ namespace D65Cal {
         public static void SaveCorrection(string path, string customPath = null) {
             var p = Load(customPath);
             p.CorrectionPath = string.IsNullOrWhiteSpace(path) ? NoneCorrectionSentinel : path.Trim();
+            p.Save(customPath);
+        }
+
+        public static void SaveSdrGamma(double gamma, double customValue, string customPath = null) {
+            var p = Load(customPath);
+            double norm = Setup.NormalizeGamma(gamma);
+            p.SdrGammaMode = norm > 0.0 ? GammaModePower : GammaModeBt1886;
+            p.SdrGammaValue = norm > 0.0 ? norm : Setup.ClampCustomGamma(customValue);
             p.Save(customPath);
         }
 

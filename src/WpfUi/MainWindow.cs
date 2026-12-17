@@ -85,6 +85,8 @@ namespace D65Cal {
         double postRefBlack = double.NaN;
         SignalAuditResult lastSignalAudit;
         string lastLutSessionSummary = "";
+        double lastEffectiveGamma = 0.0;
+        bool suppressingWorkflowEvent = false;
 
         readonly List<Reading> preReadings = new List<Reading>();
         readonly List<Reading> postReadings = new List<Reading>();
@@ -181,6 +183,10 @@ namespace D65Cal {
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
 
+            var initPrefs = LocalPrefs.Load();
+            setup.Gamma = initPrefs.ResolveSdrGamma();
+            lastEffectiveGamma = setup.EffectiveGamma;
+
             sim = new VirtualTv(setup);
             activePatch = Patterns.Gray(setup, 80);
 
@@ -193,6 +199,9 @@ namespace D65Cal {
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
 
             BuildShell();
+            drawer.LastCustomGamma = initPrefs.ResolveCustomGammaValue();
+            drawer.SyncFromSetup();
+            UpdateWorkflowSdrLabel();
             WireDrawer();
             RefreshDisplays();
             RefreshCcssList();
@@ -965,13 +974,77 @@ namespace D65Cal {
         // ═══════════════════════════════════════════════════════════════
         // WIRING, NAVIGATION & HARDWARE ACTIONS
         // ═══════════════════════════════════════════════════════════════
+        void UpdateWorkflowSdrLabel() {
+            if (cbWorkflow == null || cbWorkflow.Items.Count == 0) return;
+            string label = "SDR · Rec.709 / " + setup.GammaShortLabel;
+            if (string.Equals(cbWorkflow.Items[0] as string, label, StringComparison.Ordinal)) return;
+            suppressingWorkflowEvent = true;
+            try {
+                int sel = cbWorkflow.SelectedIndex;
+                cbWorkflow.Items[0] = label;
+                cbWorkflow.SelectedIndex = sel;
+            } finally {
+                suppressingWorkflowEvent = false;
+            }
+        }
+
+        void RebuildActivePatch() {
+            if (activePatch == null) {
+                activePatch = setup.Hdr ? Patterns.Gray(setup, 100) : Patterns.Gray(setup, 80);
+                return;
+            }
+            if (activePatch.Grey && !double.IsNaN(activePatch.Ire)) {
+                activePatch = setup.Hdr ? Patterns.Gray(setup, 100) : Patterns.Gray(setup, activePatch.Ire);
+            } else if (activePatch.Color >= 0 && activePatch.Color < 6) {
+                activePatch = setup.CmsStimulus75
+                    ? Patterns.Colour75(setup, activePatch.Color, 0.75)
+                    : Patterns.Colour(setup, activePatch.Color, 0.75, setup.ColorReferenceLevel);
+            } else {
+                activePatch = setup.Hdr ? Patterns.Gray(setup, 100) : Patterns.Gray(setup, 80);
+            }
+            UpdatePatchSwatch(activePatch);
+        }
+
+        void InvalidateGammaDependentState(bool persistGamma, double customVal) {
+            double curG = setup.EffectiveGamma;
+            bool changed = Math.Abs(lastEffectiveGamma - curG) > 1e-6;
+            UpdateWorkflowSdrLabel();
+            if (persistGamma) {
+                LocalPrefs.SaveSdrGamma(curG, customVal);
+            }
+            if (changed) {
+                lastEffectiveGamma = curG;
+                setup.ClearSdrAnchor();
+                drawer.UpdateAnchorLabel();
+                sim = new VirtualTv(setup);
+                preReadings.Clear(); postReadings.Clear(); liveReadings.Clear(); ccReadings.Clear();
+                allRows.Clear(); greyRows.Clear(); colorRows.Clear();
+                preRefWhite = double.NaN; postRefWhite = double.NaN;
+                preRefBlack = double.NaN; postRefBlack = double.NaN;
+                RebuildActivePatch();
+                AddLog("Target SDR aggiornato → " + setup.GammaLabel + " (cache misure e ancoraggio invalidate).");
+            }
+        }
+
         void WireDrawer() {
             drawer.OnCloseRequested = UpdateDrawerButtons;
+            drawer.OnSdrGammaChanged = (g, cust) => {
+                InvalidateGammaDependentState(true, cust);
+                UpdateHardwareLeds();
+                RefreshAllCharts();
+            };
             drawer.OnSetupChanged = () => {
                 if (sim.C.Hdr != setup.Hdr || sim.C.Multipoint != setup.Multipoint) {
                     sim = new VirtualTv(setup);
                     preReadings.Clear(); postReadings.Clear(); liveReadings.Clear(); ccReadings.Clear();
+                    allRows.Clear(); greyRows.Clear(); colorRows.Clear();
+                    RebuildActivePatch();
+                } else if (Math.Abs(lastEffectiveGamma - setup.EffectiveGamma) > 1e-6) {
+                    InvalidateGammaDependentState(true, drawer.LastCustomGamma);
+                } else {
+                    RebuildActivePatch();
                 }
+                UpdateWorkflowSdrLabel();
                 UpdateHardwareLeds();
                 RunSignalAudit(false);
                 RefreshAllCharts();
@@ -1005,14 +1078,17 @@ namespace D65Cal {
         }
 
         void OnWorkflowChanged() {
+            if (suppressingWorkflowEvent) return;
             int i = cbWorkflow.SelectedIndex;
-            if (i == 0) { setup.Hdr = false; setup.Gamma = 0.0; }
+            if (i == 0) { setup.Hdr = false; }
             else if (i == 1) { setup.Hdr = true; }
             else if (i == 2) { SelectPage(2); return; }
             sim = new VirtualTv(setup);
             preReadings.Clear(); postReadings.Clear(); liveReadings.Clear(); ccReadings.Clear();
+            allRows.Clear(); greyRows.Clear(); colorRows.Clear();
             activePatch = setup.Hdr ? Patterns.Gray(setup, 100) : Patterns.Gray(setup, 80);
             drawer.SyncFromSetup();
+            UpdateWorkflowSdrLabel();
             UpdateHardwareLeds();
             RunSignalAudit(false);
             RefreshAllCharts();
@@ -2225,8 +2301,8 @@ namespace D65Cal {
                     string shiftNote = (diff > 2.0 || refShifted)
                         ? string.Format(inv, "  ⚠ target cambiato ({0:F1}% · usa 'Blocca W/B Pre' per stesso target)", diff)
                         : "  (coerente)";
-                    txtPostWhiteRef.Text = string.Format(inv, "Ancoraggio SDR ({0}): W {1:F2} → {2:F2} nit · B {3:F4} → {4:F4} nit{5}",
-                        setup.RelativeSdr ? "Relative Y" : "Absolute Y", wp, wa, bp, ba, shiftNote);
+                    txtPostWhiteRef.Text = string.Format(inv, "Ancoraggio SDR ({0} · {1}): W {2:F2} → {3:F2} nit · B {4:F4} → {5:F4} nit{6}",
+                        setup.RelativeSdr ? "Relative Y" : "Absolute Y", setup.GammaShortLabel, wp, wa, bp, ba, shiftNote);
                     if (diff > 2.0 || refShifted) txtPostWhiteRef.Foreground = StudioTheme.Warn;
                     else txtPostWhiteRef.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
                 }

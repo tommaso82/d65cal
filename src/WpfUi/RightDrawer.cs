@@ -21,6 +21,7 @@ namespace D65Cal {
         // Callbacks into MainWindow
         public Action OnCloseRequested;
         public Action OnSetupChanged;
+        public Action<double, double> OnSdrGammaChanged;
         public Action OnProbeMeter;
         public Action OnBrowseCcss;
         public Action<string> OnSelectSpectral;
@@ -50,11 +51,12 @@ namespace D65Cal {
         public ComboBox CbDdcWb20Interval, CbDdcCmsAxis;
         public CheckBox ChkPersistent, ChkConstApl, ChkRelativeSdr, ChkRetryInstable, ChkTempLinearLut;
         public TextBlock TxtOem, TxtCcssStatus, TxtTvStatus, TxtTvSafety, TxtDdcMode, TxtSdrAnchor;
-        public TextBox TbTvIp, TbArea, TbDelay, TbRepeat, TbDarkRepeat, TbDarkThreshold, TbPatchTimeout, TbWhite, TbBlack, TbMaster, TbCll, TbFall, TbHdrKnee;
+        public TextBox TbTvIp, TbArea, TbDelay, TbRepeat, TbDarkRepeat, TbDarkThreshold, TbPatchTimeout, TbWhite, TbBlack, TbCustomGamma, TbMaster, TbCll, TbFall, TbHdrKnee;
         public TextBox TbFloor, TbCeiling, TbBg, TbApl, TbLimit, TbInput, TbMode, TbNotes;
         public TextBox TbManR, TbManG, TbManB;
         public Button BtnTvVerify, BtnTvPair, BtnTvRead, BtnTvFullGrids, BtnTvBackup, BtnTvUnlock, BtnTvTestWrite, BtnTvRestore;
-        public StackPanel SpTvAudit, SpDdcBody, SpSignalAudit;
+        public StackPanel SpTvAudit, SpDdcBody, SpSignalAudit, SpCustomGamma;
+        public double LastCustomGamma = Setup.DefaultCustomGamma;
 
         readonly Setup cfg;
         bool suppressingEvents;
@@ -429,14 +431,53 @@ namespace D65Cal {
             sp.Children.Add(Sec("Target SDR & Gamma"));
             CbGamma = new ComboBox();
             CbGamma.Items.Add("BT.1886 (Riferimento TV)");
-            CbGamma.Items.Add("Gamma 2.4 (Stanza buia)");
+            CbGamma.Items.Add("Gamma 1.8");
+            CbGamma.Items.Add("Gamma 2.0");
             CbGamma.Items.Add("Gamma 2.2 (Stanza luminosa)");
+            CbGamma.Items.Add("Gamma 2.4 (Stanza buia)");
+            CbGamma.Items.Add("Gamma 2.6");
+            CbGamma.Items.Add("Personalizzato (1.60–3.00)");
             CbGamma.SelectedIndex = 0;
+            CbGamma.SelectionChanged += (s, e) => {
+                if (suppressingEvents) return;
+                UpdateCustomGammaVisibility();
+                CommitGammaSelection();
+            };
             sp.Children.Add(CbGamma);
+
+            SpCustomGamma = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 5, 0, 2), Visibility = Visibility.Collapsed };
+            var lCust = new TextBlock { Text = "Esponente", FontSize = 11, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
+            lCust.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+            var bStepDown = new Button { Content = "−0.01", Padding = new Thickness(6, 2, 6, 2), FontSize = 10.5, Margin = new Thickness(0, 0, 4, 0), ToolTip = "Riduci gamma di 0.01" };
+            TbCustomGamma = new TextBox {
+                Text = LastCustomGamma.ToString("F2", CultureInfo.InvariantCulture),
+                Width = 64,
+                FontFamily = StudioTheme.MonoFontFamily,
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                ToolTip = "Gamma potenza SDR personalizzato tra 1.60 e 3.00 (precisione 0.01, es. 1.95 o 2.15). Premi Invio o Applica Target."
+            };
+            var bStepUp = new Button { Content = "+0.01", Padding = new Thickness(6, 2, 6, 2), FontSize = 10.5, Margin = new Thickness(4, 0, 0, 0), ToolTip = "Aumenta gamma di 0.01" };
+            bStepDown.Click += (s, e) => StepCustomGamma(-0.01);
+            bStepUp.Click += (s, e) => StepCustomGamma(0.01);
+            TbCustomGamma.KeyDown += (s, e) => {
+                if (e.Key == System.Windows.Input.Key.Enter) {
+                    e.Handled = true;
+                    CommitGammaSelection();
+                }
+            };
+            TbCustomGamma.LostFocus += (s, e) => {
+                if (!suppressingEvents && CbGamma.SelectedIndex == 6) CommitGammaSelection();
+            };
+            SpCustomGamma.Children.Add(lCust);
+            SpCustomGamma.Children.Add(bStepDown);
+            SpCustomGamma.Children.Add(TbCustomGamma);
+            SpCustomGamma.Children.Add(bStepUp);
+            sp.Children.Add(SpCustomGamma);
 
             var g1 = TwoCol();
             TbWhite = AddNum(g1, 0, 0, "Bianco SDR (nit)", "100");
             TbBlack = AddNum(g1, 0, 1, "Nero BT.1886", "0.01");
+            TbBlack.ToolTip = "Usato per il black-level lift in modalità BT.1886; in gamma potenza puro vale Y = W · V^γ.";
             sp.Children.Add(g1);
 
             ChkRelativeSdr = new CheckBox { Content = "SDR Relative Y (ancora W/B reali)", IsChecked = true, Margin = new Thickness(0, 2, 0, 3), ToolTip = "Scala BT.1886 e ΔE2000 al bianco 100% e nero 0% misurati sul TV (come HCFR). In HDR10 il PQ è sempre Absolute Y." };
@@ -572,6 +613,45 @@ namespace D65Cal {
             }
         }
 
+        void UpdateCustomGammaVisibility() {
+            if (SpCustomGamma != null) {
+                SpCustomGamma.Visibility = CbGamma != null && CbGamma.SelectedIndex == 6 ? Visibility.Visible : Visibility.Collapsed;
+            }
+        }
+
+        double ReadGammaFromUi() {
+            int idx = CbGamma != null ? CbGamma.SelectedIndex : 0;
+            if (idx <= 0) return 0.0; // Distinct BT.1886 mode
+            if (idx >= 1 && idx <= Setup.GammaPresets.Length) {
+                return Setup.GammaPresets[idx - 1];
+            }
+            double parsed;
+            if (TbCustomGamma != null && Setup.TryParseCustomGamma(TbCustomGamma.Text, out parsed)) {
+                LastCustomGamma = parsed;
+            } else {
+                LastCustomGamma = Setup.ClampCustomGamma(LastCustomGamma);
+            }
+            if (TbCustomGamma != null) {
+                TbCustomGamma.Text = LastCustomGamma.ToString("F2", CultureInfo.InvariantCulture);
+            }
+            return LastCustomGamma;
+        }
+
+        void StepCustomGamma(double delta) {
+            double cur;
+            if (TbCustomGamma == null || !Setup.TryParseCustomGamma(TbCustomGamma.Text, out cur)) cur = LastCustomGamma;
+            LastCustomGamma = Setup.ClampCustomGamma(cur + delta);
+            if (TbCustomGamma != null) TbCustomGamma.Text = LastCustomGamma.ToString("F2", CultureInfo.InvariantCulture);
+            CommitGammaSelection();
+        }
+
+        void CommitGammaSelection() {
+            double g = ReadGammaFromUi();
+            cfg.Gamma = g;
+            if (OnSdrGammaChanged != null) OnSdrGammaChanged(g, LastCustomGamma);
+            else if (OnSetupChanged != null) OnSetupChanged();
+        }
+
         public void SyncFromSetup() {
             suppressingEvents = true;
             try {
@@ -581,7 +661,22 @@ namespace D65Cal {
                 ChkPersistent.IsChecked = cfg.PersistentMeter;
                 CbSignal.SelectedIndex = cfg.Hdr ? 1 : 0;
                 CbRange.SelectedIndex = !cfg.Limited ? 0 : (cfg.LimitedPassthrough ? 1 : 2);
-                CbGamma.SelectedIndex = cfg.Gamma == 0 ? 0 : (Math.Abs(cfg.Gamma - 2.4) < 0.05 ? 1 : 2);
+                double effG = cfg.EffectiveGamma;
+                if (effG <= 0.0) {
+                    CbGamma.SelectedIndex = 0;
+                } else {
+                    int pIdx = Setup.MatchGammaPresetIndex(effG);
+                    if (pIdx >= 0) {
+                        CbGamma.SelectedIndex = pIdx + 1;
+                    } else {
+                        LastCustomGamma = effG;
+                        CbGamma.SelectedIndex = 6;
+                    }
+                }
+                if (TbCustomGamma != null) {
+                    TbCustomGamma.Text = Setup.ClampCustomGamma(LastCustomGamma).ToString("F2", CultureInfo.InvariantCulture);
+                }
+                UpdateCustomGammaVisibility();
                 TbArea.Text = cfg.Area.ToString(CultureInfo.InvariantCulture);
                 TbBg.Text = cfg.Background.ToString(CultureInfo.InvariantCulture);
                 TbApl.Text = cfg.Apl.ToString(CultureInfo.InvariantCulture);
@@ -642,7 +737,8 @@ namespace D65Cal {
             cfg.Background = PD(TbBg.Text, cfg.Background, 0, 100);
             cfg.Apl = PD(TbApl.Text, cfg.Apl, 1, 99);
             cfg.Constant = ChkConstApl.IsChecked == true;
-            cfg.Gamma = CbGamma.SelectedIndex == 0 ? 0.0 : (CbGamma.SelectedIndex == 1 ? 2.4 : 2.2);
+            double prevGamma = cfg.EffectiveGamma;
+            cfg.Gamma = ReadGammaFromUi();
             cfg.White = PD(TbWhite.Text, cfg.White, 40, 1000);
             cfg.Black = PD(TbBlack.Text, cfg.Black, 0, 5);
             cfg.RelativeSdr = ChkRelativeSdr.IsChecked == true;
@@ -665,6 +761,9 @@ namespace D65Cal {
             cfg.Input = (TbInput.Text ?? "").Trim();
             cfg.Mode = (TbMode.Text ?? "").Trim();
             cfg.Notes = (TbNotes.Text ?? "").Trim();
+            if (Math.Abs(prevGamma - cfg.EffectiveGamma) > 1e-6 && OnSdrGammaChanged != null) {
+                OnSdrGammaChanged(cfg.EffectiveGamma, LastCustomGamma);
+            }
             if (OnSetupChanged != null) OnSetupChanged();
         }
     }

@@ -83,16 +83,27 @@ namespace D65Cal {
         public bool Accepted;
 
         double floor;
+        double anchorCacheGamma = double.NaN;
         readonly Dictionary<string, V[]> anchorRawCache = new Dictionary<string, V[]>(StringComparer.OrdinalIgnoreCase);
 
         public void ClearAnchorCache() {
             anchorRawCache.Clear();
+            anchorCacheGamma = double.NaN;
+        }
+
+        void EnsureAnchorCacheGammaValid() {
+            double cur = C != null ? (C.Hdr ? -1.0 : C.EffectiveGamma) : double.NaN;
+            if (!double.IsNaN(anchorCacheGamma) && Math.Abs(anchorCacheGamma - cur) > 1e-6) {
+                anchorRawCache.Clear();
+                anchorCacheGamma = double.NaN;
+            }
         }
 
         string AnchorCacheKey(Patch p) {
             if (p == null) return "";
-            return string.Format(CultureInfo.InvariantCulture, "{0}|ctx={1}|m={2}|cc={3}|sig={4}",
-                Metrics.PatchKey(p), C.Context ?? "", C.Meter ?? "", C.Correction ?? "", SignalAuditFingerprint ?? "");
+            double g = C != null ? (C.Hdr ? -1.0 : C.EffectiveGamma) : -1.0;
+            return string.Format(CultureInfo.InvariantCulture, "{0}|g={1:0.##}|ctx={2}|m={3}|cc={4}|sig={5}",
+                Metrics.PatchKey(p), g, C.Context ?? "", C.Meter ?? "", C.Correction ?? "", SignalAuditFingerprint ?? "");
         }
 
         void EmitReplica(string phase, string patchName, int patchIdx, int patchTot, int repIdx, int repTot,
@@ -212,7 +223,8 @@ namespace D65Cal {
         public Reading Sample(Patch p, string phase, bool forceStrict, bool allowAnchorReuse) {
             Stop.ThrowIfCancellationRequested();
 
-            // Safe anchor reuse: ONLY in non-AutoCal series when physical PatchKey + context + meter + CCSS + signal fingerprint match!
+            // Safe anchor reuse: ONLY in non-AutoCal series when physical PatchKey + gamma + context + meter + CCSS + signal fingerprint match!
+            EnsureAnchorCacheGammaValid();
             if (allowAnchorReuse && !forceStrict) {
                 string key = AnchorCacheKey(p);
                 V[] cachedRaw;
@@ -366,6 +378,7 @@ namespace D65Cal {
                 if (wRead.XYZ.Y > 5.0 && !double.IsNaN(wRead.XYZ.Y) && !double.IsInfinity(wRead.XYZ.Y)) {
                     C.MeasuredWhite = wRead.XYZ.Y;
                     if (!forceStrict && wRaw != null && wRead.IsPhotometricValid) {
+                        anchorCacheGamma = C.EffectiveGamma;
                         anchorRawCache[AnchorCacheKey(whitePatch)] = wRaw;
                     }
                 } else {
@@ -423,6 +436,7 @@ namespace D65Cal {
                         if (!forceStrict) {
                             var bCheck = new Reading(C, blackPatch, bSamples.ToArray(), "Ancoraggio");
                             if (bCheck.IsPhotometricValid) {
+                                anchorCacheGamma = C.EffectiveGamma;
                                 anchorRawCache[AnchorCacheKey(blackPatch)] = bSamples.ToArray();
                             }
                         }

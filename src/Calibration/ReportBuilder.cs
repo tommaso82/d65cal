@@ -48,7 +48,7 @@ namespace D65Cal {
             raw = Writer("campioni.csv");
             raw.WriteLine("id,replica,X,Y,Z");
             table.WriteLine("id,fase,stimolo,R,G,B,area_pct,sfondo,master_nit,MaxCLL,MaxFALL,Xrif,Yrif,Zrif,X,Y,Z,x,y,sdX,sdY,sdZ,deltaE,rumoreDE,errore_nit,errore_pct,gamma,CCT_K,Duv,roll_off,gamut_clip,valido,R_pct,G_pct,B_pct,delta_raggio_uv,stato,consiglio,qualita,foto_valido,croma_valido");
-            Log(job + " | " + c.Context + " | " + Name);
+            Log(job + " | " + c.Context + (c.Hdr ? "" : " | " + c.GammaShortLabel) + " | " + Name);
         }
 
         StreamWriter Writer(string name) {
@@ -139,7 +139,7 @@ namespace D65Cal {
             string modeSummary = c.Hdr
                 ? string.Format(inv, "BT.2020 PQ (Absolute Y) · ΔE ITP · Bianco diffuso {0:0} nit ({1})", c.HdrDiffuseWhite, Math.Abs(c.HdrDiffuseWhite - 203.0) < 1.0 ? "BT.2408" : "Spyder5")
                 : string.Format(inv, "Rec.709 · ΔE2000 · {0} · {1} (W={2:F1} nit, B={3:F4} nit)",
-                    c.Gamma == 0 ? "BT.1886" : "γ " + c.Gamma,
+                    c.GammaShortLabel,
                     c.RelativeSdr ? "Relative Y" : "Absolute Y", c.EffectiveWhite, c.EffectiveBlack);
             b.AppendFormat(inv, "<p style='color:#7d93aa;font-size:12.5px;margin:0'>{0} · {1} · strategia {2} · repliche {3} chiaro / {4} scuro (&lt;{5:0.#} nit) · attesa {6} ms · timeout patch {7} s · intervallo prudenziale {8}–{9} cd/m² · CCSS {10}</p>",
                 modeSummary,

@@ -123,11 +123,12 @@ def main() -> int:
     # 2. All 1,024 10-bit PQ levels
     add_block("pq1024", [f"PQ\t{c}" for c in range(1024)])
 
-    # 3. All 256 8-bit SDR levels for BT.1886 (W=100, B=0.01), Gamma 2.2, Gamma 2.4
+    # 3. All 256 8-bit SDR levels (forward + inverse EOTF) across BT.1886, all presets (1.8/2.0/2.2/2.4/2.6), bounds (1.60/3.00), and non-standard custom exponents (1.95/2.15)
+    sdr_gammas = (0.0, 1.60, 1.80, 1.95, 2.00, 2.15, 2.20, 2.40, 2.60, 3.00)
     q_sdr: list[str] = []
-    for gamma in (0.0, 2.2, 2.4):
+    for gamma in sdr_gammas:
         for c in range(256):
-            q_sdr.append(f"SDR\t{c}\t{gamma}\t100.0\t0.01")
+            q_sdr.append(f"SDREOTF\t{c}\t{gamma}\t100.0\t0.01")
     add_block("sdr256", q_sdr)
 
     # 4. All 34 official Sharma (2005) CIEDE2000 pairs
@@ -171,6 +172,22 @@ def main() -> int:
                 sat_cases.append((hdr, ax, s, stim75, wide))
     add_block("sat_xy", [f"SAT\t{h}\t{ax}\t{s}\t{s75}\t{w}" for h, ax, s, s75, w in sat_cases])
 
+    # 9. Custom non-standard SDR gamma propagation (1.95 & 2.15) across BabelColor 24 & CMS 75%/100% saturations
+    custom_gammas = (1.95, 2.15)
+    q_cc_custom: list[str] = []
+    for cg in custom_gammas:
+        for idx in range(24):
+            q_cc_custom.append(f"CC24\t0\t{idx}\t{cg}")
+    add_block("cc24_custom_gamma", q_cc_custom)
+
+    sat_custom_cases: list[tuple[float, int, float, int]] = []
+    for cg in custom_gammas:
+        for stim75 in (0, 1):
+            for ax in range(6):
+                for s in (0.25, 0.50, 0.75, 1.00):
+                    sat_custom_cases.append((cg, ax, s, stim75))
+    add_block("sat_custom_gamma", [f"SAT\t0\t{ax}\t{s}\t{s75}\t0\t{cg}" for cg, ax, s, s75 in sat_custom_cases])
+
     # Run D65Cal oracle in a single subprocess batch
     out = run_oracle(queries)
 
@@ -211,15 +228,29 @@ def main() -> int:
     max_pq_inv = float(np.max(np.abs(pq_out[:, 1] - ref_inv)))
     results.append(("SMPTE ST.2084 PQ EOTF + Inv (1024 livelli 10-bit)", 1024, f"{max_pq_nits:.2e} nit · inv {max_pq_inv:.2e}", "< 1e-5 nit & < 1e-12", max_pq_nits < 1e-5 and max_pq_inv < 1e-12))
 
-    # Verify 3) All 256 8-bit SDR levels (BT.1886, 2.2, 2.4)
-    sdr_out = np.array([float(v) for v in block("sdr256")])
+    # Verify 3) All 256 8-bit SDR levels across BT.1886, presets (1.8/2.0/2.2/2.4/2.6), bounds (1.60/3.00), and custom (1.95/2.15)
+    sdr_out = np.array([[float(v) for v in line.split("\t")] for line in block("sdr256")])
     c8 = np.arange(256, dtype=float) / 255.0
-    ref_bt1886 = colour.models.eotf_BT1886(c8, L_B=0.01, L_W=100.0)
-    ref_g22 = 100.0 * np.power(c8, 2.2)
-    ref_g24 = 100.0 * np.power(c8, 2.4)
-    ref_sdr = np.concatenate([ref_bt1886, ref_g22, ref_g24])
-    max_sdr_err = float(np.max(np.abs(sdr_out - ref_sdr)))
-    results.append(("SDR EOTF (BT.1886 / γ2.2 / γ2.4 · 256×3)", 768, f"{max_sdr_err:.2e} nit", "< 1e-8 nit", max_sdr_err < 1e-8))
+    ref_sdr_list = []
+    ref_inv_list = []
+    for gamma in sdr_gammas:
+        if gamma == 0.0:
+            ref_y = colour.models.eotf_BT1886(c8, L_B=0.01, L_W=100.0)
+        else:
+            ref_y = 100.0 * np.power(c8, gamma)
+        ref_sdr_list.append(ref_y)
+        ref_inv_list.append(c8)
+    ref_sdr = np.concatenate(ref_sdr_list)
+    ref_sdr_inv = np.concatenate(ref_inv_list)
+    max_sdr_err = float(np.max(np.abs(sdr_out[:, 0] - ref_sdr)))
+    max_sdr_inv = float(np.max(np.abs(sdr_out[:, 1] - ref_sdr_inv)))
+    results.append((
+        "SDR EOTF + Inv (BT.1886 / 1.60–3.00 incl. 1.95, 2.15 · 256×10)",
+        len(sdr_gammas) * 256,
+        f"{max_sdr_err:.2e} nit · inv {max_sdr_inv:.2e}",
+        "< 1e-8 nit & < 1e-12",
+        max_sdr_err < 1e-8 and max_sdr_inv < 1e-12,
+    ))
 
     # Verify 4) All 34 official Sharma (2005) CIEDE2000 pairs
     sh_out = np.array([float(v) for v in block("sharma34")])
@@ -320,6 +351,51 @@ def main() -> int:
         max_sat_lum_err = max(max_sat_lum_err, lum_err)
     results.append(("Saturazioni CIE xy (distanza + tinta + Y)", len(sat_cases), f"r ±{max_sat_frac_err:.2f}% · ⊥ {max_sat_perp_err:.4f} ({max_sat_hue_deg:.2f}°) · Y ±{max_sat_lum_err:.2f}%", "< 1.5% / < 1.5° (8-bit)", max_sat_frac_err < 1.5 and max_sat_perp_err < 0.0025 and max_sat_hue_deg < 1.5 and max_sat_lum_err < 2.5))
 
+    # Verify 9) Non-standard custom SDR gamma (1.95 & 2.15) propagation in ColorChecker 24 & CMS Saturations
+    cs709 = colour.RGB_COLOURSPACES["ITU-R BT.709"]
+    cc_cust_out = block("cc24_custom_gamma")
+    max_cc_cust_de = 0.0
+    for g_idx, cg in enumerate(custom_gammas):
+        for idx, (_, xyY_d50) in enumerate(babel.data.items()):
+            vals = cc_cust_out[g_idx * 24 + idx].split("\t")
+            tx, ty, tY = float(vals[3]), float(vals[4]), float(vals[5])
+            xyz_ref = (m_brad @ colour.xyY_to_XYZ(xyY_d50)) * 100.0
+            rgb_ref = np.maximum(0.0, cs709.matrix_XYZ_to_RGB @ xyz_ref)
+            e_ref = np.power(rgb_ref / 100.0, 1.0 / cg)
+            q_ref = np.round(np.clip(e_ref, 0.0, 1.0) * 255.0) / 255.0
+            xyz_q = cs709.matrix_RGB_to_XYZ @ (100.0 * np.power(q_ref, cg))
+            de = float(colour.difference.delta_E_CIE2000(
+                colour.XYZ_to_Lab(colour.xyY_to_XYZ([tx, ty, tY]) / 100.0, illuminant=d65_xy),
+                colour.XYZ_to_Lab(xyz_q / 100.0, illuminant=d65_xy),
+            ))
+            max_cc_cust_de = max(max_cc_cust_de, de)
+
+    sat_cust_out = block("sat_custom_gamma")
+    max_cs_r = 0.0
+    max_cs_hue = 0.0
+    max_cs_y = 0.0
+    for row_idx, (cg, ax, s, stim75) in enumerate(sat_custom_cases):
+        vals = sat_cust_out[row_idx].split("\t")
+        tx, ty, tY = float(vals[3]), float(vals[4]), float(vals[5])
+        level = (100.0 * (0.75 ** cg)) if stim75 else 100.0
+        xyz100 = cs709.matrix_RGB_to_XYZ @ (axes[ax] * level)
+        xp, yp, Yref = colour.XYZ_to_xyY(xyz100)
+        vx, vy = float(xp - d65_xy[0]), float(yp - d65_xy[1])
+        mx, my = float(tx - d65_xy[0]), float(ty - d65_xy[1])
+        dist_full = float(np.hypot(vx, vy))
+        dist_meas = float(np.hypot(mx, my))
+        max_cs_r = max(max_cs_r, abs(dist_meas / dist_full - s) * 100.0)
+        cos_ang = np.clip((vx * mx + vy * my) / max(1e-12, dist_full * dist_meas), -1.0, 1.0)
+        max_cs_hue = max(max_cs_hue, float(np.degrees(np.arccos(cos_ang))))
+        max_cs_y = max(max_cs_y, abs(tY - Yref) / max(1e-6, Yref) * 100.0)
+    results.append((
+        "Gamma SDR custom 1.95 & 2.15 (CC24 + CMS 75%/100%)",
+        len(cc_cust_out) + len(sat_custom_cases),
+        f"CC24 ΔE {max_cc_cust_de:.4f} · CMS r ±{max_cs_r:.2f}% · {max_cs_hue:.2f}° · Y ±{max_cs_y:.2f}%",
+        "ΔE < 0.02 · r/° < 1.5",
+        max_cc_cust_de < 0.02 and max_cs_r < 1.5 and max_cs_hue < 1.5 and max_cs_y < 2.5,
+    ))
+
     # Print console table and save Markdown independent numerical validation report
     all_pass = all(r[4] for r in results)
     md = [
@@ -327,7 +403,7 @@ def main() -> int:
         "",
         f"- **Independent Oracle:** [`colour-science`](https://github.com/colour-science/colour) `{colour.__version__}` (Python {sys.version.split()[0]}, zero shared code with D65Cal C#)",
         f"- **Target Binary Verified:** `Test.exe --oracle` (same compiled `ColorScience.cs` / `Models.cs` / `Patterns.cs` used in `D65Cal.exe`)",
-        f"- **Overall Verdict:** **{'PASS (ALL 12 NUMERICAL SUITES PASSED)' if all_pass else 'FAIL'}**",
+        f"- **Overall Verdict:** **{'PASS (ALL ' + str(len(results)) + ' NUMERICAL SUITES PASSED)' if all_pass else 'FAIL'}**",
         f"- **Scope Note:** Independent numerical verification of colorimetric transforms and target generators (not a formal accredited ISO/NIST laboratory certification).",
         "",
         "| Suite di Validazione | Campioni | Scarto Massimo Misurato | Tolleranza | Esito |",

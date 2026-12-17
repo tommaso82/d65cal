@@ -86,7 +86,8 @@ namespace D65Cal {
         double PanelDecode(double v) {
             v = Science.Clamp(v, 0.0, 1.0);
             if (C.Hdr) return Science.Nits(v);
-            return C.Gamma == 0.0 ? Science.BT1886(v, PanelWhite, PanelBlack) : PanelWhite * Math.Pow(v, C.Gamma);
+            double g = C.EffectiveGamma;
+            return g == 0.0 ? Science.BT1886(v, PanelWhite, PanelBlack) : PanelWhite * Math.Pow(v, g);
         }
 
         public V Read(Patch p, CancellationToken cancel) {

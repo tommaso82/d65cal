@@ -2,7 +2,7 @@
 
 - **Independent Oracle:** [`colour-science`](https://github.com/colour-science/colour) `0.4.7` (Python 3.13.18, zero shared code with D65Cal C#)
 - **Target Binary Verified:** `Test.exe --oracle` (same compiled `ColorScience.cs` / `Models.cs` / `Patterns.cs` used in `D65Cal.exe`)
-- **Overall Verdict:** **PASS (ALL 12 NUMERICAL SUITES PASSED)**
+- **Overall Verdict:** **PASS (ALL 13 NUMERICAL SUITES PASSED)**
 - **Scope Note:** Independent numerical verification of colorimetric transforms and target generators (not a formal accredited ISO/NIST laboratory certification).
 
 | Suite di Validazione | Campioni | Scarto Massimo Misurato | Tolleranza | Esito |
@@ -11,7 +11,7 @@
 | XYZ → CIE L*a*b* (D65) | 10,000 | `3.21e-08` | `< 1e-4` | **PASS** |
 | CIEDE2000 (campioni casuali Lab) | 2,000 | `9.76e-10` | `< 1e-6` | **PASS** |
 | SMPTE ST.2084 PQ EOTF + Inv (1024 livelli 10-bit) | 1,024 | `0.00e+00 nit · inv 0.00e+00` | `< 1e-5 nit & < 1e-12` | **PASS** |
-| SDR EOTF (BT.1886 / γ2.2 / γ2.4 · 256×3) | 768 | `2.84e-14 nit` | `< 1e-8 nit` | **PASS** |
+| SDR EOTF + Inv (BT.1886 / 1.60–3.00 incl. 1.95, 2.15 · 256×10) | 2,560 | `2.84e-14 nit · inv 1.11e-16` | `< 1e-8 nit & < 1e-12` | **PASS** |
 | CIEDE2000 · 34 coppie Sharma, Wu & Dalal (2005) | 34 | `0.000049` | `< 0.0001` | **PASS** |
 | ITU-R BT.2100 ICtCp (PQ 0.01–4000 nit) | 500 | `1.44e-10` | `< 1e-5` | **PASS** |
 | ITU-R BT.2124 ΔE ITP | 500 | `3.28e-08` | `< 1e-3` | **PASS** |
@@ -19,6 +19,7 @@
 | Ohno (2013) Duv (CIE 1960 UCS) | 200 | `0.000000 (full 0.000002)` | `< 0.0002` | **PASS** |
 | BabelColor 24 (Bradford D50→D65 · SDR & HDR10) | 48 | `max ΔE 0.0000 (grey=0)` | `< 0.02 & grey=0` | **PASS** |
 | Saturazioni CIE xy (distanza + tinta + Y) | 96 | `r ±0.87% · ⊥ 0.0010 (1.33°) · Y ±1.11%` | `< 1.5% / < 1.5° (8-bit)` | **PASS** |
+| Gamma SDR custom 1.95 & 2.15 (CC24 + CMS 75%/100%) | 144 | `CC24 ΔE 0.0000 · CMS r ±0.61% · 0.00° · Y ±1.37%` | `ΔE < 0.02 · r/° < 1.5` | **PASS** |
 
 ## Reproducibility (Pinned Dependencies)
 

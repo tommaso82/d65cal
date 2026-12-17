@@ -1370,6 +1370,192 @@ namespace D65Cal {
             }
         }
 
+        static void CustomSdrGammaTests() {
+            // 1) Presets, bounds (1.60..3.00), 0.01 precision, and distinct BT.1886 mode
+            Assert(Setup.GammaPresets.Length == 5 &&
+                   Math.Abs(Setup.GammaPresets[0] - 1.80) < 1e-9 &&
+                   Math.Abs(Setup.GammaPresets[1] - 2.00) < 1e-9 &&
+                   Math.Abs(Setup.GammaPresets[2] - 2.20) < 1e-9 &&
+                   Math.Abs(Setup.GammaPresets[3] - 2.40) < 1e-9 &&
+                   Math.Abs(Setup.GammaPresets[4] - 2.60) < 1e-9,
+                   "Preset SDR gamma esatti: 1.8, 2.0, 2.2, 2.4, 2.6");
+            Assert(Setup.MatchGammaPresetIndex(0.0) == -1 && Setup.MatchGammaPresetIndex(1.80) == 0 &&
+                   Setup.MatchGammaPresetIndex(2.60) == 4 && Setup.MatchGammaPresetIndex(1.95) == -1 &&
+                   Setup.MatchGammaPresetIndex(2.15) == -1,
+                   "MatchGammaPresetIndex distingue BT.1886, preset e personalizzati (1.95/2.15)");
+            Near(Setup.NormalizeGamma(0.0), 0.0, 1e-12);
+            Near(Setup.NormalizeGamma(-2.0), 0.0, 1e-12);
+            Near(Setup.NormalizeGamma(double.NaN), 0.0, 1e-12);
+            Near(Setup.NormalizeGamma(1.20), 1.60, 1e-12);
+            Near(Setup.NormalizeGamma(3.50), 3.00, 1e-12);
+            Near(Setup.NormalizeGamma(1.954), 1.95, 1e-12);
+            Near(Setup.NormalizeGamma(2.156), 2.16, 1e-12);
+            Near(Setup.NormalizeGamma(1.95), 1.95, 1e-12);
+            Near(Setup.NormalizeGamma(2.15), 2.15, 1e-12);
+
+            double parsed;
+            Assert(Setup.TryParseCustomGamma("1.95", out parsed) && Math.Abs(parsed - 1.95) < 1e-12, "TryParseCustomGamma 1.95");
+            Assert(Setup.TryParseCustomGamma("2,15", out parsed) && Math.Abs(parsed - 2.15) < 1e-12, "TryParseCustomGamma virgola 2,15");
+            Assert(Setup.TryParseCustomGamma("1.40", out parsed) && Math.Abs(parsed - 1.60) < 1e-12, "TryParseCustomGamma clamp inferiore 1.60");
+            Assert(Setup.TryParseCustomGamma("3.80", out parsed) && Math.Abs(parsed - 3.00) < 1e-12, "TryParseCustomGamma clamp superiore 3.00");
+            Assert(Setup.TryParseCustomGamma("2.146", out parsed) && Math.Abs(parsed - 2.15) < 1e-12, "TryParseCustomGamma arrotondamento 0.01");
+            Assert(!Setup.TryParseCustomGamma("abc", out parsed) && !Setup.TryParseCustomGamma("-1.5", out parsed), "TryParseCustomGamma rifiuta input invalidi");
+
+            // 2) EOTF forward + inverse & Grayscale target propagation across BT.1886, presets, bounds, and 1.95/2.15
+            double[] testGammas = { 0.0, 1.60, 1.80, 1.95, 2.00, 2.15, 2.20, 2.40, 2.60, 3.00 };
+            foreach (double g in testGammas) {
+                var cfg = new Setup { Hdr = false, RelativeSdr = false, White = 100.0, Black = 0.05, Gamma = g };
+                Assert(cfg.IsBt1886 == (g == 0.0), "IsBt1886 coerente per g=" + g);
+                foreach (double v in new[] { 0.1, 0.25, 0.5, 0.75, 0.9 }) {
+                    double y = cfg.Decode(v);
+                    double back = cfg.Encode(y);
+                    Near(back, v, 1e-9);
+                    if (g > 0.0) Near(y, 100.0 * Math.Pow(v, g), 1e-9);
+                }
+                var p50 = Patterns.Gray(cfg, 50);
+                double s50 = cfg.Signal(p50.Codes.Y);
+                double expectedY = g == 0.0 ? Science.BT1886(s50, 100.0, 0.05) : 100.0 * Math.Pow(s50, g);
+                Near(p50.Linear.Y, expectedY, 1e-9);
+                Near(p50.Target.Y, expectedY, 1e-7);
+                var perfRead = new Reading(cfg, p50, new[] { p50.Target, p50.Target }, "Test");
+                Near(perfRead.Delta, 0.0, 1e-6);
+                if (g > 0.0) Near(perfRead.Gamma, g, 1e-7);
+            }
+            // Distinct BT.1886 vs Power 2.40 at low luminance with non-zero black lift
+            var btCfg = new Setup { Hdr = false, RelativeSdr = false, White = 100.0, Black = 0.10, Gamma = 0.0 };
+            var g24Cfg = new Setup { Hdr = false, RelativeSdr = false, White = 100.0, Black = 0.10, Gamma = 2.40 };
+            Assert(Math.Abs(btCfg.Decode(0.10) - g24Cfg.Decode(0.10)) > 0.25, "BT.1886 resta distinta da Gamma potenza 2.40");
+            Assert(btCfg.GammaShortLabel == "BT.1886" && new Setup { Gamma = 1.95 }.GammaShortLabel == "γ 1.95" &&
+                   new Setup { Gamma = 2.15 }.GammaLabel == "Gamma 2.15",
+                   "Etichette gamma a 2 decimali e BT.1886");
+
+            // Constant APL background code adapts to gamma
+            var apl195 = new Setup { Hdr = false, RelativeSdr = false, Constant = true, Apl = 20.0, Area = 10, Gamma = 1.95 };
+            var apl260 = new Setup { Hdr = false, RelativeSdr = false, Constant = true, Apl = 20.0, Area = 10, Gamma = 2.60 };
+            Assert(Patterns.Gray(apl195, 50).Back < Patterns.Gray(apl260, 50).Back,
+                   "Sfondo APL costante ricalcolato con l'esponente gamma attivo");
+
+            // 3) CMS 75% & ColorChecker 24 propagation for custom gammas 1.95 & 2.15
+            var c195 = new Setup { Hdr = false, RelativeSdr = false, White = 100.0, Black = 0.01, Gamma = 1.95 };
+            var c215 = new Setup { Hdr = false, RelativeSdr = false, White = 100.0, Black = 0.01, Gamma = 2.15 };
+            var c260 = new Setup { Hdr = false, RelativeSdr = false, White = 100.0, Black = 0.01, Gamma = 2.60 };
+            var cmsRed100_195 = Patterns.Colour75(c195, 0, 1.0);
+            var cmsRed100_215 = Patterns.Colour75(c215, 0, 1.0);
+            Assert(cmsRed100_195.Codes.X == 191 && cmsRed100_215.Codes.X == 191 && cmsRed100_195.Target.Y > cmsRed100_215.Target.Y,
+                   "CMS 75% stimolo mantiene codice 191 Full con target Y coerente al gamma (1.95 > 2.15)");
+            var cmsRed50_195 = Patterns.Colour75(c195, 0, 0.50);
+            var cmsRed50_260 = Patterns.Colour75(c260, 0, 0.50);
+            Assert(cmsRed50_195.Codes.Y < cmsRed50_260.Codes.Y, "CMS 50% sat adatta i codici secondari al gamma");
+            var cc0_195 = Patterns.ColorCheckerPatch(c195, 0, 100.0);
+            var cc0_215 = Patterns.ColorCheckerPatch(c215, 0, 100.0);
+            var cc0_260 = Patterns.ColorCheckerPatch(c260, 0, 100.0);
+            Assert(cc0_195.Codes.X < cc0_215.Codes.X && cc0_215.Codes.X < cc0_260.Codes.X,
+                   "ColorChecker adatta i codici RGB al gamma (1.95 < 2.15 < 2.60)");
+            Assert(c195.Delta(cc0_195.Target, cc0_215.Target) < 1.0 && c215.Delta(cc0_215.Target, cc0_260.Target) < 1.0,
+                   "Target fisico ColorChecker preservato tra gamma 1.95, 2.15 e 2.60");
+
+            // 4) AutoCal end-to-end with non-standard custom gammas 1.95 and 2.15 + Report export verification
+            foreach (double customG in new[] { 1.95, 2.15 }) {
+                var aCfg = new Setup { Hdr = false, RelativeSdr = false, Gamma = customG, Limit = 140, Meter = "SIM" };
+                var aTv = new VirtualTv(aCfg);
+                bool allPatchesCarryGamma = true;
+                string htmlPath, logPath, cfgPath, csvPath;
+                using (var rep = new Report(aCfg, "Test AutoCal Gamma " + customG.ToString("F2", CultureInfo.InvariantCulture))) {
+                    var eng = new Engine {
+                        C = aCfg,
+                        Meter = aTv,
+                        Log = rep.Log,
+                        Record = (ph, rd) => {
+                            if (Math.Abs(rd.P.GammaSetting - customG) > 1e-6) allPatchesCarryGamma = false;
+                            rep.Record(ph, rd);
+                        }
+                    };
+                    eng.Auto(aTv, rep.FileName("backup.json"), false);
+                    Assert(eng.Accepted && eng.After < eng.Before * 0.70 && allPatchesCarryGamma,
+                           "AutoCal converge con gamma personalizzato " + customG.ToString("F2", CultureInfo.InvariantCulture));
+                    rep.Complete("Completata");
+                    htmlPath = rep.FileName("report.html");
+                    logPath = rep.FileName("registro.txt");
+                    cfgPath = rep.FileName("condizioni.json");
+                    csvPath = rep.FileName("risultati.csv");
+                }
+                string gStr = customG.ToString("F2", CultureInfo.InvariantCulture);
+                Assert(File.ReadAllText(htmlPath).Contains("γ " + gStr), "report.html esporta gamma " + gStr);
+                Assert(File.ReadAllText(logPath).Contains("γ " + gStr), "registro.txt logga gamma " + gStr);
+                Assert(File.ReadAllText(cfgPath).Contains("\"Gamma\":" + gStr), "condizioni.json serializza Gamma=" + gStr);
+                Assert(File.ReadAllText(csvPath).Length > 200, "risultati.csv generato per gamma " + gStr);
+            }
+
+            // 5) GammaChart dynamic axis scaling across full 1.60..3.00 range
+            double gMin, gMax, gStep;
+            GammaChart.ComputeAxisBounds(0.0, new[] { 2.25, 2.38 }, out gMin, out gMax, out gStep);
+            Near(gMin, 1.8, 1e-9); Near(gMax, 2.8, 1e-9);
+            GammaChart.ComputeAxisBounds(1.60, new[] { 1.58, 1.62 }, out gMin, out gMax, out gStep);
+            Assert(gMin <= 1.50 && gMax >= 2.8, "GammaChart espande asse inferiore per gamma 1.60");
+            GammaChart.ComputeAxisBounds(3.00, new[] { 2.96, 3.04 }, out gMin, out gMax, out gStep);
+            Assert(gMin <= 1.8 && gMax >= 3.2, "GammaChart espande asse superiore per gamma 3.00");
+
+            // 6) Cache invalidation & PatchKey separation on gamma change
+            Assert(Metrics.PatchKey(Patterns.Gray(c195, 50)) != Metrics.PatchKey(Patterns.Gray(c215, 50)) &&
+                   Metrics.PatchKey(Patterns.Gray(c195, 50)) != Metrics.PatchKey(Patterns.Gray(btCfg, 50)),
+                   "PatchKey distingue BT.1886, 1.95 e 2.15");
+            var pre195 = new Reading(c195, Patterns.Gray(c195, 50), new[] { Patterns.Gray(c195, 50).Target, Patterns.Gray(c195, 50).Target }, "Prima");
+            var post215 = new Reading(c215, Patterns.Gray(c215, 50), new[] { Patterns.Gray(c215, 50).Target, Patterns.Gray(c215, 50).Target }, "Dopo");
+            Assert(Metrics.ComparePaired(new[] { pre195 }, new[] { post215 }).CommonValidCount == 0,
+                   "ComparePaired non accoppia patch con riferimento gamma diverso");
+
+            var cacheCfg = new Setup { Hdr = false, RelativeSdr = true, Strategy = AcquisitionStrategy.AdaptiveHcfr, Repeat = 2, DarkRepeat = 2, Gamma = 1.95 };
+            var cacheMeter = new CountingFlakyMeter();
+            var cacheEng = new Engine { C = cacheCfg, Meter = cacheMeter, Record = (ph, rd) => { } };
+            cacheEng.AnchorSdr(false);
+            int afterAnchor = cacheMeter.TotalReads;
+            cacheEng.Sample(Patterns.Gray(cacheCfg, 100), "Prima", false, true);
+            Assert(cacheEng.AnchorCacheHits == 1 && cacheMeter.TotalReads == afterAnchor,
+                   "Cache ancoraggio valida con stesso gamma 1.95");
+            cacheCfg.Gamma = 2.15;
+            cacheEng.Sample(Patterns.Gray(cacheCfg, 100), "Prima", false, true);
+            Assert(cacheEng.AnchorCacheHits == 1 && cacheMeter.TotalReads > afterAnchor,
+                   "Cambio gamma 1.95 -> 2.15 invalida correttamente anchorRawCache");
+
+            // 7) LocalPrefs & Setup JSON backward compatibility + persistence round-trip
+            string prefTmp = Path.Combine(Local.Folder(".temp"), "gamma-prefs-" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".json");
+            try {
+                // Legacy config-local.json with NO gamma keys at all
+                Local.VerifiedOverwrite(prefTmp, "{\"TvIp\":\"192.168.1.50\",\"CorrectionPath\":\"NONE\"}");
+                var legacy = LocalPrefs.Load(prefTmp);
+                Assert(legacy.TvIp == "192.168.1.50" && legacy.ResolveSdrGamma() == 0.0 && Math.Abs(legacy.ResolveCustomGammaValue() - 2.20) < 1e-9,
+                       "Retrocompatibilità config-local.json legacy senza campi gamma -> BT.1886");
+
+                // Out-of-range sanitization
+                Local.VerifiedOverwrite(prefTmp, "{\"TvIp\":\"192.168.1.50\",\"SdrGammaMode\":\"Power\",\"SdrGammaValue\":9.99}");
+                Near(LocalPrefs.Load(prefTmp).ResolveSdrGamma(), 3.00, 1e-9);
+                Local.VerifiedOverwrite(prefTmp, "{\"TvIp\":\"192.168.1.50\",\"SdrGammaMode\":\"Power\",\"SdrGammaValue\":0.40}");
+                Near(LocalPrefs.Load(prefTmp).ResolveSdrGamma(), 1.60, 1e-9);
+
+                // Round-trip 2.15 -> BT.1886 (preserves last custom value 2.15!) -> 1.95
+                LocalPrefs.SaveSdrGamma(2.15, 2.15, prefTmp);
+                var p215 = LocalPrefs.Load(prefTmp);
+                Near(p215.ResolveSdrGamma(), 2.15, 1e-9);
+                LocalPrefs.SaveSdrGamma(0.0, 2.15, prefTmp);
+                var pBt = LocalPrefs.Load(prefTmp);
+                Assert(pBt.ResolveSdrGamma() == 0.0 && Math.Abs(pBt.ResolveCustomGammaValue() - 2.15) < 1e-9,
+                       "Persistenza BT.1886 conserva ultimo esponente personalizzato 2.15");
+                LocalPrefs.SaveSdrGamma(1.95, 1.95, prefTmp);
+                Near(LocalPrefs.Load(prefTmp).ResolveSdrGamma(), 1.95, 1e-9);
+
+                // Legacy Setup JSON (condizioni.json) backward compatibility
+                var ser = new JavaScriptSerializer();
+                var oldBt = ser.Deserialize<Setup>("{\"Hdr\":false,\"Gamma\":0,\"White\":100}");
+                var old24 = ser.Deserialize<Setup>("{\"Hdr\":false,\"Gamma\":2.4,\"White\":100}");
+                var cust195 = ser.Deserialize<Setup>("{\"Hdr\":false,\"Gamma\":1.95,\"White\":100}");
+                Assert(oldBt.IsBt1886 && Math.Abs(old24.EffectiveGamma - 2.40) < 1e-9 && Math.Abs(cust195.EffectiveGamma - 1.95) < 1e-9,
+                       "Retrocompatibilità deserializzazione Setup JSON (BT.1886, 2.4, 1.95)");
+            } finally {
+                try { if (File.Exists(prefTmp)) File.Delete(prefTmp); } catch { }
+                try { if (File.Exists(prefTmp + ".prev")) File.Delete(prefTmp + ".prev"); } catch { }
+            }
+        }
+
         static void RenderWpfPreviews() {
             var app = new System.Windows.Application();
             var win = new MainWindow();
@@ -1429,9 +1615,20 @@ namespace D65Cal {
                     double gamma = double.Parse(t[2], inv);
                     double white = double.Parse(t[3], inv);
                     double black = double.Parse(t[4], inv);
+                    var sc = new Setup { Hdr = false, RelativeSdr = false, Gamma = gamma, White = white, Black = black };
                     double v = code / 255.0;
-                    double nits = gamma == 0.0 ? Science.BT1886(v, white, black) : white * Math.Pow(v, gamma);
+                    double nits = sc.Decode(v);
                     Console.WriteLine(nits.ToString("G17", inv));
+                } else if (op == "SDREOTF") {
+                    int code = int.Parse(t[1], inv);
+                    double gamma = double.Parse(t[2], inv);
+                    double white = double.Parse(t[3], inv);
+                    double black = double.Parse(t[4], inv);
+                    var sc = new Setup { Hdr = false, RelativeSdr = false, Gamma = gamma, White = white, Black = black };
+                    double v = code / 255.0;
+                    double nits = sc.Decode(v);
+                    double back = sc.Encode(nits);
+                    Console.WriteLine(string.Format(inv, "{0:G17}\t{1:G17}", nits, back));
                 } else if (op == "CCT") {
                     double cct, duv;
                     Science.CctDuv(new V(double.Parse(t[1], inv), double.Parse(t[2], inv), 1.0), out cct, out duv);
@@ -1442,7 +1639,7 @@ namespace D65Cal {
                     double sat = double.Parse(t[3], inv);
                     bool stim75 = t[4] == "1";
                     bool wide = t.Length > 5 && t[5] == "1";
-                    Setup c = hdr ? hdr203 : sdrFull;
+                    Setup c = hdr ? hdr203 : (t.Length > 6 ? new Setup { Hdr = false, Limited = false, White = 100.0, Black = 0.01, RelativeSdr = false, Gamma = double.Parse(t[6], inv) } : sdrFull);
                     Patch p = stim75 ? Patterns.Colour75(c, ax, sat, wide) : Patterns.Colour(c, ax, sat, c.ColorReferenceLevel, wide);
                     V xyY = p.Target.XYy();
                     Console.WriteLine(string.Format(inv, "{0}\t{1}\t{2}\t{3:G17}\t{4:G17}\t{5:G17}",
@@ -1450,7 +1647,7 @@ namespace D65Cal {
                 } else if (op == "CC24") {
                     bool hdr = t[1] == "1";
                     int idx = int.Parse(t[2], inv);
-                    Setup c = hdr ? hdr203 : sdrFull;
+                    Setup c = hdr ? hdr203 : (t.Length > 3 ? new Setup { Hdr = false, Limited = false, White = 100.0, Black = 0.01, RelativeSdr = false, Gamma = double.Parse(t[3], inv) } : sdrFull);
                     Patch p = Patterns.ColorCheckerPatch(c, idx, c.ColorReferenceLevel);
                     V xyY = p.Target.XYy();
                     Console.WriteLine(string.Format(inv, "{0}\t{1}\t{2}\t{3:G17}\t{4:G17}\t{5:G17}\t{6}",
@@ -1482,6 +1679,7 @@ namespace D65Cal {
                 Hardening054Tests();
                 Hardening060Tests();
                 Hardening061Tests();
+                CustomSdrGammaTests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
                     foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {
