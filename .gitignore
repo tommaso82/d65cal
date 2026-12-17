@@ -10,6 +10,9 @@ sessioni/
 letture/
 archive/
 config-local.json
+config-local.json.prev
+gpu-lut-recovery.json
+gpu-lut-recovery.json.prev
 
 # External binaries & user spectral files (licensed separately)
 argyll/

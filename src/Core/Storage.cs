@@ -11,12 +11,37 @@ using System.Web.Script.Serialization;
 
 namespace D65Cal {
     public class LocalPrefs {
+        public const string NoneCorrectionSentinel = "NONE";
         public string TvIp = "192.168.1.100";
         public string CorrectionPath = "";
 
-        public static LocalPrefs Load() {
+        public static bool IsExplicitNoneCorrection(string value) {
+            return string.Equals((value ?? "").Trim(), NoneCorrectionSentinel, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Pure helper: resolves initial CCSS selection index (0 = None, 1..N = discovered files).
+        // Respects explicit "NONE" sentinel so user choice never reverts to Q90T.ccss on restart.
+        public static int ResolveInitialCorrectionIndex(string storedPref, IList<string> discovered, bool allowFallbackQ90) {
+            if (IsExplicitNoneCorrection(storedPref)) return 0;
+            int q90Fallback = -1;
+            if (discovered != null) {
+                for (int i = 0; i < discovered.Count; i++) {
+                    string f = discovered[i] ?? "";
+                    if (!string.IsNullOrEmpty(storedPref) && string.Equals(f, storedPref, StringComparison.OrdinalIgnoreCase)) {
+                        return i + 1;
+                    }
+                    if (q90Fallback < 0 && Path.GetFileName(f).IndexOf("Q90T", StringComparison.OrdinalIgnoreCase) >= 0) {
+                        q90Fallback = i + 1;
+                    }
+                }
+            }
+            if (string.IsNullOrEmpty(storedPref) && allowFallbackQ90 && q90Fallback > 0) return q90Fallback;
+            return 0;
+        }
+
+        public static LocalPrefs Load(string customPath = null) {
             try {
-                string path = Local.PathOf("config-local.json");
+                string path = string.IsNullOrEmpty(customPath) ? Local.PathOf("config-local.json") : customPath;
                 if (File.Exists(path)) {
                     var p = new JavaScriptSerializer().Deserialize<LocalPrefs>(File.ReadAllText(path));
                     if (p != null) {
@@ -29,21 +54,21 @@ namespace D65Cal {
             return new LocalPrefs();
         }
 
-        public static void SaveTvIp(string ip) {
-            var p = Load();
+        public static void SaveTvIp(string ip, string customPath = null) {
+            var p = Load(customPath);
             if (!string.IsNullOrWhiteSpace(ip)) p.TvIp = ip.Trim();
-            p.Save();
+            p.Save(customPath);
         }
 
-        public static void SaveCorrection(string path) {
-            var p = Load();
-            p.CorrectionPath = path ?? "";
-            p.Save();
+        public static void SaveCorrection(string path, string customPath = null) {
+            var p = Load(customPath);
+            p.CorrectionPath = string.IsNullOrWhiteSpace(path) ? NoneCorrectionSentinel : path.Trim();
+            p.Save(customPath);
         }
 
-        public void Save() {
+        public void Save(string customPath = null) {
             try {
-                string path = Local.PathOf("config-local.json");
+                string path = string.IsNullOrEmpty(customPath) ? Local.PathOf("config-local.json") : customPath;
                 Local.VerifiedOverwrite(path, new JavaScriptSerializer().Serialize(this));
             } catch { }
         }

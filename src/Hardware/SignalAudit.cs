@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Web.Script.Serialization;
 using Microsoft.Win32;
 
 namespace D65Cal {
@@ -181,7 +182,7 @@ namespace D65Cal {
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        struct RAMP {
+        internal struct RAMP {
             [MarshalAs(UnmanagedType.ByValArray, SizeConst = 256)] public ushort[] Red;
             [MarshalAs(UnmanagedType.ByValArray, SizeConst = 256)] public ushort[] Green;
             [MarshalAs(UnmanagedType.ByValArray, SizeConst = 256)] public ushort[] Blue;
@@ -207,13 +208,16 @@ namespace D65Cal {
         static extern bool EnumDisplaySettingsEx(string deviceName, int modeNum, ref DEVMODE devMode, int flags);
 
         [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
-        static extern IntPtr CreateDC(string driver, string device, string output, IntPtr initData);
+        internal static extern IntPtr CreateDC(string driver, string device, string output, IntPtr initData);
 
         [DllImport("gdi32.dll")]
-        static extern bool DeleteDC(IntPtr hdc);
+        internal static extern bool DeleteDC(IntPtr hdc);
 
         [DllImport("gdi32.dll")]
-        static extern bool GetDeviceGammaRamp(IntPtr hdc, ref RAMP lpRamp);
+        internal static extern bool GetDeviceGammaRamp(IntPtr hdc, ref RAMP lpRamp);
+
+        [DllImport("gdi32.dll")]
+        internal static extern bool SetDeviceGammaRamp(IntPtr hdc, ref RAMP lpRamp);
 
         [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
         static extern bool GetICMProfile(IntPtr hdc, ref uint lpcbName, StringBuilder lpszFilename);
@@ -661,6 +665,244 @@ namespace D65Cal {
                 Severity = "ok",
                 Detail = "Usa i test visivi '4:4:4 (1px)' e 'Clipping (0–255)' per confermare 1:1 pixel mapping e allineamento Full/Limited sul TV."
             });
+        }
+    }
+
+    public class GpuLutRecoveryData {
+        public string DisplayName = "";
+        public string TimestampUtc = "";
+        public int[] Red;
+        public int[] Green;
+        public int[] Blue;
+
+        public bool IsValid {
+            get {
+                return !string.IsNullOrWhiteSpace(DisplayName) &&
+                    Red != null && Green != null && Blue != null &&
+                    Red.Length == 256 && Green.Length == 256 && Blue.Length == 256;
+            }
+        }
+    }
+
+    // Opt-in SDR-only crash-safe temporary 1:1 GPU Gamma Ramp guard:
+    // 1) Refuses HDR sessions completely (Windows HDR uses DWM/MHC2, GDI gamma ramp is undefined in HDR).
+    // 2) Persists original ramp + monitor identity atomically to gpu-lut-recovery.json BEFORE calling SetDeviceGammaRamp.
+    // 3) Verifies via immediate GetDeviceGammaRamp readback that the driver actually accepted the 1:1 ramp.
+    // 4) Restores original ramp in Dispose() and detects crash leftovers on next app startup.
+    public sealed class GpuLutGuard : IDisposable {
+        public const string RecoveryFileName = "gpu-lut-recovery.json";
+
+        readonly string displayName;
+        readonly string recoveryPath;
+        readonly Action<string> log;
+        SignalAudit.RAMP originalRamp;
+        bool hasBackup;
+        bool disposed;
+
+        public bool Active { get; private set; }
+        public bool VerifiedLinear { get; private set; }
+        public string StatusMessage { get; private set; }
+
+        public static string SerializeRecovery(GpuLutRecoveryData data) {
+            return new JavaScriptSerializer().Serialize(data);
+        }
+
+        public static GpuLutRecoveryData ParseRecovery(string json) {
+            if (string.IsNullOrWhiteSpace(json)) return null;
+            try {
+                var d = new JavaScriptSerializer().Deserialize<GpuLutRecoveryData>(json);
+                return d != null && d.IsValid ? d : null;
+            } catch {
+                return null;
+            }
+        }
+
+        public static GpuLutRecoveryData LoadPendingRecovery(string customPath = null) {
+            string path = string.IsNullOrEmpty(customPath) ? Local.PathOf(RecoveryFileName) : customPath;
+            if (!File.Exists(path)) return null;
+            try {
+                return ParseRecovery(File.ReadAllText(path));
+            } catch {
+                return null;
+            }
+        }
+
+        public static void DiscardPendingRecovery(string customPath = null) {
+            string path = string.IsNullOrEmpty(customPath) ? Local.PathOf(RecoveryFileName) : customPath;
+            try { if (File.Exists(path)) File.Delete(path); } catch { }
+            try { if (File.Exists(path + ".prev")) File.Delete(path + ".prev"); } catch { }
+        }
+
+        static SignalAudit.RAMP BuildLinearRamp(bool mult257) {
+            var r = new SignalAudit.RAMP { Red = new ushort[256], Green = new ushort[256], Blue = new ushort[256] };
+            for (int i = 0; i < 256; i++) {
+                ushort v = (ushort)(mult257 ? i * 257 : (i << 8));
+                r.Red[i] = v;
+                r.Green[i] = v;
+                r.Blue[i] = v;
+            }
+            return r;
+        }
+
+        static SignalAudit.RAMP FromRecoveryData(GpuLutRecoveryData d) {
+            var r = new SignalAudit.RAMP { Red = new ushort[256], Green = new ushort[256], Blue = new ushort[256] };
+            for (int i = 0; i < 256; i++) {
+                r.Red[i] = (ushort)Math.Max(0, Math.Min(65535, d.Red[i]));
+                r.Green[i] = (ushort)Math.Max(0, Math.Min(65535, d.Green[i]));
+                r.Blue[i] = (ushort)Math.Max(0, Math.Min(65535, d.Blue[i]));
+            }
+            return r;
+        }
+
+        static GpuLutRecoveryData ToRecoveryData(string displayName, SignalAudit.RAMP r) {
+            var d = new GpuLutRecoveryData {
+                DisplayName = displayName,
+                TimestampUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
+                Red = new int[256],
+                Green = new int[256],
+                Blue = new int[256]
+            };
+            for (int i = 0; i < 256; i++) {
+                d.Red[i] = r.Red[i];
+                d.Green[i] = r.Green[i];
+                d.Blue[i] = r.Blue[i];
+            }
+            return d;
+        }
+
+        static bool RampEquals(SignalAudit.RAMP a, SignalAudit.RAMP b, out int maxDiff) {
+            maxDiff = 0;
+            for (int i = 0; i < 256; i++) {
+                maxDiff = Math.Max(maxDiff, Math.Abs(a.Red[i] - b.Red[i]));
+                maxDiff = Math.Max(maxDiff, Math.Abs(a.Green[i] - b.Green[i]));
+                maxDiff = Math.Max(maxDiff, Math.Abs(a.Blue[i] - b.Blue[i]));
+            }
+            return maxDiff <= 256;
+        }
+
+        public static bool RestorePendingRecovery(out string message, string customPath = null) {
+            string path = string.IsNullOrEmpty(customPath) ? Local.PathOf(RecoveryFileName) : customPath;
+            var data = LoadPendingRecovery(path);
+            if (data == null) {
+                message = "Nessun file di ripristino LUT GPU valido trovato.";
+                return false;
+            }
+            var ramp = FromRecoveryData(data);
+            IntPtr hdc = SignalAudit.CreateDC(data.DisplayName, null, null, IntPtr.Zero);
+            if (hdc == IntPtr.Zero) {
+                message = "Impossibile aprire il contesto grafico per " + data.DisplayName + ".";
+                return false;
+            }
+            try {
+                if (!SignalAudit.SetDeviceGammaRamp(hdc, ref ramp)) {
+                    message = "Il driver GPU ha rifiutato SetDeviceGammaRamp su " + data.DisplayName + ".";
+                    return false;
+                }
+                var check = new SignalAudit.RAMP { Red = new ushort[256], Green = new ushort[256], Blue = new ushort[256] };
+                int diff = 0;
+                bool readOk = SignalAudit.GetDeviceGammaRamp(hdc, ref check) && RampEquals(ramp, check, out diff);
+                DiscardPendingRecovery(path);
+                message = readOk
+                    ? "LUT GPU originale ripristinata e verificata su " + data.DisplayName + " (diff " + diff + ")."
+                    : "LUT GPU originale inviata a " + data.DisplayName + " (readback non confermato dal driver).";
+                return true;
+            } finally {
+                SignalAudit.DeleteDC(hdc);
+            }
+        }
+
+        public GpuLutGuard(string deviceName, bool sessionHdr, Action<string> logger = null, string customRecoveryPath = null) {
+            log = logger;
+            recoveryPath = string.IsNullOrEmpty(customRecoveryPath) ? Local.PathOf(RecoveryFileName) : customRecoveryPath;
+            if (sessionHdr) {
+                throw new InvalidOperationException("LUT GPU 1:1 temporanea non consentita in HDR (usare solo in SDR).");
+            }
+            var scr = DisplayInfo.FindScreen(deviceName);
+            displayName = scr.DeviceName;
+
+            IntPtr hdc = SignalAudit.CreateDC(displayName, null, null, IntPtr.Zero);
+            if (hdc == IntPtr.Zero) {
+                StatusMessage = "Impossibile accedere a GDI per " + displayName + ": LUT non modificata.";
+                if (log != null) log(StatusMessage);
+                return;
+            }
+            try {
+                originalRamp = new SignalAudit.RAMP { Red = new ushort[256], Green = new ushort[256], Blue = new ushort[256] };
+                if (!SignalAudit.GetDeviceGammaRamp(hdc, ref originalRamp)) {
+                    StatusMessage = "Driver non espone GetDeviceGammaRamp su " + displayName + ": LUT non modificata.";
+                    if (log != null) log(StatusMessage);
+                    return;
+                }
+                int origDev;
+                if (SignalAudit.AnalyzeRamp(originalRamp.Red, originalRamp.Green, originalRamp.Blue, out origDev)) {
+                    VerifiedLinear = true;
+                    StatusMessage = "LUT GPU già lineare 1:1 (dev " + origDev + "): nessuna modifica necessaria.";
+                    if (log != null) log(StatusMessage);
+                    return;
+                }
+
+                // Persist original ramp BEFORE writing linear ramp so even a hard crash/power loss can recover!
+                Local.VerifiedOverwrite(recoveryPath, SerializeRecovery(ToRecoveryData(displayName, originalRamp)));
+                hasBackup = true;
+
+                var lin257 = BuildLinearRamp(true);
+                bool applied = SignalAudit.SetDeviceGammaRamp(hdc, ref lin257);
+                if (!applied) {
+                    var lin256 = BuildLinearRamp(false);
+                    applied = SignalAudit.SetDeviceGammaRamp(hdc, ref lin256);
+                }
+                if (!applied) {
+                    DiscardPendingRecovery(recoveryPath);
+                    hasBackup = false;
+                    StatusMessage = "ATTENZIONE: il driver GPU ha rifiutato SetDeviceGammaRamp su " + displayName + " (LUT non modificata).";
+                    if (log != null) log(StatusMessage);
+                    return;
+                }
+
+                // Immediate readback verification: confirm driver truly applied the linear LUT
+                var check = new SignalAudit.RAMP { Red = new ushort[256], Green = new ushort[256], Blue = new ushort[256] };
+                int checkDev = 9999;
+                bool readOk = SignalAudit.GetDeviceGammaRamp(hdc, ref check);
+                bool isLin = readOk && SignalAudit.AnalyzeRamp(check.Red, check.Green, check.Blue, out checkDev);
+                if (!isLin) {
+                    // Driver accepted call but ignored/overrode ramp -> restore original cleanly & warn
+                    try { SignalAudit.SetDeviceGammaRamp(hdc, ref originalRamp); } catch { }
+                    DiscardPendingRecovery(recoveryPath);
+                    hasBackup = false;
+                    StatusMessage = "ATTENZIONE: readback LUT fallito (dev " + checkDev + ") — il driver/Windows blocca la LUT temporanea.";
+                    if (log != null) log(StatusMessage);
+                    return;
+                }
+
+                Active = true;
+                VerifiedLinear = true;
+                StatusMessage = string.Format(CultureInfo.InvariantCulture,
+                    "LUT GPU 1:1 temporanea attiva e verificata su {0} (dev {1}→{2}; backup crash-safe salvato).",
+                    displayName, origDev, checkDev);
+                if (log != null) log(StatusMessage);
+            } finally {
+                SignalAudit.DeleteDC(hdc);
+            }
+        }
+
+        public void Dispose() {
+            if (disposed) return;
+            disposed = true;
+            if (!Active || !hasBackup) return;
+            IntPtr hdc = SignalAudit.CreateDC(displayName, null, null, IntPtr.Zero);
+            if (hdc != IntPtr.Zero) {
+                try {
+                    if (SignalAudit.SetDeviceGammaRamp(hdc, ref originalRamp)) {
+                        DiscardPendingRecovery(recoveryPath);
+                        if (log != null) log("LUT GPU originale ripristinata su " + displayName + ".");
+                    } else if (log != null) {
+                        log("ATTENZIONE: ripristino LUT GPU rifiutato dal driver; file di ripristino mantenuto (" + RecoveryFileName + ").");
+                    }
+                } finally {
+                    SignalAudit.DeleteDC(hdc);
+                }
+            }
+            Active = false;
         }
     }
 }

@@ -1,11 +1,11 @@
 // D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: GPL-3.0-or-later
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -109,12 +109,23 @@ namespace D65Cal {
             };
         }
 
+        public static bool HasReadyPrompt(string text) {
+            if (string.IsNullOrEmpty(text)) return false;
+            return Regex.IsMatch(text, @"take a reading\s*:|hit .*key|press .*key|ESC or Q to exit", RegexOptions.IgnoreCase);
+        }
+
+        public static bool HasCompleteXyzLine(string text) {
+            if (string.IsNullOrEmpty(text)) return false;
+            // Require explicit delimiter (comma or newline) after the 3rd number so chunked reads never parse a truncated Z value.
+            return Regex.IsMatch(text, @"Result is XYZ\s*[:=]?\s*" + Num + @"\s+" + Num + @"\s+" + Num + @"\s*(?:,|[\r\n])", RegexOptions.IgnoreCase);
+        }
+
         public static void Deadline(long ms, int limit, CancellationToken ct) {
             ct.ThrowIfCancellationRequested();
             if (ms >= limit) throw new TimeoutException("Tempo di misura sonda scaduto (" + (limit / 1000) + " s)");
         }
 
-        static ProcessStartInfo CreateStartInfo(string args) {
+        static ProcessStartInfo CreateStartInfo(string args, bool nonInteractive) {
             string exe = Local.PathOf(@"argyll\bin\spotread.exe");
             if (!File.Exists(exe)) {
                 throw new IOException(@"Manca argyll\bin\spotread.exe nella cartella del programma.");
@@ -131,6 +142,10 @@ namespace D65Cal {
             string tempDir = Local.Folder(".temp");
             info.EnvironmentVariables["TEMP"] = tempDir;
             info.EnvironmentVariables["TMP"] = tempDir;
+            if (nonInteractive) {
+                // Official ArgyllCMS programmatic mode: reads single-write "<char>\r\n" from stdin without requiring a Windows console/ConPTY.
+                info.EnvironmentVariables["ARGYLL_NOT_INTERACTIVE"] = "1";
+            }
             string portableData = Path.Combine(Local.Root, @"argyll\data");
             if (File.Exists(Path.Combine(portableData, @"ArgyllCMS\spyd4cal.bin"))) {
                 info.EnvironmentVariables["APPDATA"] = portableData;
@@ -142,7 +157,10 @@ namespace D65Cal {
         static void SafeKill(Process p) {
             if (p == null) return;
             try {
-                if (!p.HasExited) p.Kill();
+                if (!p.HasExited) {
+                    p.Kill();
+                    p.WaitForExit(1500);
+                }
             } catch {
                 // Never mask original exception if process already exited.
             }
@@ -154,14 +172,14 @@ namespace D65Cal {
         }
 
         static string RunSingleShot(string args, CancellationToken ct, bool detect) {
-            var info = CreateStartInfo(args);
+            var info = CreateStartInfo(args, false);
             using (var child = Process.Start(info)) {
                 try {
                     try { child.StandardInput.Close(); } catch { }
                     var outTask = child.StandardOutput.ReadToEndAsync();
                     var errTask = child.StandardError.ReadToEndAsync();
                     var watch = Stopwatch.StartNew();
-                    int limit = detect ? 10000 : 30000;
+                    int limit = detect ? 10000 : 35000;
                     while (!child.WaitForExit(40)) {
                         Deadline(watch.ElapsedMilliseconds, limit, ct);
                     }
@@ -178,14 +196,24 @@ namespace D65Cal {
             }
         }
 
-        // Persistent session state
+        // Persistent session state (ARGYLL_NOT_INTERACTIVE=1 raw byte-stream IPC)
         readonly string baseArgs;
-        readonly bool persistent;
+        bool persistent;
         readonly object sync = new object();
+        readonly object ioLock = new object();
+        readonly StringBuilder ioBuf = new StringBuilder();
         Process proc;
-        BlockingCollection<string> lines;
         bool ready;
+        bool fallbackUsed;
         bool disposed;
+
+        public bool IsPersistentActive { get { return persistent && ready && proc != null && !proc.HasExited; } }
+        public string BackendLabel {
+            get {
+                if (persistent) return "ArgyllCMS persistente";
+                return fallbackUsed ? "ArgyllCMS single-shot (-O fallback)" : "ArgyllCMS single-shot (-O)";
+            }
+        }
 
         public Argyll(Setup c, CancellationToken ct) {
             var devices = ProbeDevices(ct);
@@ -219,113 +247,183 @@ namespace D65Cal {
             baseArgs = "-e -c " + chosen.Port + ccssArg;
 
             if (persistent) {
-                StartPersistent(ct);
+                try {
+                    StartPersistent(ct);
+                } catch (OperationCanceledException) {
+                    StopPersistent();
+                    throw;
+                } catch (TimeoutException) {
+                    // Kill persistent child completely BEFORE falling back to single-shot -O so USB is released cleanly.
+                    StopPersistent();
+                    persistent = false;
+                    fallbackUsed = true;
+                }
+            }
+        }
+
+        void StartReaderThread(Stream stream, Process owner) {
+            var t = new Thread(() => {
+                var buf = new byte[1024];
+                try {
+                    while (true) {
+                        int n = stream.Read(buf, 0, buf.Length);
+                        if (n <= 0) break;
+                        string chunk = Encoding.UTF8.GetString(buf, 0, n);
+                        lock (ioLock) {
+                            if (proc == owner) {
+                                ioBuf.Append(chunk);
+                                Monitor.PulseAll(ioLock);
+                            }
+                        }
+                    }
+                } catch {
+                    // Stream closed on process exit/kill.
+                } finally {
+                    lock (ioLock) { Monitor.PulseAll(ioLock); }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        static void SendAtomicKey(Process p, byte asciiKey) {
+            // ArgyllCMS on Windows in ARGYLL_NOT_INTERACTIVE=1 mode expects key + CRLF in ONE write call.
+            byte[] cmd = new byte[] { asciiKey, 13, 10 };
+            p.StandardInput.BaseStream.Write(cmd, 0, cmd.Length);
+            p.StandardInput.BaseStream.Flush();
+        }
+
+        string ReadBufferSnapshot() {
+            lock (ioLock) return ioBuf.ToString();
+        }
+
+        void ClearBuffer() {
+            lock (ioLock) ioBuf.Clear();
+        }
+
+        bool WaitForCondition(Process p, Func<string, bool> condition, int timeoutMs, CancellationToken ct, out string snapshot) {
+            var watch = Stopwatch.StartNew();
+            lock (ioLock) {
+                while (true) {
+                    snapshot = ioBuf.ToString();
+                    if (condition(snapshot)) return true;
+                    ct.ThrowIfCancellationRequested();
+                    if (p.HasExited) return false;
+                    if (watch.ElapsedMilliseconds >= timeoutMs) return false;
+                    Monitor.Wait(ioLock, 40);
+                }
             }
         }
 
         void StartPersistent(CancellationToken ct) {
-            var info = CreateStartInfo(baseArgs);
-            lines = new BlockingCollection<string>();
+            StopPersistent();
+            var info = CreateStartInfo(baseArgs, true);
+            ClearBuffer();
             proc = Process.Start(info);
-            proc.OutputDataReceived += (s, e) => { if (e.Data != null) TryAddLine(e.Data); };
-            proc.ErrorDataReceived += (s, e) => { if (e.Data != null) TryAddLine(e.Data); };
-            proc.BeginOutputReadLine();
-            proc.BeginErrorReadLine();
+            StartReaderThread(proc.StandardOutput.BaseStream, proc);
+            StartReaderThread(proc.StandardError.BaseStream, proc);
 
-            // Wait for interactive prompt
-            var watch = Stopwatch.StartNew();
-            var bootLog = new List<string>();
-            while (true) {
-                ct.ThrowIfCancellationRequested();
-                if (proc.HasExited) {
-                    throw new IOException("spotread terminato all'avvio: " + string.Join(" | ", bootLog.Take(6)));
-                }
-                string line;
-                if (lines.TryTake(out line, 80)) {
-                    bootLog.Add(line);
-                    if (Regex.IsMatch(line, @"take a reading|hit .*key|press .*key", RegexOptions.IgnoreCase)) {
-                        ready = true;
-                        return;
+            try {
+                string boot;
+                bool ok = WaitForCondition(proc, s => HasReadyPrompt(s) ||
+                    (Regex.IsMatch(s, @"needs?\s+(a\s+)?calibrat|dark\s+calibrat|place.*calibrat", RegexOptions.IgnoreCase) && !HasReadyPrompt(s)),
+                    15000, ct, out boot);
+                if (!ok) {
+                    if (proc.HasExited) {
+                        throw new IOException("spotread terminato all'avvio: " + TrimLog(boot));
                     }
-                    if (Regex.IsMatch(line, @"calibrat.*sensor|dark\s+calibrat|error|failed", RegexOptions.IgnoreCase) &&
-                        !Regex.IsMatch(line, @"take a reading", RegexOptions.IgnoreCase)) {
-                        // Wait slightly to see if spotread exits with full error
-                        if (proc.WaitForExit(300)) {
-                            throw new IOException("Inizializzazione sonda fallita: " + string.Join(" | ", bootLog));
-                        }
-                    }
+                    throw new TimeoutException("Timeout inizializzazione spotread persistente (15 s)");
                 }
-                Deadline(watch.ElapsedMilliseconds, 15000, ct);
+                if (Regex.IsMatch(boot, @"needs?\s+(a\s+)?calibrat|dark\s+calibrat|place.*calibrat", RegexOptions.IgnoreCase) && !HasReadyPrompt(boot)) {
+                    throw new InvalidDataException("La sonda richiede calibrazione di zero (dark calibration). Coprire il sensore o usare spotread.");
+                }
+                ready = true;
+            } catch {
+                StopPersistent();
+                throw;
             }
         }
 
-        void TryAddLine(string line) {
-            try {
-                if (lines != null && !lines.IsAddingCompleted) lines.Add(line);
-            } catch { }
+        static string TrimLog(string s) {
+            if (string.IsNullOrEmpty(s)) return "";
+            string clean = Regex.Replace(s, @"\s+", " ").Trim();
+            return clean.Length > 260 ? clean.Substring(clean.Length - 260) : clean;
         }
 
         public V Read(Patch p, CancellationToken ct) {
-            if (!persistent) {
-                return Parse(RunSingleShot("-O " + baseArgs, ct, false));
-            }
             lock (sync) {
                 if (disposed) throw new ObjectDisposedException("Argyll");
+                if (!persistent) {
+                    return Parse(RunSingleShot("-O " + baseArgs, ct, false));
+                }
+
                 if (proc == null || proc.HasExited || !ready) {
                     StopPersistent();
                     StartPersistent(ct);
                 }
-                // Drain stale lines
-                string stale;
-                while (lines.TryTake(out stale)) { }
 
-                ct.ThrowIfCancellationRequested();
-                proc.StandardInput.Write(" ");
-                proc.StandardInput.Flush();
-
-                var collected = new List<string>();
-                var watch = Stopwatch.StartNew();
-                int timeoutMs = (p != null && p.Target.Y < 2.0) ? 35000 : 25000;
-                while (true) {
+                try {
+                    // Clear buffer completely BEFORE triggering so no previous XYZ can ever be attributed to this request.
+                    ClearBuffer();
                     ct.ThrowIfCancellationRequested();
-                    string line;
-                    if (lines.TryTake(out line, 60)) {
-                        collected.Add(line);
-                        if (Regex.IsMatch(line, @"Result is XYZ", RegexOptions.IgnoreCase)) {
-                            return Parse(line);
+                    SendAtomicKey(proc, 32); // Space + CRLF in one atomic write
+
+                    int timeoutMs = (p != null && p.Target.Y < 2.0) ? 40000 : 25000;
+                    string snap;
+                    bool matched = WaitForCondition(proc, s =>
+                        HasCompleteXyzLine(s) ||
+                        Regex.IsMatch(s, @"saturat|overload|too bright|over.range|needs?\s+(a\s+)?calibrat|dark\s+calibrat", RegexOptions.IgnoreCase),
+                        timeoutMs, ct, out snap);
+
+                    if (!matched) {
+                        if (proc.HasExited) {
+                            throw new IOException("spotread terminato inattesamente: " + TrimLog(snap));
                         }
-                        if (Regex.IsMatch(line, @"saturat|overload|too bright|over.range", RegexOptions.IgnoreCase)) {
-                            throw new InvalidDataException("Possibile saturazione sonda: " + line);
-                        }
-                        if (Regex.IsMatch(line, @"error|failed|lost", RegexOptions.IgnoreCase) && proc.HasExited) {
-                            throw new IOException("Errore spotread: " + string.Join(" | ", collected));
-                        }
-                    } else if (proc.HasExited) {
-                        throw new IOException("spotread terminato inattesamente: " + string.Join(" | ", collected));
+                        throw new TimeoutException("Tempo di misura sonda scaduto (" + (timeoutMs / 1000) + " s)");
                     }
-                    Deadline(watch.ElapsedMilliseconds, timeoutMs, ct);
+
+                    V result = Parse(snap);
+
+                    // Synchronize cleanly on the trailing ready prompt before returning, so the next trigger starts in a known state.
+                    int xyzPos = snap.LastIndexOf("Result is XYZ", StringComparison.OrdinalIgnoreCase);
+                    string afterXyz;
+                    bool promptBack = WaitForCondition(proc, s => {
+                        int idx = xyzPos >= 0 && xyzPos < s.Length ? xyzPos : 0;
+                        return HasReadyPrompt(s.Substring(idx));
+                    }, 2500, ct, out afterXyz);
+                    if (!promptBack) {
+                        ready = false; // Force clean session restart before next reading
+                    }
+                    return result;
+                } catch {
+                    // Guarantee complete shutdown & USB release on ANY timeout, cancel, or read error before rethrowing!
+                    // A late XYZ response can NEVER bleed into the next patch.
+                    StopPersistent();
+                    throw;
                 }
             }
         }
 
         void StopPersistent() {
             ready = false;
-            if (proc != null) {
+            var p = proc;
+            proc = null;
+            if (p != null) {
                 try {
-                    if (!proc.HasExited) {
-                        proc.StandardInput.Write("q");
-                        proc.StandardInput.Flush();
-                        proc.WaitForExit(400);
+                    if (!p.HasExited) {
+                        // ArgyllCMS 3.5.0 asks "Hit Esc or Q to give up" after first 'Q'; send 'Q\r\n' twice for clean USB release.
+                        SendAtomicKey(p, 81); // 'Q' + CRLF
+                        if (!p.WaitForExit(300)) {
+                            SendAtomicKey(p, 81); // Confirm give up -> clean ExitCode 0
+                            p.WaitForExit(1000);
+                        }
                     }
                 } catch { }
-                SafeKill(proc);
-                try { proc.Dispose(); } catch { }
-                proc = null;
+                SafeKill(p);
+                try { p.Dispose(); } catch { }
             }
-            if (lines != null) {
-                try { lines.CompleteAdding(); lines.Dispose(); } catch { }
-                lines = null;
-            }
+            ClearBuffer();
+            lock (ioLock) { Monitor.PulseAll(ioLock); }
         }
 
         public void Dispose() {

@@ -1,6 +1,7 @@
 // D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: GPL-3.0-or-later
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -25,6 +26,22 @@ namespace D65Cal {
 
     public enum InstabilityAction { Retry, Skip, Abort }
 
+    public class ReplicaProgress {
+        public string Phase;
+        public string PatchName;
+        public int PatchIndex;
+        public int PatchTotal;
+        public int ReplicaIndex;
+        public int ReplicaTarget;
+        public double ElapsedSec;
+        public double ProvisionalY;
+        public double ProvisionalSigmaY;
+        public int RetryIndex;
+        public int RetryMax;
+        public string Backend;
+        public bool FromAnchorCache;
+    }
+
     public class CalibrationProgress {
         public string Stage;
         public string Detail;
@@ -45,56 +62,192 @@ namespace D65Cal {
         public Action<string, Reading> Record;
         public Action<string> Log;
         public Action<CalibrationProgress> Progress;
+        public Action<ReplicaProgress> OnReplicaProgress;
         public Func<Patch, Reading, InstabilityAction> OnPersistentInstability;
         public Func<string> CheckSignalHealth;
         public int MaxInstabilityRetries = 2;
         public bool AbortOnInstability;
         public CancellationToken Stop;
+        public int CurrentPatchIndex;
+        public int TotalPatchCount;
+        public string BackendLabel = "Simulatore";
+        public string SignalAuditFingerprint = "";
 
         public int Trials;
         public int PatchReads;
         public int InstabilityRetries;
+        public int AnchorCacheHits;
         public double Before;
         public double After;
         public bool Accepted;
 
         double floor;
+        readonly Dictionary<string, V[]> anchorRawCache = new Dictionary<string, V[]>(StringComparer.OrdinalIgnoreCase);
 
-        V[] CaptureRaw(Patch p, int count) {
-            var raw = new V[Math.Max(1, count)];
-            for (int i = 0; i < raw.Length; i++) {
+        public void ClearAnchorCache() {
+            anchorRawCache.Clear();
+        }
+
+        string AnchorCacheKey(Patch p) {
+            if (p == null) return "";
+            return string.Format(CultureInfo.InvariantCulture, "{0}|ctx={1}|m={2}|cc={3}|sig={4}",
+                Metrics.PatchKey(p), C.Context ?? "", C.Meter ?? "", C.Correction ?? "", SignalAuditFingerprint ?? "");
+        }
+
+        void EmitReplica(string phase, string patchName, int patchIdx, int patchTot, int repIdx, int repTot,
+            double elapsedSec, double provY, double provSigmaY, int retryIdx, int retryMax, bool fromCache = false) {
+            if (OnReplicaProgress == null) return;
+            OnReplicaProgress(new ReplicaProgress {
+                Phase = phase,
+                PatchName = patchName,
+                PatchIndex = patchIdx,
+                PatchTotal = patchTot,
+                ReplicaIndex = repIdx,
+                ReplicaTarget = repTot,
+                ElapsedSec = elapsedSec,
+                ProvisionalY = provY,
+                ProvisionalSigmaY = provSigmaY,
+                RetryIndex = retryIdx,
+                RetryMax = retryMax,
+                Backend = BackendLabel,
+                FromAnchorCache = fromCache
+            });
+        }
+
+        static void ComputeRunningYStats(List<V> list, out double meanY, out double sigmaY) {
+            meanY = double.NaN;
+            sigmaY = double.NaN;
+            if (list == null || list.Count == 0) return;
+            double sum = 0.0;
+            for (int i = 0; i < list.Count; i++) sum += list[i].Y;
+            meanY = sum / list.Count;
+            if (list.Count >= 2) {
+                double ss = 0.0;
+                for (int i = 0; i < list.Count; i++) {
+                    double d = list[i].Y - meanY;
+                    ss += d * d;
+                }
+                sigmaY = Math.Sqrt(ss / (list.Count - 1));
+            }
+        }
+
+        V ReadWithPatchBudget(Patch p, Stopwatch patchWatch, int patchLimitMs) {
+            Stop.ThrowIfCancellationRequested();
+            int remaining = patchLimitMs - (int)patchWatch.ElapsedMilliseconds;
+            if (remaining <= 0) {
+                throw new TimeoutException("Timeout complessivo patch " + p.Name + " (" + (patchLimitMs / 1000) + " s)");
+            }
+            using (var budget = CancellationTokenSource.CreateLinkedTokenSource(Stop)) {
+                budget.CancelAfter(remaining);
+                try {
+                    return Meter.Read(p, budget.Token);
+                } catch (OperationCanceledException) {
+                    if (Stop.IsCancellationRequested) throw;
+                    throw new TimeoutException("Timeout complessivo patch " + p.Name + " (" + (patchLimitMs / 1000) + " s)");
+                }
+            }
+        }
+
+        V[] CaptureAdaptiveOrFixed(Patch p, string phase, AcquisitionStrategy strat, bool forceStrict,
+            Stopwatch patchWatch, int patchLimitMs, int retryIdx, int retryMax) {
+            var samples = new List<V>();
+            int targetN = strat == AcquisitionStrategy.Fast1x ? 1
+                : (strat == AcquisitionStrategy.AdaptiveHcfr ? 1 : C.RepeatsFor(p.Target.Y));
+            if (forceStrict) targetN = Math.Max(2, C.RepeatsFor(p.Target.Y));
+
+            int patchIdx = CurrentPatchIndex > 0 ? CurrentPatchIndex : 1;
+            int patchTot = TotalPatchCount > 0 ? TotalPatchCount : 1;
+
+            for (int i = 0; i < targetN; i++) {
                 Stop.ThrowIfCancellationRequested();
+                if (patchWatch.ElapsedMilliseconds >= patchLimitMs) {
+                    throw new TimeoutException("Timeout complessivo patch " + p.Name + " (" + (patchLimitMs / 1000) + " s)");
+                }
                 if (i > 0 && p.Hot(C) && CoolDown != null) {
                     CoolDown();
                     if (Display != null) Display(p);
                 }
-                raw[i] = Meter.Read(p, Stop);
+                double preMean, preSig;
+                ComputeRunningYStats(samples, out preMean, out preSig);
+                EmitReplica(phase, p.Name, patchIdx, patchTot, i + 1, targetN,
+                    patchWatch.Elapsed.TotalSeconds, preMean, preSig, retryIdx, retryMax);
+
+                V sample = ReadWithPatchBudget(p, patchWatch, patchLimitMs);
+                samples.Add(sample);
+
+                // In AdaptiveHcfr (non-strict), sample #1's REAL measured Y decides total count (HCFR Low-Light Averager rule).
+                if (i == 0 && strat == AcquisitionStrategy.AdaptiveHcfr && !forceStrict) {
+                    targetN = Setup.AdaptiveHcfrTargetCount(sample.Y);
+                }
+
+                double curMean, curSig;
+                ComputeRunningYStats(samples, out curMean, out curSig);
+                EmitReplica(phase, p.Name, patchIdx, patchTot, i + 1, targetN,
+                    patchWatch.Elapsed.TotalSeconds, curMean, curSig, retryIdx, retryMax);
             }
-            return raw;
+            return samples.ToArray();
         }
 
         public Reading Sample(Patch p, string phase) {
+            return Sample(p, phase, false, false);
+        }
+
+        public Reading Sample(Patch p, string phase, bool forceStrict, bool allowAnchorReuse) {
             Stop.ThrowIfCancellationRequested();
-            int n = C.RepeatsFor(p.Target.Y);
+
+            // Safe anchor reuse: ONLY in non-AutoCal series when physical PatchKey + context + meter + CCSS + signal fingerprint match!
+            if (allowAnchorReuse && !forceStrict) {
+                string key = AnchorCacheKey(p);
+                V[] cachedRaw;
+                if (anchorRawCache.TryGetValue(key, out cachedRaw) && cachedRaw != null && cachedRaw.Length > 0) {
+                    var reused = new Reading(C, p, cachedRaw, phase);
+                    if (reused.IsPhotometricValid) {
+                        AnchorCacheHits++;
+                        PatchReads++;
+                        int patchIdx = CurrentPatchIndex > 0 ? CurrentPatchIndex : 1;
+                        int patchTot = TotalPatchCount > 0 ? TotalPatchCount : 1;
+                        EmitReplica(phase, p.Name, patchIdx, patchTot, cachedRaw.Length, cachedRaw.Length,
+                            0.0, reused.XYZ.Y, reused.Sigma, 0, 0, true);
+                        if (Log != null) {
+                            Log(string.Format(CultureInfo.InvariantCulture,
+                                "Ancoraggio riutilizzato per {0} (Y={1:F4} nit · {2}x · PatchKey identica)",
+                                p.Name, reused.XYZ.Y, cachedRaw.Length));
+                        }
+                        if (Record != null) Record(phase, reused);
+                        return reused;
+                    }
+                }
+            }
+
+            var strat = forceStrict ? AcquisitionStrategy.StrictLab : C.Strategy;
+            bool allowRetry = forceStrict || (strat != AcquisitionStrategy.Fast1x && C.RetryOnInstability);
+            int retryLimit = allowRetry ? MaxInstabilityRetries : 0;
+            int patchLimitMs = Math.Max(15, C.PatchTimeoutSec) * 1000;
+            var patchWatch = Stopwatch.StartNew();
+
             int autoRetries = 0;
             Reading r = null;
 
             while (true) {
+                if (patchWatch.ElapsedMilliseconds >= patchLimitMs) {
+                    throw new TimeoutException("Timeout complessivo patch " + p.Name + " (" + C.PatchTimeoutSec + " s)");
+                }
                 if (Display != null) Display(p);
-                var raw = CaptureRaw(p, n);
+                var raw = CaptureAdaptiveOrFixed(p, phase, strat, forceStrict, patchWatch, patchLimitMs, autoRetries, retryLimit);
                 Stop.ThrowIfCancellationRequested();
                 PatchReads++;
                 r = new Reading(C, p, raw, phase);
 
-                if (r.Flag != "Instabile") break;
+                // Never retry on DarkChromaUncertain, SingleValid, StableAverage, RollOff, or OutOfRange!
+                if (r.Quality != ReadingQuality.Unstable) break;
 
-                if (autoRetries < MaxInstabilityRetries) {
+                if (autoRetries < retryLimit) {
                     autoRetries++;
                     InstabilityRetries++;
                     if (Log != null) {
                         Log(string.Format(CultureInfo.InvariantCulture,
                             "Patch {0} instabile (σ={1:F3} nit, noise={2:F2} ΔE) · nuovo tentativo {3}/{4} dopo assestamento…",
-                            p.Name, r.Sigma, r.Noise, autoRetries, MaxInstabilityRetries));
+                            p.Name, r.Sigma, r.Noise, autoRetries, retryLimit));
                     }
                     if (C.Hardware) {
                         if (Stop.WaitHandle.WaitOne(Math.Max(600, C.Delay))) Stop.ThrowIfCancellationRequested();
@@ -102,10 +255,11 @@ namespace D65Cal {
                     continue;
                 }
 
-                if (OnPersistentInstability != null) {
+                if (!forceStrict && allowRetry && OnPersistentInstability != null) {
                     var action = OnPersistentInstability(p, r);
                     if (action == InstabilityAction.Retry) {
                         InstabilityRetries++;
+                        patchWatch.Restart(); // Fresh timeout budget for user-requested retry
                         if (C.Hardware) {
                             if (Stop.WaitHandle.WaitOne(Math.Max(600, C.Delay))) Stop.ThrowIfCancellationRequested();
                         }
@@ -120,7 +274,7 @@ namespace D65Cal {
 
                 if (AbortOnInstability) {
                     throw new InvalidOperationException("Letture persistentemente instabili su " + p.Name +
-                        " dopo " + MaxInstabilityRetries + " tentativi (σ=" + r.Sigma.ToString("F3", CultureInfo.InvariantCulture) + " nit, ΔE noise=" + r.Noise.ToString("F2", CultureInfo.InvariantCulture) + ").");
+                        " dopo " + retryLimit + " tentativi (σ=" + r.Sigma.ToString("F3", CultureInfo.InvariantCulture) + " nit, ΔE noise=" + r.Noise.ToString("F2", CultureInfo.InvariantCulture) + ").");
                 }
                 break;
             }
@@ -130,95 +284,145 @@ namespace D65Cal {
         }
 
         public List<Reading> Measure(IEnumerable<Patch> seq, string phase) {
+            var patches = seq.ToList();
+            TotalPatchCount = patches.Count;
             var list = new List<Reading>();
-            foreach (Patch p in seq) list.Add(Sample(p, phase));
+            for (int i = 0; i < patches.Count; i++) {
+                CurrentPatchIndex = i + 1;
+                list.Add(Sample(patches[i], phase, false, true));
+            }
             return list;
         }
 
         public void AnchorSdr(bool includeBlack = true) {
+            AnchorSdr(includeBlack, false);
+        }
+
+        public void AnchorSdr(bool includeBlack, bool forceStrict) {
             if (C.Hdr || !C.RelativeSdr || Meter == null) return;
             Stop.ThrowIfCancellationRequested();
+            ClearAnchorCache();
 
-            int nW = C.RepeatsFor(C.EffectiveWhite);
+            bool fast1x = !forceStrict && C.Strategy == AcquisitionStrategy.Fast1x;
+            int nW = fast1x ? 1 : Math.Max(2, C.RepeatsFor(C.EffectiveWhite));
+            int patchLimitMs = Math.Max(15, C.PatchTimeoutSec) * 1000;
             Patch whitePatch = Patterns.Gray(C, 100);
             Reading wRead = null;
+            V[] wRaw = null;
             int wRetries = 0;
-            while (true) {
-                if (Display != null) Display(whitePatch);
-                var wRaw = CaptureRaw(whitePatch, nW);
-                Stop.ThrowIfCancellationRequested();
-                wRead = new Reading(C, whitePatch, wRaw, "Ancoraggio");
-                if (wRead.Flag != "Instabile") break;
-                if (wRetries < MaxInstabilityRetries) {
-                    wRetries++;
-                    InstabilityRetries++;
-                    if (Log != null) {
-                        Log(string.Format(CultureInfo.InvariantCulture,
-                            "Ancoraggio Bianco 100% instabile (σ={0:F3} nit, noise={1:F2} ΔE) · nuovo tentativo {2}/{3}…",
-                            wRead.Sigma, wRead.Noise, wRetries, MaxInstabilityRetries));
-                    }
-                    if (C.Hardware && Stop.WaitHandle.WaitOne(Math.Max(600, C.Delay))) Stop.ThrowIfCancellationRequested();
-                    continue;
-                }
-                throw new InvalidDataException(string.Format(CultureInfo.InvariantCulture,
-                    "Ancoraggio SDR fallito: Bianco 100% persistentemente instabile dopo {0} tentativi (σ={1:F3} nit, noise={2:F2} ΔE). Verifica sonda/FALD o aumenta Attesa (ms).",
-                    MaxInstabilityRetries, wRead.Sigma, wRead.Noise));
-            }
-            // Reject ANY non-trivial probe flag on White 100% (e.g. saturation above Ceiling or low light below Floor!)
-            if (wRead.Flag != "" && wRead.Flag != "Lettura singola") {
-                throw new InvalidDataException(string.Format(CultureInfo.InvariantCulture,
-                    "Ancoraggio SDR rifiutato su Bianco 100%: {0} ({1:F2} nit · soglie {2}–{3} nit). Abbassa Backlight o verifica Soglia alta.",
-                    wRead.Flag, wRead.XYZ.Y, C.Floor, C.Ceiling));
-            }
-            if (wRead.XYZ.Y > 5.0 && !double.IsNaN(wRead.XYZ.Y) && !double.IsInfinity(wRead.XYZ.Y)) {
-                C.MeasuredWhite = wRead.XYZ.Y;
-            } else {
-                throw new InvalidDataException("Ancoraggio SDR fallito: luminanza Bianco 100% non valida (" + wRead.XYZ.Y.ToString("F3", CultureInfo.InvariantCulture) + " nit).");
-            }
+            var wWatch = Stopwatch.StartNew();
+            int prevIdx = CurrentPatchIndex;
+            int prevTot = TotalPatchCount;
+            CurrentPatchIndex = 1;
+            TotalPatchCount = includeBlack ? 2 : 1;
 
-            int nB = 0;
-            double bSigma = double.NaN;
-            if (includeBlack) {
-                int targetNB = C.RepeatsFor(0.0);
-                Patch blackPatch = Patterns.Gray(C, 0);
-                if (Display != null) Display(blackPatch);
-                var bSamples = new List<V>();
-                for (int i = 0; i < targetNB; i++) {
+            try {
+                while (true) {
+                    if (Display != null) Display(whitePatch);
+                    wRaw = CaptureAdaptiveOrFixed(whitePatch, "Ancoraggio",
+                        fast1x ? AcquisitionStrategy.Fast1x : AcquisitionStrategy.StrictLab,
+                        forceStrict, wWatch, patchLimitMs, wRetries, MaxInstabilityRetries);
                     Stop.ThrowIfCancellationRequested();
-                    try {
-                        V bx = Meter.Read(blackPatch, Stop);
-                        if (!double.IsNaN(bx.Y) && !double.IsInfinity(bx.Y) && bx.Y >= 0.0 && bx.Y < C.EffectiveWhite * 0.15) {
-                            bSamples.Add(bx);
-                        }
-                    } catch { /* Keep remaining valid black samples */ }
-                }
-                nB = bSamples.Count;
-                if (bSamples.Count > 0) {
-                    V bAvg = bSamples.Aggregate(new V(), (a, b) => a + b) * (1.0 / bSamples.Count);
-                    C.MeasuredBlack = bAvg.Y;
-                    if (bSamples.Count >= 2) {
-                        double ss = 0.0;
-                        foreach (var bx in bSamples) { double d = bx.Y - bAvg.Y; ss += d * d; }
-                        bSigma = Math.Sqrt(ss / (bSamples.Count - 1));
-                        if (bSigma > Math.Max(0.02, 0.25 * bAvg.Y) && Log != null) {
+                    wRead = new Reading(C, whitePatch, wRaw, "Ancoraggio");
+                    if (wRead.Quality != ReadingQuality.Unstable) break;
+                    if (wRetries < MaxInstabilityRetries) {
+                        wRetries++;
+                        InstabilityRetries++;
+                        if (Log != null) {
                             Log(string.Format(CultureInfo.InvariantCulture,
-                                "ATTENZIONE · Nero 0% rumoroso (media={0:F4} nit, σ={1:F4} nit su {2} letture)", bAvg.Y, bSigma, nB));
+                                "Ancoraggio Bianco 100% instabile (σ={0:F3} nit, noise={1:F2} ΔE) · nuovo tentativo {2}/{3}…",
+                                wRead.Sigma, wRead.Noise, wRetries, MaxInstabilityRetries));
                         }
+                        if (C.Hardware && Stop.WaitHandle.WaitOne(Math.Max(600, C.Delay))) Stop.ThrowIfCancellationRequested();
+                        continue;
+                    }
+                    throw new InvalidDataException(string.Format(CultureInfo.InvariantCulture,
+                        "Ancoraggio SDR fallito: Bianco 100% persistentemente instabile dopo {0} tentativi (σ={1:F3} nit, noise={2:F2} ΔE). Verifica sonda/FALD o aumenta Attesa (ms).",
+                        MaxInstabilityRetries, wRead.Sigma, wRead.Noise));
+                }
+                // Reject ANY out-of-range / non-valid probe flag on White 100% (saturation above Ceiling or low light below Floor)
+                if (wRead.Flag != "") {
+                    throw new InvalidDataException(string.Format(CultureInfo.InvariantCulture,
+                        "Ancoraggio SDR rifiutato su Bianco 100%: {0} ({1:F2} nit · soglie {2}–{3} nit). Abbassa Backlight o verifica Soglia alta.",
+                        wRead.Flag, wRead.XYZ.Y, C.Floor, C.Ceiling));
+                }
+                if (wRead.XYZ.Y > 5.0 && !double.IsNaN(wRead.XYZ.Y) && !double.IsInfinity(wRead.XYZ.Y)) {
+                    C.MeasuredWhite = wRead.XYZ.Y;
+                    if (!forceStrict && wRaw != null && wRead.IsPhotometricValid) {
+                        anchorRawCache[AnchorCacheKey(whitePatch)] = wRaw;
                     }
                 } else {
-                    // Never silently retain a stale MeasuredBlack from a previous session if all new reads failed!
-                    C.MeasuredBlack = double.NaN;
-                    if (Log != null) {
-                        Log(string.Format(CultureInfo.InvariantCulture,
-                            "ATTENZIONE · tutte le {0} letture Nero 0% non valide: ripristino nero nominale {1:F4} nit", targetNB, C.Black));
+                    throw new InvalidDataException("Ancoraggio SDR fallito: luminanza Bianco 100% non valida (" + wRead.XYZ.Y.ToString("F3", CultureInfo.InvariantCulture) + " nit).");
+                }
+
+                int nB = 0;
+                double bSigma = double.NaN;
+                if (includeBlack) {
+                    CurrentPatchIndex = 2;
+                    int targetNB = fast1x ? 1 : C.RepeatsFor(0.0);
+                    Patch blackPatch = Patterns.Gray(C, 0);
+                    if (Display != null) Display(blackPatch);
+                    var bSamples = new List<V>();
+                    var bWatch = Stopwatch.StartNew();
+                    for (int i = 0; i < targetNB; i++) {
+                        Stop.ThrowIfCancellationRequested();
+                        double preMean, preSig;
+                        ComputeRunningYStats(bSamples, out preMean, out preSig);
+                        EmitReplica("Ancoraggio", "Nero 0%", 2, 2, i + 1, targetNB,
+                            bWatch.Elapsed.TotalSeconds, preMean, preSig, 0, 0);
+                        try {
+                            V bx = ReadWithPatchBudget(blackPatch, bWatch, patchLimitMs);
+                            if (!double.IsNaN(bx.Y) && !double.IsInfinity(bx.Y) && bx.Y >= 0.0 && bx.Y < C.EffectiveWhite * 0.15) {
+                                bSamples.Add(bx);
+                            }
+                        } catch (OperationCanceledException) {
+                            throw;
+                        } catch (TimeoutException) {
+                            if (bSamples.Count > 0) break; // Keep already-acquired valid black samples if timeout hits late
+                            throw;
+                        } catch { /* Keep remaining valid black samples */ }
+                        double curMean, curSig;
+                        ComputeRunningYStats(bSamples, out curMean, out curSig);
+                        EmitReplica("Ancoraggio", "Nero 0%", 2, 2, i + 1, targetNB,
+                            bWatch.Elapsed.TotalSeconds, curMean, curSig, 0, 0);
+                    }
+                    nB = bSamples.Count;
+                    if (bSamples.Count > 0) {
+                        V bAvg = bSamples.Aggregate(new V(), (a, b) => a + b) * (1.0 / bSamples.Count);
+                        C.MeasuredBlack = bAvg.Y;
+                        if (bSamples.Count >= 2) {
+                            double ss = 0.0;
+                            foreach (var bx in bSamples) { double d = bx.Y - bAvg.Y; ss += d * d; }
+                            bSigma = Math.Sqrt(ss / (bSamples.Count - 1));
+                            if (bSigma > Math.Max(0.02, 0.25 * bAvg.Y) && Log != null) {
+                                Log(string.Format(CultureInfo.InvariantCulture,
+                                    "ATTENZIONE · Nero 0% rumoroso (media={0:F4} nit, σ={1:F4} nit su {2} letture)", bAvg.Y, bSigma, nB));
+                            }
+                        }
+                        if (!forceStrict) {
+                            var bCheck = new Reading(C, blackPatch, bSamples.ToArray(), "Ancoraggio");
+                            if (bCheck.IsPhotometricValid) {
+                                anchorRawCache[AnchorCacheKey(blackPatch)] = bSamples.ToArray();
+                            }
+                        }
+                    } else {
+                        // Never silently retain a stale MeasuredBlack from a previous session if all new reads failed!
+                        C.MeasuredBlack = double.NaN;
+                        if (Log != null) {
+                            Log(string.Format(CultureInfo.InvariantCulture,
+                                "ATTENZIONE · tutte le {0} letture Nero 0% non valide: ripristino nero nominale {1:F4} nit", targetNB, C.Black));
+                        }
                     }
                 }
-            }
-            if (Log != null) {
-                string bSigTxt = double.IsNaN(bSigma) ? "" : (", σ=" + bSigma.ToString("F4", CultureInfo.InvariantCulture));
-                Log(string.Format(CultureInfo.InvariantCulture,
-                    "Ancoraggio SDR Relative Y · Bianco = {0:F2} nit ({1}x, σ={2:F3}) · Nero = {3:F4} nit ({4}x{5})",
-                    C.EffectiveWhite, nW, wRead.Sigma, C.EffectiveBlack, nB, bSigTxt));
+                if (Log != null) {
+                    string bSigTxt = double.IsNaN(bSigma) ? "" : (", σ=" + bSigma.ToString("F4", CultureInfo.InvariantCulture));
+                    Log(string.Format(CultureInfo.InvariantCulture,
+                        "Ancoraggio SDR Relative Y · Bianco = {0:F2} nit ({1}x, σ={2:F3}) · Nero = {3:F4} nit ({4}x{5})",
+                        C.EffectiveWhite, wRaw != null ? wRaw.Length : nW, wRead.Sigma, C.EffectiveBlack, nB, bSigTxt));
+                }
+            } finally {
+                CurrentPatchIndex = prevIdx;
+                TotalPatchCount = prevTot;
             }
         }
 
@@ -236,12 +440,19 @@ namespace D65Cal {
             double cost = 0.0;
             double noise = 0.0;
             double hdrMaxOp = Math.Max(205.0, Math.Min(C.Ceiling * 1.05, Math.Max(C.HdrLinearPeak, C.HdrDiffuseWhite * 1.05)));
-            foreach (Patch p in seq) {
+            TotalPatchCount = seq.Count;
+            for (int i = 0; i < seq.Count; i++) {
+                Patch p = seq[i];
+                CurrentPatchIndex = i + 1;
                 if (C.Hdr && p.Linear.Max > hdrMaxOp) {
                     throw new InvalidOperationException("Fuori regione PQ operativa (>" + hdrMaxOp.ToString("0", CultureInfo.InvariantCulture) + " nit)");
                 }
-                var r = Sample(p, phase);
-                if (r.Flag != "") throw new InvalidDataException(r.Flag + " · correzione annullata");
+                // AutoCal ALWAYS forces strict multi-sample verification (never Fast1x, never anchor cache reuse!)
+                var r = Sample(p, phase, true, false);
+                if (!r.IsAutoCalValid) {
+                    string reason = !string.IsNullOrEmpty(r.Flag) ? r.Flag : r.Quality.ToString();
+                    throw new InvalidDataException(reason + " · correzione annullata");
+                }
                 readings.Add(r);
                 cost += r.Delta * r.Delta;
                 noise += r.Noise * r.Noise;
@@ -354,12 +565,13 @@ namespace D65Cal {
             Trials = 0;
             PatchReads = 0;
             Accepted = false;
+            ClearAnchorCache(); // Never reuse pre-DDC cached readings during AutoCal!
 
             string expectedContext = tv.IsRealHardware ? tv.Context : C.Context;
             var tx = new Transaction(tv, expectedContext, file, Log);
             if (!C.Hdr && C.RelativeSdr) {
                 EmitProgress("Ancoraggio SDR", "Misura bianco 100% e nero 0% reali (Relative Y)", 0, 5, 0);
-                AnchorSdr(true);
+                AnchorSdr(true, true); // AutoCal always uses strict multi-sample anchor
             }
             var independent = Patterns.Fit(C, true);
             int[] state = tv.Snapshot();

@@ -2,7 +2,7 @@
 <html lang="it">
 <head>
 <meta charset="utf-8">
-<title>D65Cal 0.5.4 — Manuale Completo For Dummies</title>
+<title>D65Cal 0.6.0 — Manuale Completo For Dummies</title>
 <style>
   @page {
     size: A4;
@@ -249,7 +249,7 @@
 <section class="cover">
   <div class="cover-top">
     <div class="cover-brand">D65Cal · STUDIO DI CALIBRAZIONE DISPLAY</div>
-    <div class="cover-ver">VERSIONE 0.5.4 · GPL-3.0</div>
+    <div class="cover-ver">VERSIONE 0.6.0 · GPL-3.0</div>
   </div>
   <div class="cover-hero">
     <div class="cover-kicker">Guida Completa “For Dummies” — Dalla A alla Z</div>
@@ -265,7 +265,7 @@
       <div class="cover-badge">Validazione colour-science 0.4.7 (12/12 PASS)</div>
     </div>
     <div class="cover-shot">
-      <img src="../.temp/d65-dark-grayscale-ddc.png" alt="Schermata principale D65Cal 0.5.4">
+      <img src="../.temp/d65-dark-grayscale-ddc.png" alt="Schermata principale D65Cal 0.6.0">
     </div>
   </div>
   <div class="cover-foot">
@@ -455,7 +455,7 @@
     <thead><tr><th style="width:27%">Elemento / Tasto</th><th style="width:73%">Funzione e significato</th></tr></thead>
     <tbody>
       <tr><td><strong>Quadrato colore (Swatch)</strong></td><td>Mostra visivamente il colore del patch attualmente selezionato o appena misurato.</td></tr>
-      <tr><td><strong>Riga Telemetria Live</strong></td><td>Mostra: nome patch (es. <code>80%</code>), <code>Y: misurato (target)</code> in nit, <code>CCT</code> in Kelvin con <code>(Duv)</code> tra parentesi (es. <code>6183 K (+0.0024)</code>) e coordinate cromatiche <code>xy</code>.</td></tr>
+      <tr><td><strong>Riga Telemetria Live</strong></td><td>Mostra in diretta: durante una serie aggiorna <strong>a ogni singola replica</strong> numero patch, nome stimolo, lettura corrente (es. <code>1/21 · Nero 0% · Lettura 3/5</code>), <code>Y provvisoria</code>, <code>σY</code>, tempo trascorso, retry e backend (<code>ArgyllCMS persistente</code>); a patch concluso mostra <code>Y</code> misurato/target, <code>CCT (Duv)</code> e coordinate <code>xy</code>.</td></tr>
       <tr><td><strong>Badge <code>ΔE</code></strong></td><td>Errore dell'ultima lettura colorato automaticamente: <strong>Verde</strong> (ottimo), <strong>Giallo</strong> (accettabile), <strong>Rosso</strong> (fuori soglia).</td></tr>
       <tr><td><strong>3 Barre Live R / G / B</strong></td><td>Bilanciamento RGB istantaneo dei grigi centrato sul 100% (fascia centrale verde = ±2%). Perfetto mentre muovi Gain/Offset in <em>Lettura Continua</em>!</td></tr>
       <tr><td><strong>Consiglio automatico</strong></td><td>Suggerimento testuale in tempo reale (es. <em>"Riduci Rosso Gain (alte luci) (eccesso +3.9%)"</em> oppure <em>"Ottimo · entro soglia"</em>).</td></tr>
@@ -480,8 +480,8 @@
     <tbody>
       <tr><td><strong>Modalità Sonda (3 scelte)</strong></td><td>• <strong>Simulatore offline (VirtualTv):</strong> usa il TV virtuale interno (default).<br>• <strong>Sonda ArgyllCMS + Pattern HDMI:</strong> usa la tua sonda fisica USB + uscita HDMI DX11.<br>• <strong>Solo Pattern HDMI (senza sonda):</strong> mostra solo i pattern sul TV senza misurare.</td></tr>
       <tr><td><strong>Tendina sonda + <span class="btn-chip">Find Meter</span></strong></td><td>Cerca le sonde collegate via USB tramite ArgyllCMS (Spyder5, i1Display Pro, ColorMunki, spettrometri) e popola la tendina (<code>Auto</code> o porta specifica). Imposta anche il bianco diffuso HDR suggerito: <code>100 nit</code> per Spyder5, <code>203 nit</code> per i1Display/spettrometri.</td></tr>
-      <tr><td><strong>☑ spotread persistente</strong></td><td>Mantiene attivo il processo <code>spotread.exe</code> tra una lettura e l'altra: rende la <em>Lettura Continua</em> e le serie <strong>5–10× più veloci</strong>. Deselezionalo solo se la sonda ha problemi di timeout USB.</td></tr>
-      <tr><td><strong>Correzione Spettrale (Display)</strong></td><td>Tendina unificata di tutti i profili <code>.ccss</code> e <code>.csv</code> a 401 bande (<code>380–780 nm</code>) trovati sul PC (<code>Q90T.ccss</code>, <code>ccss\</code>, <code>spectral-csv\</code>, ArgyllCMS/DisplayCAL). Selezionando un <code>.csv</code> viene convertito e validato <strong>automaticamente</strong> in <code>ccss\&lt;Modello&gt;.ccss</code> senza mai sovrascrivere altri TV; la riga verde sotto conferma il profilo attivo e la scelta è ricordata in <code>config-local.json</code>.</td></tr>
+      <tr><td><strong>☑ spotread persistente</strong></td><td>Usa la modalità nativa <code>ARGYLL_NOT_INTERACTIVE=1</code> di ArgyllCMS con lettura a flusso e chiusura pulita USB: mantiene la sonda inizializzata tra una lettura e l'altra (<strong>~2.4 s</strong> a lettura sulla Spyder5, zero re-init USB). In caso di timeout termina sempre completamente il processo prima di qualunque fallback così nessuna risposta tardiva può contaminare il patch successivo.</td></tr>
+      <tr><td><strong>Correzione Spettrale (Display)</strong></td><td>Tendina unificata di tutti i profili <code>.ccss</code> e <code>.csv</code> a 401 bande (<code>380–780 nm</code>) trovati sul PC (<code>Q90T.ccss</code>, <code>ccss\</code>, <code>spectral-csv\</code>, ArgyllCMS/DisplayCAL). Selezionando un <code>.csv</code> viene convertito e validato <strong>automaticamente</strong> in <code>ccss\&lt;Modello&gt;.ccss</code> senza mai sovrascrivere altri TV; la riga verde sotto conferma il profilo attivo e sia la scelta del profilo sia <em>Nessuna correzione</em> (sentinella <code>NONE</code>) restano salvate al riavvio in <code>config-local.json</code>.</td></tr>
       <tr><td><span class="btn-chip">Carica file (.ccss / .csv)…</span></td><td>Apre il selettore file per caricare qualsiasi profilo <code>.ccss</code> ArgyllCMS/DisplayCAL oppure qualsiasi <code>.csv</code> spettrale a 401 bande (conversione automatica trasparente).</td></tr>
       <tr><td><strong>Dati OEM Spyder4/5</strong></td><td>Mostra in verde <code>✓</code> se il file di calibrazione fabbrica <code>spyd4cal.bin</code> è stato trovato (obbligatorio per far funzionare la Spyder5 con ArgyllCMS), oppure in giallo <code>⚠</code> se manca.</td></tr>
       <tr><td><span class="btn-chip">Reset Simulatore (fabbrica)</span></td><td>Riporta il TV virtuale <code>VirtualTv</code> allo stato iniziale sballato di fabbrica e azzera i grafici (utile per rifare prove di calibrazione simulata).</td></tr>
@@ -507,6 +507,7 @@
         4) <strong>LUT GPU / VCGT:</strong> legge la Gamma Ramp hardware (<code>GetDeviceGammaRamp</code>) con nota esplicita quando HDR è attivo.<br>
         5) <strong>Profilo ICC (parser binario):</strong> apre realmente il file <code>.icc/.icm</code> e scansiona i tag binari <code>vcgt</code>, <code>MHC2</code> (Windows 11/HDR) e <code>cicp</code>.<br>
         6) <strong>Uscita Fisica:</strong> risoluzione reale e frequenza in Hz.</td></tr>
+      <tr><td><strong>☐ LUT GPU 1:1 temporanea (solo SDR)</strong></td><td>Opzionale (disattiva di default, consentita <strong>solo in SDR</strong> e bloccata in HDR): salva su disco la LUT corrente del monitor (<code>gpu-lut-recovery.json</code>) <em>prima</em> di applicare una ramp lineare 1:1, verifica tramite readback immediato che il driver l'abbia accettata e la ripristina automaticamente a fine sessione (e propone il ripristino al riavvio in caso di crash anomalo).</td></tr>
       <tr><td><span class="btn-chip">Test 4:4:4 (1px)</span></td><td>Apre un pattern DirectX 11 bit-esatto a <strong>1 singolo pixel fisico</strong> (righe verticali/orizzontali Rosso/Blu, Magenta/Verde, scacchiera 1:1 e testo bitmap 1px senza smoothing). Se le righe/lettere da 1px sono nitide (con Nitidezza TV = 0), stai davvero uscendo in <strong>RGB 4:4:4 puro 1:1</strong>! Premi <kbd>Esc</kbd> o fai click sullo schermo per chiudere.</td></tr>
       <tr><td><span class="btn-chip">Test Clipping (0–255)</span></td><td>Mostra nella metà alta le barre <em>Near-Black</em> (<code>0..32</code> con marcatore su <code>16</code>) e nella metà bassa le barre <em>Near-White</em> (<code>224..255</code> con marcatore su <code>235</code>) per verificare ad occhio che Full/Limited tra PC e TV siano allineati. Premi <kbd>Esc</kbd> o click per chiudere.</td></tr>
       <tr><td><strong>Generatore Manuale RGB</strong></td><td>Tre caselle <code>R</code>, <code>G</code>, <code>B</code> (0–255 in SDR, 0–1023 in HDR10) + <span class="btn-chip">Misura</span> per proiettare e misurare un colore esatto scelto da te.</td></tr>
@@ -551,8 +552,12 @@
       <tr><td><strong>☑ SDR Relative Y (ancora W/B reali)</strong> + <span class="btn-chip">Misura W/B</span> / <span class="btn-chip">Reset W/B</span></td><td><strong>Lascialo attivo in SDR (default)!</strong> Come in HCFR, scala automaticamente BT.1886, Gamma e ΔE2000 sul bianco 100% e nero 0% realmente misurati sul tuo TV. Così, se imposti il backlight a 120 nit per la tua stanza, non avrai falsi errori ΔE! Deselezionalo solo se vuoi forzare <em>Absolute Y</em> rigido. In HDR10 il PQ è sempre <em>Absolute Y</em>.</td></tr>
       <tr><td><strong>HDR10 · Bianco Diffuso</strong></td><td>Scegli tra:<br>• <strong>100 nit · 50.8% PQ (Conservativo Spyder5)</strong> — ideale per la Spyder5 (evita il rumore sopra i 200 nit).<br>• <strong>203 nit · 58.0% PQ (Standard ITU-R BT.2408)</strong> — riferimento cinematografico standard (ideale per i1Display Pro / spettrometri, o per confrontare 1:1 con HCFR).</td></tr>
       <tr><td><strong>Master · MaxCLL · MaxFALL · Roll-Off (nit)</strong></td><td><strong>Master / MaxCLL / MaxFALL:</strong> metadati statici SMPTE ST.2086 inviati al TV in HDR10 (default <code>1000 / 1000 / 400</code>).<br><strong>Roll-Off (nit)</strong> (default <code>500</code>): la soglia oltre la quale il tuo TV entra in <em>tone mapping</em> (es. 500–800 nit sul Q90T). I patch sopra questa soglia restano visibili per analizzare il roll-off ma vengono <strong>esclusi automaticamente dalle medie ΔE</strong> della regione PQ lineare!</td></tr>
-      <tr><td><strong>Attesa (ms) · Repliche chiaro / scuro (LLH) · Soglia scuro</strong></td><td><strong>Attesa (ms)</strong> (default <code>1200</code>): pausa tra cambio patch e lettura sonda per far stabilizzare il pannello/FALD.<br><strong>Repliche chiaro</strong> (default <code>3</code>): letture mediate in <code>XYZ</code> sui patch luminosi e sul Bianco 100% di <code>Misura W/B</code>.<br><strong>Repliche scuro (LLH)</strong> (default <code>5</code>) &amp; <strong>Soglia scuro (nit)</strong> (default <code>5</code>): <em>Low Light Handler</em> stile Calman/HCFR — aumenta automaticamente le letture mediate sotto i 5 nit (incluso il Nero 0% di <code>Misura W/B</code>; <code>0</code> = disattivo). Su i1Display Pro puoi abbassare la soglia a <code>1–2 nit</code>.</td></tr>
-      <tr><td><strong>Soglia bassa · Soglia alta · Max prove Auto</strong></td><td><strong>Soglia bassa</strong> (<code>0.1 nit</code>): sotto questa luce la Spyder5 è rumorosa e il patch viene flaggato <em>Bassa luce</em>. <strong>Soglia alta</strong> (<code>200 nit</code> per Spyder5, alzabile a <code>1500+</code> per i1Display Pro): soglia prudenziale anti-saturazione della sonda e limite dinamico per i nodi WB20 HDR. <strong>Max prove Auto</strong> (<code>180</code>): tetto massimo di tentativi nella calibrazione automatica.</td></tr>
+      <tr><td><strong>Strategia di acquisizione serie &amp; ☑ Retry automatico</strong></td><td>• <strong>Adattiva HCFR+ (Consigliata — default):</strong> misura 1 campione e decide automaticamente <code>1–5</code> repliche mediate in <code>XYZ</code> in base alla <strong>luminanza Y reale</strong> (<code>≥10 nit → 1</code>, <code>5–10 → 2</code>, <code>2–5 → 3</code>, <code>1–2 → 4</code>, <code>&lt;1 nit → 5</code>). Riutilizza in sicurezza l'ancoraggio 0%/100% nella stessa serie quando <code>PatchKey</code> e stato catena coincidono.<br>
+        • <strong>Veloce 1:1 (HCFR base):</strong> 1 lettura per patch, senza retry (valida nei report come <code>[1x]</code>).<br>
+        • <strong>Rigorosa / Laboratorio:</strong> repliche fisse (<code>Repliche chiaro</code> / <code>Repliche scuro</code>) con controllo stabilità stretto.<br>
+        • <strong>Nota AutoCal:</strong> la Calibrazione Automatica mantiene <strong>sempre</strong> verifica multi-lettura rigorosa, zero riutilizzo dopo modifiche DDC e rollback garantito indipendentemente dalla strategia scelta.</td></tr>
+      <tr><td><strong>Attesa (ms) · Repliche chiaro / scuro (LLH) · Soglia scuro</strong></td><td><strong>Attesa (ms)</strong> (default <code>1200</code>): pausa tra cambio patch e lettura sonda per far stabilizzare il pannello/FALD.<br><strong>Repliche chiaro</strong> (default <code>3</code>): letture mediate in <code>XYZ</code> in modalità Rigorosa, AutoCal e Bianco 100% di <code>Misura W/B</code>.<br><strong>Repliche scuro (LLH)</strong> (default <code>5</code>) &amp; <strong>Soglia scuro (nit)</strong> (default <code>5</code>): repliche mediate sui patch scuri in modalità Rigorosa e sull'ancoraggio Nero 0%.</td></tr>
+      <tr><td><strong>Soglia bassa · Soglia alta · Max prove Auto · Timeout patch (s)</strong></td><td><strong>Soglia bassa</strong> (<code>0.1 nit</code>): sotto questa luce la Spyder5 è rumorosa e il patch viene flaggato <em>Bassa luce</em>. <strong>Soglia alta</strong> (<code>200 nit</code> per Spyder5, alzabile a <code>1500+</code> per i1Display Pro): soglia prudenziale anti-saturazione e limite dinamico nodi WB20 HDR. <strong>Max prove Auto</strong> (<code>180</code>): tetto prove AutoCal. <strong>Timeout patch (s)</strong> (default <code>90</code>): limite temporale complessivo per singolo patch incluse repliche e retry.</td></tr>
       <tr><td><strong>Ingresso · Modalità · Note</strong> + <span class="btn-chip btn-primary">Applica Target</span></td><td>Etichette salvate nei report HTML e nei CSV (es. <code>HDMI1</code>, <code>Film</code>, <em>"Stanza buia, Warm2"</em>). Premi sempre <span class="btn-chip btn-primary">Applica Target</span> dopo aver modificato numeri nelle caselle!</td></tr>
     </tbody>
   </table>
@@ -672,7 +677,9 @@
   <ul>
     <li><code>[Bassa luce / XYZ incerto]</code> — Il patch è sotto la <em>Soglia bassa</em> (es. 0% nero sotto 0.1 nit con Spyder5): la misura è rumorosa e viene <strong>esclusa automaticamente</strong> dalle medie ΔE.</li>
     <li><code>[Oltre soglia · saturazione possibile]</code> — Il patch supera la <em>Soglia alta</em> (es. &gt;200 nit con Spyder5): alza <em>Soglia alta</em> solo se usi una sonda certificata ad alta luminanza (es. i1Display Pro).</li>
-    <li><code>[Instabile]</code> — Le repliche sul patch hanno oscillato troppo (es. dimming FALD non fermo, luce ambiente o vibrazione sonda). D65Cal esegue automaticamente fino a <strong>2 retry</strong> con assestamento extra; se resta instabile, in <strong>AutoCal si ferma con rollback</strong>, mentre nelle serie di misura ti chiede se <em>Riprovare</em>, <em>Interrompere</em> o <em>Saltare</em> (escluso dalle medie).</li>
+    <li><code>[Croma nero incerta]</code> — Sotto <code>0.5 nit</code> (es. Nero 0% sul Q90T a <code>0.148 nit</code>) la luminanza <code>Y</code> è stabile entro <code>Max(0.01 nit; 5%)</code>, ma la cromaticità è rumorosa per limite fisico del colorimetro: il patch contribuisce regolarmente al <strong>livello del nero e al contrasto</strong>, viene escluso dalle medie cromatiche ΔE e <strong>non innesca retry inutili</strong>!</li>
+    <li><code>[1x]</code> — Lettura singola valida (es. patch luminoso ≥10 nit in <em>Adattiva HCFR+</em> o modalità <em>Veloce 1:1</em>): pienamente inclusa nei grafici e nei report; non usata da sola in AutoCal.</li>
+    <li><code>[Instabile]</code> — Le repliche hanno superato le soglie adattive (<code>≥5 nit: σY &gt; 2% / ΔE &gt; 1.0</code>; <code>0.5–5 nit: σY &gt; Max(0.01; 4%) / ΔE &gt; 2.5</code>; <code>&lt;0.5 nit: σY &gt; Max(0.01; 5%)</code>). Con <em>Retry automatico</em> attivo D65Cal ritenta fino a 2 volte; se resta instabile, abbassa temporaneamente la finestra pattern prima di aprire il dialogo di scelta (mai nascosto dietro lo schermo intero!).</li>
     <li><code>[Gamut clip]</code> — In SDR Rec.709, il cartoncino fisico <code>CC 18 Cyan</code> del ColorChecker cade leggermente fuori dal triangolo Rec.709 (<code>R &lt; 0</code>) e viene clampato sul bordo Rec.709 (il ΔE è coerente con il codice effettivo inviato, ma il clip è dichiarato chiaramente).</li>
     <li><code>[Roll-Off]</code> — In HDR10, lo stimolo supera il ginocchio <code>Roll-Off (nit)</code> impostato in <em>Targets</em>: è una misura informativa del tone mapping, esclusa dal ΔE della regione PQ lineare.</li>
   </ul>
@@ -777,7 +784,7 @@
   </table>
 
   <h2>10.2 Validazione Numerica Indipendente (<code>colour-science 0.4.7</code>)</h2>
-  <p>Tutti i calcoli colorimetrici e i generatori di target di D65Cal 0.5.4 sono verificati numericamente senza codice condiviso tramite lo script riproducibile <code>validation/verify_metrology.py</code> (dipendenze bloccate in <code>validation/requirements.txt</code>) contro la libreria scientifica <strong>colour-science 0.4.7</strong> (<strong>12/12 suite PASS</strong> — validazione numerica indipendente, distinta da una certificazione formale di laboratorio accreditato):</p>
+  <p>Tutti i calcoli colorimetrici e i generatori di target di D65Cal 0.6.0 sono verificati numericamente senza codice condiviso tramite lo script riproducibile <code>validation/verify_metrology.py</code> (dipendenze bloccate in <code>validation/requirements.txt</code>) contro la libreria scientifica <strong>colour-science 0.4.7</strong> (<strong>12/12 suite PASS</strong> — validazione numerica indipendente, distinta da una certificazione formale di laboratorio accreditato):</p>
   <table>
     <thead><tr><th>Verifica Indipendente</th><th>Campioni</th><th>Scarto Massimo Misurato</th><th>Esito</th></tr></thead>
     <tbody>
@@ -792,7 +799,7 @@
   </table>
 
   <h2>10.3 Mini-Glossario “For Dummies”</h2>
-  <p style="font-size:8.6pt;line-height:1.48;">
+  <p style="font-size:8.0pt;line-height:1.40;margin-bottom:4px;">
     <strong>ABL / FALD:</strong> meccanismi con cui OLED (ABL) o LCD a zone LED (FALD) regolano la luminosità al variare della dimensione della finestra bianca. ·
     <strong>APL:</strong> luminosità media dell'intero fotogramma (%). ·
     <strong>bpc:</strong> bit per singolo canale colore (<code>8 bpc</code> = 256 livelli SDR; <code>10 bpc</code> = 1.024 livelli HDR10). ·
@@ -811,7 +818,7 @@
   </p>
 
   <div class="footer-note">
-    <strong>D65Cal 0.5.4</strong> — Copyright © 2026 <strong>tommaso82</strong> · Software libero rilasciato sotto licenza <strong>GNU GPL-3.0</strong> · https://github.com/tommaso82/d65cal
+    <strong>D65Cal 0.6.0</strong> — Copyright © 2026 <strong>tommaso82</strong> · Software libero rilasciato sotto licenza <strong>GNU GPL-3.0</strong> · https://github.com/tommaso82/d65cal
   </div>
 </section>
 

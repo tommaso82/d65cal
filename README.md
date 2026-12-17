@@ -33,8 +33,9 @@ No browser wrapper, no local web server, no external installer dependencies — 
 - **Offline HTML + Vector SVG Reports:** Self-contained Pre/Post comparison reports with 4 vector SVGs, print/PDF stylesheet, and raw CSV logs.
 
 ### Hardware Integration (`src/Hardware/`)
-- **DirectX 11 / DXGI Pattern Generator (`VideoDx11.cs` & `SignalAudit.cs`):** True 8-bit SDR and 10-bit HDR10 (`R10G10B10A2_UNORM`) output with SMPTE ST.2086 metadata, RGB Full / Limited Passthrough / Limited Studio range modes, multi-monitor targeting, DPI-locked physical bounds, built-in **Windows Signal Integrity Check** (RGB 4:4:4 vs YCbCr, bpc, HDR/ACM, GPU LUT/VCGT linearity via `GetDeviceGammaRamp`, active ICC profile), and bit-exact 1-pixel **Chroma 4:4:4** & **Clipping (0–255)** DX11 visual patterns.
-- **ArgyllCMS Meter Driver (`ArgyllMeter.cs`):** Persistent interactive `spotread.exe` session for fast continuous readings (with single-shot fallback), automatic multi-meter detection (Spyder5, i1Display Pro, ColorMunki, etc.), `.ccss` spectral correction discovery/conversion, and Spyder4/5 OEM `spyd4cal.bin` verification.
+- **DirectX 11 / DXGI Pattern Generator (`VideoDx11.cs` & `SignalAudit.cs`):** True 8-bit SDR and 10-bit HDR10 (`R10G10B10A2_UNORM`) output with SMPTE ST.2086 metadata, RGB Full / Limited Passthrough / Limited Studio range modes, multi-monitor targeting, DPI-locked physical bounds, TopMost dialog safety (`SuspendForDialog`/`ResumeAfterDialog`), built-in **Windows Signal Integrity Check** (RGB 4:4:4 vs YCbCr, bpc, HDR/ACM Win11 V2, Windows Night Light, GPU LUT/VCGT linearity via `GetDeviceGammaRamp`, binary ICC `vcgt`/`MHC2`/`cicp` tag parser), optional crash-safe SDR-only temporary 1:1 GPU LUT guard (`gpu-lut-recovery.json` + readback verification), and bit-exact 1-pixel **Chroma 4:4:4** & **Clipping (0–255)** DX11 visual patterns.
+- **ArgyllCMS Meter Driver (`ArgyllMeter.cs`):** Native `ARGYLL_NOT_INTERACTIVE=1` persistent `spotread.exe` session with raw byte-stream IPC, atomic triggers, stale-result protection, guaranteed clean USB shutdown (`Q\r\n`), automatic multi-meter detection (Spyder5, i1Display Pro, ColorMunki, etc.), transparent `.ccss`/401-band `.csv` spectral correction handling, and Spyder4/5 OEM `spyd4cal.bin` verification.
+- **Acquisition Strategies & Low-Light Metrology (`StagedOptimizer.cs` & `Models.cs`):** Selectable **Adaptive HCFR+** (default, 1–5 reads driven by real measured `Y`), **Fast 1:1**, and **Strict / Lab** strategies, separated photometric vs chromatic validity (`StableAverage`, `SingleValid`, `DarkChromaUncertain`), experimental 3-tier low-light thresholds, safe physical-`PatchKey` SDR anchor reuse, live per-replica telemetry, overall per-patch timeout, and strictly enforced multi-sample AutoCal verification.
 - **Samsung IP Remote (`SamsungClient.cs` & `SamsungProtocol.cs`):**
   - Direct TLS pairing on LAN port `1516` with explicit SHA-256 certificate verification.
   - Read/write picture-only whitelists, Q90T picture-processing audit, and live context verification.
@@ -61,16 +62,16 @@ No Visual Studio or NuGet packages required. Run:
 build.cmd
 ```
 
-This compiles `D65Cal.exe` and `Test.exe` with zero warnings and executes the full automated metrology, hardware protocol, backup/restore, and staged calibration test suite (`646` assertions).
+This compiles `D65Cal.exe` and `Test.exe` with zero warnings and executes the full automated metrology, hardware protocol, backup/restore, and staged calibration test suite (`743` assertions).
 
-### Independent Metrological Certification (`colour-science`)
+### Independent Numerical Validation (`colour-science 0.4.7`)
 
-D65Cal's colorimetry and target generators are independently cross-verified (zero shared code) against [`colour-science`](https://github.com/colour-science/colour) across `10,000` RGB→XYZ→Lab triplets, all `1,024` 10-bit PQ levels, all `256` 8-bit SDR levels, all `34` official Sharma (2005) CIEDE2000 pairs, ITU-R BT.2100/2124 ICtCp & ΔE ITP, Ohno (2013) CCT + Duv, BabelColor 24, and CIE xy saturation sweeps.
+D65Cal's colorimetry and target generators are independently cross-verified (zero shared code) against [`colour-science`](https://github.com/colour-science/colour) (`0.4.7`, pinned in `validation/requirements.txt`) across `10,000` RGB→XYZ→Lab triplets, all `1,024` 10-bit PQ levels, all `256` 8-bit SDR levels, all `34` official Sharma (2005) CIEDE2000 pairs, ITU-R BT.2100/2124 ICtCp & ΔE ITP, Ohno (2013) CCT + Duv, BabelColor 24, and CIE xy saturation sweeps (distance + hue collinearity).
 
 See [`validation/METROLOGY-REPORT.md`](validation/METROLOGY-REPORT.md), or reproduce locally:
 
 ```cmd
-uv run --with colour-science --with scipy python validation/verify_metrology.py
+uv run --with-requirements validation/requirements.txt python validation/verify_metrology.py
 ```
 
 To regenerate offline WPF UI snapshots into `.temp\d65-*.png`:

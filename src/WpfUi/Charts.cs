@@ -540,7 +540,9 @@ namespace D65Cal {
                 } else {
                     double bw = Math.Max(2, step * 0.68);
                     double bh = Science.Clamp(r.Delta, 0, maxV) / maxV * ph;
-                    Brush barBrush = r.RollOff ? StudioTheme.TextMuted : (r.Flag != "" ? StudioTheme.Warn : DeltaBrush(r.Delta));
+                    Brush barBrush = (r.RollOff || r.Quality == ReadingQuality.DarkChromaUncertain)
+                        ? StudioTheme.TextMuted
+                        : (r.Flag != "" ? StudioTheme.Warn : DeltaBrush(r.Delta));
                     dc.DrawRectangle(barBrush, null,
                         new Rect(bx + (step - bw) * 0.5, padT + ph - bh, bw, bh));
                 }

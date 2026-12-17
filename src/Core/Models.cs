@@ -4,6 +4,21 @@ using System.Collections.Generic;
 using System.Linq;
 
 namespace D65Cal {
+    public enum AcquisitionStrategy {
+        AdaptiveHcfr = 0, // Adattiva HCFR+ (1..5 letture guidate dalla Y reale misurata)
+        Fast1x = 1,       // Veloce 1:1 (1 lettura per patch, stile HCFR base)
+        StrictLab = 2     // Rigorosa / Laboratorio (repliche fisse + controllo stabilità stretto)
+    }
+
+    public enum ReadingQuality {
+        StableAverage = 0,       // Media multi-lettura stabile (valida in report + AutoCal)
+        SingleValid = 1,         // Lettura singola in-range (valida in report/grafici; non usata da sola in AutoCal)
+        DarkChromaUncertain = 2, // Sotto 0.5 nit con Y stabile ma cromaticità rumorosa (fotometrica OK, cromatica esclusa)
+        Unstable = 3,            // Instabile oltre tolleranza σY o rumore ΔE (esclusa)
+        OutOfRange = 4,          // Sotto Floor, sopra Ceiling, XYZ negativo o oltre MaxCLL (esclusa)
+        RollOff = 5              // Regione tone mapping HDR > HdrLinearPeak (solo analisi roll-off fotometrica)
+    }
+
     public class Setup {
         public bool Hdr;
         public bool Limited;
@@ -15,11 +30,16 @@ namespace D65Cal {
         public bool Multipoint;
         public bool RelativeSdr;
         public bool CmsStimulus75;
+        public bool RetryOnInstability;
+        public bool TempLinearLutSdr;
+
+        public AcquisitionStrategy Strategy;
 
         public int Area;
         public int Delay;
         public int Repeat;
         public int DarkRepeat;
+        public int PatchTimeoutSec;
         public int Master;
         public int Fall;
         public int CLL;
@@ -54,11 +74,15 @@ namespace D65Cal {
             LimitedPassthrough = true;
             RelativeSdr = true; // HCFR-style Relative Y default in SDR (PQ HDR10 is always Absolute Y)
             CmsStimulus75 = true; // 75% stimulus CMS sweeps avoid QLED/LCD 100% luminance clipping
+            Strategy = AcquisitionStrategy.AdaptiveHcfr; // HCFR+ adaptive averaging on real measured Y
+            RetryOnInstability = true;
+            TempLinearLutSdr = false; // Opt-in SDR-only crash-safe 1:1 temporary GPU LUT
             Area = 10;
             Delay = 1200;
             Repeat = 3;
             DarkRepeat = 5;          // Low Light Handler (LLH) extra averaging below DarkThreshold (e.g. Spyder5 < 5 nit)
             DarkThreshold = 5.0;     // Luminance threshold in nit below which DarkRepeat applies (0 = off)
+            PatchTimeoutSec = 90;    // Overall per-patch timeout across replicas & retries
             Master = 1000;
             Fall = 400;
             CLL = 1000;
@@ -166,6 +190,23 @@ namespace D65Cal {
             }
             return baseN;
         }
+
+        // HCFR Simple Low-Light Averager rule driven by REAL measured luminance Y (ArgyllMeterWrapper.cpp:625).
+        public static int AdaptiveHcfrTargetCount(double measuredY) {
+            if (double.IsNaN(measuredY) || double.IsInfinity(measuredY) || measuredY < 1.0) return 5;
+            if (measuredY < 2.0) return 4;
+            if (measuredY < 5.0) return 3;
+            if (measuredY < 10.0) return 2;
+            return 1;
+        }
+
+        public string StrategyLabel {
+            get {
+                if (Strategy == AcquisitionStrategy.Fast1x) return "Veloce 1:1";
+                if (Strategy == AcquisitionStrategy.StrictLab) return "Rigorosa / Laboratorio";
+                return "Adattiva HCFR+";
+            }
+        }
     }
 
     public class Patch {
@@ -246,11 +287,34 @@ namespace D65Cal {
         public double Duv;
         public bool RollOff;
         public bool GamutClipped;
+        public ReadingQuality Quality;
         public string Flag;
         public string Advice;
         public V[] Raw;
 
-        public bool IsStatisticValid { get { return Flag == "" && !RollOff; } }
+        // Separated photometric vs chromatic validity:
+        // - DarkChromaUncertain contributes to black level & contrast (photometry), NOT to chromatic ΔE averages or AutoCal RGB!
+        // - SingleValid is valid in reports & charts, but AutoCal always enforces StableAverage (>=2 samples).
+        public bool IsPhotometricValid {
+            get {
+                return Quality == ReadingQuality.StableAverage
+                    || Quality == ReadingQuality.SingleValid
+                    || Quality == ReadingQuality.DarkChromaUncertain
+                    || Quality == ReadingQuality.RollOff;
+            }
+        }
+
+        public bool IsChromaticValid {
+            get {
+                return (Quality == ReadingQuality.StableAverage || Quality == ReadingQuality.SingleValid) && !RollOff;
+            }
+        }
+
+        public bool IsStatisticValid { get { return IsChromaticValid; } }
+
+        public bool IsAutoCalValid {
+            get { return Quality == ReadingQuality.StableAverage && !RollOff && Flag == ""; }
+        }
 
         public Reading(Setup c, Patch p, V[] raw, string phase = "") {
             P = p;
@@ -262,6 +326,7 @@ namespace D65Cal {
             Duv = double.NaN;
             RollOff = c.Hdr && p.Linear.Max > c.HdrLinearPeak;
             GamutClipped = p.OutOfGamutClipped;
+            Quality = ReadingQuality.StableAverage;
             Flag = "";
             Advice = "";
 
@@ -281,11 +346,51 @@ namespace D65Cal {
             Sigma = Deviation.Y;
             Relative = p.Target.Y > 0.0 ? 100.0 * (XYZ.Y / p.Target.Y - 1.0) : double.NaN;
 
-            if (c.Hdr && p.Linear.Max > p.CLL * 1.01) Flag = "Stimolo oltre MaxCLL";
-            if (raw.Any(v => v.Min < 0.0 || v.Y < c.Floor)) Flag = "Bassa luce / XYZ incerto";
-            else if (raw.Any(v => v.Y >= c.Ceiling)) Flag = "Oltre soglia · saturazione possibile";
-            else if (raw.Length < 2) Flag = "Lettura singola";
-            else if (Sigma > 0.02 * XYZ.Y || Noise > (c.Hdr ? 2.0 : 1.0)) Flag = "Instabile";
+            // Experimental 3-tier low-light stability evaluation + clean separation of SingleValid vs Unstable vs DarkChromaUncertain
+            if (c.Hdr && p.Linear.Max > p.CLL * 1.01) {
+                Flag = "Stimolo oltre MaxCLL";
+                Quality = ReadingQuality.OutOfRange;
+            }
+            if (raw.Any(v => v.Min < 0.0 || v.Y < c.Floor)) {
+                Flag = "Bassa luce / XYZ incerto";
+                Quality = ReadingQuality.OutOfRange;
+            } else if (raw.Any(v => v.Y >= c.Ceiling)) {
+                Flag = "Oltre soglia · saturazione possibile";
+                Quality = ReadingQuality.OutOfRange;
+            } else if (Flag == "") {
+                if (raw.Length < 2) {
+                    Quality = RollOff ? ReadingQuality.RollOff : ReadingQuality.SingleValid;
+                } else if (XYZ.Y < 0.5) {
+                    // Near-black (< 0.5 nit): evaluate luminance stability with absolute + relative floor; chromatic noise is diagnostic only!
+                    double lumLimit = Math.Max(0.01, 0.05 * XYZ.Y);
+                    if (Sigma > lumLimit) {
+                        Flag = "Instabile";
+                        Quality = ReadingQuality.Unstable;
+                    } else if (Noise > (c.Hdr ? 2.0 : 1.0)) {
+                        Quality = RollOff ? ReadingQuality.RollOff : ReadingQuality.DarkChromaUncertain;
+                    } else {
+                        Quality = RollOff ? ReadingQuality.RollOff : ReadingQuality.StableAverage;
+                    }
+                } else if (XYZ.Y < 5.0) {
+                    // Low-light (0.5 - 5 nit): experimental relaxed tolerances Max(0.01 nit, 4%) and ΔE 2.5 (HDR 3.5)
+                    double lumLimit = Math.Max(0.01, 0.04 * XYZ.Y);
+                    double chromaLimit = c.Hdr ? 3.5 : 2.5;
+                    if (Sigma > lumLimit || Noise > chromaLimit) {
+                        Flag = "Instabile";
+                        Quality = ReadingQuality.Unstable;
+                    } else {
+                        Quality = RollOff ? ReadingQuality.RollOff : ReadingQuality.StableAverage;
+                    }
+                } else {
+                    // Bright (>= 5 nit): strict 2% σY and ΔE 1.0 (HDR 2.0)
+                    if (Sigma > 0.02 * XYZ.Y || Noise > (c.Hdr ? 2.0 : 1.0)) {
+                        Flag = "Instabile";
+                        Quality = ReadingQuality.Unstable;
+                    } else {
+                        Quality = RollOff ? ReadingQuality.RollOff : ReadingQuality.StableAverage;
+                    }
+                }
+            }
 
             if (!p.Grey && XYZ.Y > 0.0) {
                 V center = Science.UV(Science.D65);
@@ -312,7 +417,8 @@ namespace D65Cal {
         string BuildAdvice(Setup c, Patch p) {
             if (Flag != "") return "Ripetere e verificare sonda/intervallo";
             if (RollOff) return "Regione tone mapping (>" + c.HdrLinearPeak.ToString("0", System.Globalization.CultureInfo.InvariantCulture) + " nit) · solo analisi roll-off";
-            if (Delta <= Math.Max(c.Hdr ? 1.0 : 0.5, 2.0 * Noise)) return "Ottimo · entro soglia";
+            if (Quality == ReadingQuality.DarkChromaUncertain) return "Y stabile · cromaticità incerta vicino al nero (solo fotometria)";
+            if (Delta <= Math.Max(c.Hdr ? 1.0 : 0.5, 2.0 * Noise)) return Quality == ReadingQuality.SingleValid ? "Ottimo · entro soglia (1x)" : "Ottimo · entro soglia";
             if (!p.Grey) {
                 string dir = !double.IsNaN(RadialError) && Math.Abs(RadialError) > 0.004
                     ? (RadialError > 0 ? "sovrasaturo" : "sottosaturo")
@@ -367,6 +473,9 @@ namespace D65Cal {
                 { "duv", Clean(Duv) },
                 { "rollOff", RollOff },
                 { "gamutClipped", GamutClipped },
+                { "quality", Quality.ToString() },
+                { "photoValid", IsPhotometricValid },
+                { "chromaValid", IsChromaticValid },
                 { "valid", IsStatisticValid },
                 { "radialUv", Clean(RadialError) },
                 { "flag", Flag },
@@ -482,7 +591,7 @@ namespace D65Cal {
         public static double EstimateHdrRollOff(IEnumerable<Reading> rows) {
             if (rows == null) return double.NaN;
             var greys = rows
-                .Where(r => r != null && r.P != null && r.P.Grey && r.Flag == "" && r.P.Target.Y >= 50.0 && r.XYZ.Y > 0.0)
+                .Where(r => r != null && r.P != null && r.P.Grey && r.IsPhotometricValid && r.Flag == "" && r.P.Target.Y >= 50.0 && r.XYZ.Y > 0.0)
                 .OrderBy(r => r.P.Target.Y)
                 .ToList();
             if (greys.Count < 3) return double.NaN;

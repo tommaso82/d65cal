@@ -400,6 +400,7 @@ namespace D65Cal {
             }
 
             int draws = 0, pauses = 0;
+            c.Strategy = AcquisitionStrategy.StrictLab;
             var engine = new Engine { C = c, Meter = tv, Display = p => draws++, CoolDown = () => pauses++, Record = (t, rd) => { } };
             engine.Sample(Patterns.Series(c, 6)[0], "Test");
             Assert(draws == 3 && pauses == 2, "pausa tra repliche luminose HDR");
@@ -507,7 +508,9 @@ namespace D65Cal {
 
             // 7) Low Light Handler (3 bright / 5 dark), AnchorSdr multi-read (3W + 5B), and Instability Auto-Retry + Abort
             var cm = new CountingFlakyMeter();
-            var eng = new Engine { C = sdr.Clone(), Meter = cm, Record = (ph, rd) => { } };
+            var strictSdr = sdr.Clone();
+            strictSdr.Strategy = AcquisitionStrategy.StrictLab;
+            var eng = new Engine { C = strictSdr, Meter = cm, Record = (ph, rd) => { } };
             eng.Sample(Patterns.Gray(eng.C, 80), "Bright");
             Assert(cm.TotalReads == 3, "LLH chiaro = 3 repliche");
             eng.Sample(Patterns.Gray(eng.C, 10), "Dark");
@@ -935,6 +938,205 @@ namespace D65Cal {
             Assert(cmsStore["Red"][0] == 35, "P0 Crash-recovery CMS Red=35 (ripristinato PRIMA di tornare ad Auto)");
         }
 
+        sealed class ScriptedMeter : IMeter {
+            public int TotalReads;
+            public Func<Patch, int, V> Next;
+            public V Read(Patch p, CancellationToken stop) {
+                stop.ThrowIfCancellationRequested();
+                TotalReads++;
+                return Next(p, TotalReads);
+            }
+            public void Dispose() { }
+        }
+
+        static void Hardening060Tests() {
+            // 1) P0 Argyll ARGYLL_NOT_INTERACTIVE stream-chunk parsing helpers
+            Assert(Argyll.HasReadyPrompt("Hit ESC or Q to exit, any other key to take a reading: "), "prompt senza newline riconosciuto");
+            Assert(!Argyll.HasCompleteXyzLine("Result is XYZ: 74.379659 79.063556 81.5"), "XYZ troncato a fine chunk non accettato prematuramente");
+            Assert(Argyll.HasCompleteXyzLine("Result is XYZ: 74.379659 79.063556 81.594011, D50 Lab: 91.2"), "XYZ completo con virgola riconosciuto");
+            Assert(Argyll.HasCompleteXyzLine("Result is XYZ: 74.379659 79.063556 81.594011\r\n"), "XYZ completo con newline riconosciuto");
+
+            // 2) P1 Quality states & separated Photometric vs Chromatic validity + 3-tier low-light thresholds
+            var cfg = new Setup { Hdr = false, White = 100.0, Black = 0.01, RelativeSdr = false, Floor = 0.1, Ceiling = 200.0 };
+            Patch p50 = Patterns.Gray(cfg, 50);
+            var rSingle = new Reading(cfg, p50, new[] { p50.Target }, "Single");
+            Assert(rSingle.Quality == ReadingQuality.SingleValid && rSingle.Flag == "" &&
+                   rSingle.IsPhotometricValid && rSingle.IsChromaticValid && rSingle.IsStatisticValid && !rSingle.IsAutoCalValid,
+                   "0.6.0 SingleValid valida in report/statistiche ma non in AutoCal");
+            Assert(Metrics.Summarize(new[] { rSingle }).ValidCount == 1, "SingleValid inclusa in Metrics.Summarize");
+
+            // Real Spyder5 Black 0% scenario: Y=0.1475 nit, σY=0.002 nit (< Max(0.01, 5%)), noisy chromaticity (> 2.0 ΔE00)
+            Patch pBlk = Patterns.Gray(cfg, 0);
+            var darkChromaNoisy = new[] {
+                new V(0.04, 0.145, 0.34),
+                new V(0.28, 0.148, 0.04),
+                new V(0.06, 0.149, 0.32),
+                new V(0.26, 0.146, 0.05),
+                new V(0.05, 0.150, 0.30)
+            };
+            var rDark = new Reading(cfg, pBlk, darkChromaNoisy, "Black");
+            Assert(rDark.Quality == ReadingQuality.DarkChromaUncertain && rDark.Flag == "" &&
+                   rDark.IsPhotometricValid && !rDark.IsChromaticValid && !rDark.IsStatisticValid && !rDark.IsAutoCalValid,
+                   "0.6.0 Nero <0.5 nit con Y stabile: DarkChromaUncertain (fotometrica OK, cromatica esclusa, nessun Flag Instabile)");
+
+            // Verify Engine NEVER retries DarkChromaUncertain even with RetryOnInstability = true!
+            int darkIdx = 0;
+            var darkMeter = new ScriptedMeter { Next = (pt, n) => darkChromaNoisy[(darkIdx++) % darkChromaNoisy.Length] };
+            var engDark = new Engine { C = cfg.Clone(), Meter = darkMeter, Record = (ph, rd) => { } };
+            engDark.C.Strategy = AcquisitionStrategy.AdaptiveHcfr;
+            engDark.C.RetryOnInstability = true;
+            var resDark = engDark.Sample(pBlk, "Grayscale");
+            Assert(resDark.Quality == ReadingQuality.DarkChromaUncertain && engDark.InstabilityRetries == 0 && darkMeter.TotalReads == 5,
+                   "0.6.0 Nero <0.5 nit non attiva loop di retry (5 letture esatte, 0 retry)");
+
+            // Low-light tier 0.5-5 nit: Y=1.5 nit with σY ~0.03 (< Max(0.01, 4%*1.5)=0.06) and mild chroma noise (~1.4 ΔE < 2.5) -> StableAverage!
+            Patch p15 = Patterns.Gray(cfg, 15);
+            var lowLightOk = new[] {
+                new V(1.40, 1.48, 1.65),
+                new V(1.46, 1.52, 1.58),
+                new V(1.42, 1.50, 1.62)
+            };
+            var rLowOk = new Reading(cfg, p15, lowLightOk, "LowOK");
+            Assert(rLowOk.Quality == ReadingQuality.StableAverage && rLowOk.IsChromaticValid && rLowOk.IsAutoCalValid,
+                   "0.6.0 fascia 0.5-5 nit accetta rumore moderato entro soglie basse luci");
+
+            var lowLightBad = new[] {
+                new V(1.30, 1.35, 1.50),
+                new V(1.60, 1.65, 1.80),
+                new V(1.45, 1.50, 1.65)
+            };
+            var rLowBad = new Reading(cfg, p15, lowLightBad, "LowBad");
+            Assert(rLowBad.Quality == ReadingQuality.Unstable && rLowBad.Flag == "Instabile" && !rLowBad.IsPhotometricValid,
+                   "0.6.0 fascia 0.5-5 nit rifiuta oscillazione σY > 4%");
+
+            // 3) P1 HCFR+ Adaptive averaging table + REAL measured Y driving sample count (not nominal target!)
+            Assert(Setup.AdaptiveHcfrTargetCount(15.0) == 1, "HCFR >=10 nit -> 1 lettura");
+            Assert(Setup.AdaptiveHcfrTargetCount(10.0) == 1, "HCFR 10 nit -> 1 lettura");
+            Assert(Setup.AdaptiveHcfrTargetCount(7.5) == 2, "HCFR 5-10 nit -> 2 letture");
+            Assert(Setup.AdaptiveHcfrTargetCount(3.2) == 3, "HCFR 2-5 nit -> 3 letture");
+            Assert(Setup.AdaptiveHcfrTargetCount(1.4) == 4, "HCFR 1-2 nit -> 4 letture");
+            Assert(Setup.AdaptiveHcfrTargetCount(0.3) == 5, "HCFR <1 nit -> 5 letture");
+
+            var telemetryEvents = new List<ReplicaProgress>();
+            double injectedY = 42.0;
+            var realYMeter = new ScriptedMeter { Next = (pt, n) => Science.D65 * injectedY };
+            var engAdapt = new Engine {
+                C = cfg.Clone(),
+                Meter = realYMeter,
+                Record = (ph, rd) => { },
+                OnReplicaProgress = prog => telemetryEvents.Add(prog)
+            };
+            engAdapt.C.Strategy = AcquisitionStrategy.AdaptiveHcfr;
+
+            // Patch nominal target is low (10% gray ~0.4 nit), but REAL measured Y is 42 nit -> MUST take only 1 read!
+            injectedY = 42.0;
+            realYMeter.TotalReads = 0;
+            engAdapt.Sample(Patterns.Gray(engAdapt.C, 10), "AdaptBright");
+            Assert(realYMeter.TotalReads == 1, "Adattiva HCFR+ usa Y reale (42 nit -> 1 lettura anche su patch scuro nominale)");
+
+            // Patch nominal target is bright (80% gray ~58 nit), but REAL measured Y is 3.0 nit -> MUST take 3 reads!
+            injectedY = 3.0;
+            realYMeter.TotalReads = 0;
+            telemetryEvents.Clear();
+            engAdapt.Sample(Patterns.Gray(engAdapt.C, 80), "AdaptMidDark");
+            Assert(realYMeter.TotalReads == 3, "Adattiva HCFR+ usa Y reale (3 nit -> 3 letture)");
+            Assert(telemetryEvents.Any(e => e.ReplicaIndex == 3 && e.ReplicaTarget == 3 && Math.Abs(e.ProvisionalY - 3.0) < 0.01),
+                   "telemetria live per singola replica emessa correttamente");
+
+            // Fast1x always takes 1 read even at 0.3 nit
+            engAdapt.C.Strategy = AcquisitionStrategy.Fast1x;
+            injectedY = 0.3;
+            realYMeter.TotalReads = 0;
+            engAdapt.Sample(Patterns.Gray(engAdapt.C, 5), "FastDark");
+            Assert(realYMeter.TotalReads == 1, "Veloce 1:1 esegue sempre 1 lettura");
+
+            // 4) P1 Safe SDR Anchor Reuse via physical PatchKey (hits on exact match, misses on area/fingerprint change)
+            var anchorMeter = new ScriptedMeter {
+                Next = (pt, n) => pt.Codes.Y >= 250 ? (Science.D65 * 86.73) : (Science.D65 * 0.1475)
+            };
+            var anchorCfg = new Setup { Hdr = false, RelativeSdr = true, Strategy = AcquisitionStrategy.AdaptiveHcfr, Floor = 0.1, Ceiling = 200.0 };
+            var engCache = new Engine { C = anchorCfg, Meter = anchorMeter, Record = (ph, rd) => { }, SignalAuditFingerprint = "SIG-A" };
+            engCache.AnchorSdr(true);
+            int afterAnchorReads = anchorMeter.TotalReads;
+            Assert(afterAnchorReads == 8 && Math.Abs(anchorCfg.MeasuredWhite - 86.73) < 0.01 && Math.Abs(anchorCfg.MeasuredBlack - 0.1475) < 0.001,
+                   "AnchorSdr 3W+5B popola cache e ancora W/B reali");
+
+            // Reusing 0% and 100% with post-anchor updated Targets -> ZERO extra meter reads!
+            var rWReused = engCache.Sample(Patterns.Gray(anchorCfg, 100), "Grayscale", false, true);
+            var rBReused = engCache.Sample(Patterns.Gray(anchorCfg, 0), "Grayscale", false, true);
+            Assert(anchorMeter.TotalReads == afterAnchorReads && engCache.AnchorCacheHits == 2 &&
+                   Math.Abs(rWReused.P.Target.Y - 86.73) < 0.05 && Math.Abs(rBReused.XYZ.Y - 0.1475) < 0.001,
+                   "riutilizzo ancoraggio azzera riletture 0%/100% con target aggiornato");
+
+            // Changing Area (10 -> 25) MUST miss cache!
+            var pBigArea = new Patch(anchorCfg, "100%", V.Grey(255), true, -1, 25);
+            engCache.Sample(pBigArea, "Grayscale", false, true);
+            Assert(anchorMeter.TotalReads > afterAnchorReads, "cambio geometria Area invalida cache ancoraggio");
+
+            // Changing SignalAuditFingerprint MUST miss cache!
+            int beforeSigMiss = anchorMeter.TotalReads;
+            engCache.SignalAuditFingerprint = "SIG-B";
+            engCache.Sample(Patterns.Gray(anchorCfg, 100), "Grayscale", false, true);
+            Assert(anchorMeter.TotalReads > beforeSigMiss, "cambio stato catena video invalida cache ancoraggio");
+
+            // 5) Note #3: AutoCal ALWAYS stays strict even when user chose Fast1x!
+            var autoCfg = new Setup { Hdr = false, Strategy = AcquisitionStrategy.Fast1x, RetryOnInstability = false, Repeat = 3, Limit = 180, Meter = "SIM" };
+            var autoTv = new VirtualTv(autoCfg);
+            int minAutoRaw = 999;
+            int autoRecordCount = 0;
+            using (var repAuto = new Report(autoCfg, "Test AutoCal Strict Override")) {
+                var engAuto = new Engine {
+                    C = autoCfg,
+                    Meter = autoTv,
+                    Log = repAuto.Log,
+                    Record = (ph, rd) => {
+                        autoRecordCount++;
+                        if (rd.Raw != null && rd.Raw.Length < minAutoRaw) minAutoRaw = rd.Raw.Length;
+                        repAuto.Record(ph, rd);
+                    }
+                };
+                engAuto.Auto(autoTv, repAuto.FileName("backup.json"), false);
+                Assert(engAuto.Accepted && engAuto.AnchorCacheHits == 0 && autoRecordCount > 10 && minAutoRaw >= 3 && engAuto.After < engAuto.Before * 0.75,
+                       "AutoCal resta rigorosa (zero cache reuse, >=3 repliche per patch) anche con strategia utente Fast1x");
+                repAuto.Complete("OK");
+            }
+
+            // 6) P2 Explicit "Nessuna CCSS" persistence sentinel ("NONE") vs fresh install ("")
+            string prefTmp = Path.Combine(Local.Folder(".temp"), "prefs-test-" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".json");
+            try {
+                var disc = new List<string> { @"D:\Google-AI\projects\d65cal\Q90T.ccss" };
+                Assert(LocalPrefs.ResolveInitialCorrectionIndex("", disc, true) == 1, "primo avvio vuoto auto-seleziona Q90T.ccss");
+                LocalPrefs.SaveCorrection("", prefTmp);
+                var loaded = LocalPrefs.Load(prefTmp);
+                Assert(LocalPrefs.IsExplicitNoneCorrection(loaded.CorrectionPath), "scelta Nessuna CCSS salva sentinella NONE");
+                Assert(LocalPrefs.ResolveInitialCorrectionIndex(loaded.CorrectionPath, disc, true) == 0, "riavvio con NONE mantiene Nessuna correzione");
+            } finally {
+                try { if (File.Exists(prefTmp)) File.Delete(prefTmp); } catch { }
+                try { if (File.Exists(prefTmp + ".prev")) File.Delete(prefTmp + ".prev"); } catch { }
+            }
+
+            // 7) P2 Crash-Safe GpuLutGuard: refuses HDR + atomic recovery JSON round-trip
+            Throws<InvalidOperationException>(() => new GpuLutGuard("", true));
+            string lutTmp = Path.Combine(Local.Folder(".temp"), "lut-test-" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".json");
+            try {
+                var rec = new GpuLutRecoveryData {
+                    DisplayName = @"\\.\DISPLAY1",
+                    TimestampUtc = "2026-12-17T12:00:00Z",
+                    Red = Enumerable.Range(0, 256).Select(i => i * 257).ToArray(),
+                    Green = Enumerable.Range(0, 256).Select(i => i * 257).ToArray(),
+                    Blue = Enumerable.Range(0, 256).Select(i => i * 257).ToArray()
+                };
+                Local.VerifiedOverwrite(lutTmp, GpuLutGuard.SerializeRecovery(rec));
+                var loadedLut = GpuLutGuard.LoadPendingRecovery(lutTmp);
+                Assert(loadedLut != null && loadedLut.IsValid && loadedLut.DisplayName == @"\\.\DISPLAY1" && loadedLut.Red[255] == 65535,
+                       "GpuLutGuard recovery JSON round-trip valido");
+                GpuLutGuard.DiscardPendingRecovery(lutTmp);
+                Assert(GpuLutGuard.LoadPendingRecovery(lutTmp) == null, "GpuLutGuard Discard rimuove file ripristino");
+            } finally {
+                GpuLutGuard.DiscardPendingRecovery(lutTmp);
+            }
+        }
+
         static void RenderWpfPreviews() {
             var app = new System.Windows.Application();
             var win = new MainWindow();
@@ -1045,6 +1247,7 @@ namespace D65Cal {
                 Hardening052Tests();
                 Hardening053Tests();
                 Hardening054Tests();
+                Hardening060Tests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
                     foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {

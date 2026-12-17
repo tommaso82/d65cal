@@ -46,7 +46,7 @@ namespace D65Cal {
             table = Writer("risultati.csv");
             raw = Writer("campioni.csv");
             raw.WriteLine("id,replica,X,Y,Z");
-            table.WriteLine("id,fase,stimolo,R,G,B,area_pct,sfondo,master_nit,MaxCLL,MaxFALL,Xrif,Yrif,Zrif,X,Y,Z,x,y,sdX,sdY,sdZ,deltaE,rumoreDE,errore_nit,errore_pct,gamma,CCT_K,Duv,roll_off,gamut_clip,valido,R_pct,G_pct,B_pct,delta_raggio_uv,stato,consiglio");
+            table.WriteLine("id,fase,stimolo,R,G,B,area_pct,sfondo,master_nit,MaxCLL,MaxFALL,Xrif,Yrif,Zrif,X,Y,Z,x,y,sdX,sdY,sdZ,deltaE,rumoreDE,errore_nit,errore_pct,gamma,CCT_K,Duv,roll_off,gamut_clip,valido,R_pct,G_pct,B_pct,delta_raggio_uv,stato,consiglio,qualita,foto_valido,croma_valido");
             Log(job + " | " + c.Context + " | " + Name);
         }
 
@@ -84,7 +84,8 @@ namespace D65Cal {
                 r.Deviation.X, r.Sigma, r.Deviation.Z, r.Delta, r.Noise, r.XYZ.Y - p.Target.Y,
                 r.Relative, r.Gamma, r.Temperature, r.Duv, r.RollOff ? 1 : 0, r.GamutClipped ? 1 : 0, r.IsStatisticValid ? 1 : 0,
                 r.Balance.X, r.Balance.Y, r.Balance.Z,
-                r.RadialError, r.Flag, r.Advice));
+                r.RadialError, r.Flag, r.Advice,
+                r.Quality.ToString(), r.IsPhotometricValid ? 1 : 0, r.IsChromaticValid ? 1 : 0));
 
             if (phase.StartsWith("Prova") || phase == "Base" || phase == "Conferma") return;
             if (!series.ContainsKey(phase)) series[phase] = new List<Reading>();
@@ -123,10 +124,11 @@ namespace D65Cal {
                 : string.Format(inv, "Rec.709 · ΔE2000 · {0} · {1} (W={2:F1} nit, B={3:F4} nit)",
                     c.Gamma == 0 ? "BT.1886" : "γ " + c.Gamma,
                     c.RelativeSdr ? "Relative Y" : "Absolute Y", c.EffectiveWhite, c.EffectiveBlack);
-            b.AppendFormat(inv, "<p style='color:#7d93aa;font-size:12.5px;margin:0'>{0} · {1} · repliche {2} chiaro / {3} scuro (&lt;{4:0.#} nit) · attesa {5} ms · intervallo prudenziale {6}–{7} cd/m² · CCSS {8}</p>",
+            b.AppendFormat(inv, "<p style='color:#7d93aa;font-size:12.5px;margin:0'>{0} · {1} · strategia {2} · repliche {3} chiaro / {4} scuro (&lt;{5:0.#} nit) · attesa {6} ms · timeout patch {7} s · intervallo prudenziale {8}–{9} cd/m² · CCSS {10}</p>",
                 modeSummary,
                 c.Limited ? (c.LimitedPassthrough ? "Limited (passthrough)" : "Limited (Studio)") : "Full",
-                c.Repeat, c.DarkRepeat, c.DarkThreshold, c.Delay, c.Floor, c.Ceiling, string.IsNullOrEmpty(c.Correction) ? "assente" : Html(c.Correction));
+                Html(c.StrategyLabel),
+                c.Repeat, c.DarkRepeat, c.DarkThreshold, c.Delay, c.PatchTimeoutSec, c.Floor, c.Ceiling, string.IsNullOrEmpty(c.Correction) ? "assente" : Html(c.Correction));
             b.Append("</div>");
 
             // Recorded Signal Integrity Audit snapshot
@@ -184,9 +186,11 @@ namespace D65Cal {
                 if (rows.Count == 0) continue;
                 var st = Metrics.Summarize(rows);
                 int rollCnt = rows.Count(r => r.RollOff);
+                int darkPhotoCnt = rows.Count(r => r.Quality == ReadingQuality.DarkChromaUncertain);
                 int flagCnt = rows.Count(r => r.Flag != "");
                 int clipCnt = rows.Count(r => r.GamutClipped);
-                string extraStat = (rollCnt > 0 ? string.Format(inv, " · {0} roll-off HDR", rollCnt) : "")
+                string extraStat = (darkPhotoCnt > 0 ? string.Format(inv, " · {0} nero fotometrico", darkPhotoCnt) : "")
+                    + (rollCnt > 0 ? string.Format(inv, " · {0} roll-off HDR", rollCnt) : "")
                     + (clipCnt > 0 ? string.Format(inv, " · {0} gamut clip", clipCnt) : "");
                 string statText = st.HasData
                     ? string.Format(inv, "ΔE medio {0:F2} · massimo {1:F2}", st.Avg, st.Max)
@@ -228,7 +232,11 @@ namespace D65Cal {
                         double.IsNaN(r.Temperature) ? "—" : r.Temperature.ToString("F0", inv),
                         double.IsNaN(r.Duv) ? "—" : r.Duv.ToString("+0.0000;-0.0000", inv),
                         double.IsNaN(r.Gamma) ? "—" : r.Gamma.ToString("F2", inv),
-                        Html((r.Flag == "" ? "" : "[" + r.Flag + "] ") + (r.RollOff ? "[Roll-Off] " : "") + (r.GamutClipped ? "[Gamut clip] " : "") + r.Advice));
+                        Html((r.Flag == "" ? "" : "[" + r.Flag + "] ") +
+                             (r.Quality == ReadingQuality.DarkChromaUncertain ? "[Croma nero incerta] " : "") +
+                             (r.Quality == ReadingQuality.SingleValid ? "[1x] " : "") +
+                             (r.RollOff ? "[Roll-Off] " : "") +
+                             (r.GamutClipped ? "[Gamut clip] " : "") + r.Advice));
                 }
                 b.Append("</table></div>");
             }

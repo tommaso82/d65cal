@@ -536,6 +536,7 @@ namespace D65Cal {
         Dx dx;
         bool finished;
         bool cursorHidden;
+        bool suspendedForDialog;
 
         public bool Expired { get; private set; }
         public string Info { get { return dx != null ? dx.Info : ""; } }
@@ -578,16 +579,40 @@ namespace D65Cal {
             dx = new Dx(c, this);
         }
 
+        // Safely lowers TopMost fullscreen surface and restores cursor before showing any modal MessageBox on single-screen setups.
+        public void SuspendForDialog() {
+            if (finished || IsDisposed) return;
+            watchdog.Stop();
+            TopMost = false;
+            Hide();
+            if (cursorHidden) { Cursor.Show(); cursorHidden = false; }
+            suspendedForDialog = true;
+        }
+
+        public void ResumeAfterDialog() {
+            if (!suspendedForDialog || finished || IsDisposed) return;
+            suspendedForDialog = false;
+            Bounds = targetScreen.Bounds;
+            Show();
+            TopMost = true;
+            Bounds = targetScreen.Bounds;
+            Activate();
+            if (!cursorHidden) { Cursor.Hide(); cursorHidden = true; }
+        }
+
         public void PaintPatch(Patch p) {
             stop.Token.ThrowIfCancellationRequested();
+            if (suspendedForDialog) ResumeAfterDialog();
             watchdog.Stop();
             dx.Draw(p);
-            watchdog.Interval = p.Hot(c) ? 8000 : 120000;
+            int darkWatchMs = Math.Max(120000, (Math.Max(30, c.PatchTimeoutSec) + 30) * 1000);
+            watchdog.Interval = p.Hot(c) ? 8000 : darkWatchMs;
             watchdog.Start();
         }
 
         public void PaintChroma444Test() {
             stop.Token.ThrowIfCancellationRequested();
+            if (suspendedForDialog) ResumeAfterDialog();
             watchdog.Stop();
             dx.DrawChroma444Test();
             watchdog.Interval = 300000;
@@ -596,6 +621,7 @@ namespace D65Cal {
 
         public void PaintClippingTest() {
             stop.Token.ThrowIfCancellationRequested();
+            if (suspendedForDialog) ResumeAfterDialog();
             watchdog.Stop();
             dx.DrawClippingTest();
             watchdog.Interval = 300000;
@@ -605,7 +631,9 @@ namespace D65Cal {
         public void Abort() {
             try { stop.Cancel(); } catch (ObjectDisposedException) { }
             watchdog.Stop();
+            TopMost = false;
             Hide();
+            if (cursorHidden) { Cursor.Show(); cursorHidden = false; }
         }
 
         public void Finish() {

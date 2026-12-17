@@ -46,11 +46,11 @@ namespace D65Cal {
 
         // Bound controls
         public RadioButton RbSim, RbHw, RbPattern;
-        public ComboBox CbMeter, CbCcss, CbSignal, CbDisplay, CbRange, CbGamma, CbHdrDiffuse;
+        public ComboBox CbMeter, CbCcss, CbSignal, CbDisplay, CbRange, CbGamma, CbHdrDiffuse, CbStrategy;
         public ComboBox CbDdcWb20Interval, CbDdcCmsAxis;
-        public CheckBox ChkPersistent, ChkConstApl, ChkRelativeSdr;
+        public CheckBox ChkPersistent, ChkConstApl, ChkRelativeSdr, ChkRetryInstable, ChkTempLinearLut;
         public TextBlock TxtOem, TxtCcssStatus, TxtTvStatus, TxtTvSafety, TxtDdcMode, TxtSdrAnchor;
-        public TextBox TbTvIp, TbArea, TbDelay, TbRepeat, TbDarkRepeat, TbDarkThreshold, TbWhite, TbBlack, TbMaster, TbCll, TbFall, TbHdrKnee;
+        public TextBox TbTvIp, TbArea, TbDelay, TbRepeat, TbDarkRepeat, TbDarkThreshold, TbPatchTimeout, TbWhite, TbBlack, TbMaster, TbCll, TbFall, TbHdrKnee;
         public TextBox TbFloor, TbCeiling, TbBg, TbApl, TbLimit, TbInput, TbMode, TbNotes;
         public TextBox TbManR, TbManG, TbManB;
         public Button BtnTvVerify, BtnTvPair, BtnTvRead, BtnTvFullGrids, BtnTvBackup, BtnTvUnlock, BtnTvTestWrite, BtnTvRestore;
@@ -254,6 +254,16 @@ namespace D65Cal {
 
             SpSignalAudit = new StackPanel { Margin = new Thickness(0, 0, 0, 6) };
             sp.Children.Add(SpSignalAudit);
+
+            ChkTempLinearLut = new CheckBox {
+                Content = "LUT GPU 1:1 temporanea (solo SDR)",
+                IsChecked = false,
+                Margin = new Thickness(0, 2, 0, 6),
+                ToolTip = "Opzionale (solo SDR, mai in HDR): salva la LUT GPU corrente su disco (gpu-lut-recovery.json), imposta una ramp lineare 1:1 con verifica readback e ripristina automaticamente a fine sessione o dopo eventuale crash."
+            };
+            ChkTempLinearLut.Checked += (s, e) => { if (!suppressingEvents) cfg.TempLinearLutSdr = true; };
+            ChkTempLinearLut.Unchecked += (s, e) => { if (!suppressingEvents) cfg.TempLinearLutSdr = false; };
+            sp.Children.Add(ChkTempLinearLut);
 
             var visRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 4) };
             var b444 = new Button { Content = "Test 4:4:4 (1px)", Margin = new Thickness(0, 0, 6, 0), ToolTip = "Pattern DirectX 11 bit-exact a 1 pixel per verificare RGB 4:4:4 e Nitidezza=0 (ESC o click chiude)" };
@@ -466,6 +476,33 @@ namespace D65Cal {
             sp.Children.Add(g2);
 
             sp.Children.Add(Sec("Acquisizione, Basse Luci (LLH) & Soglie"));
+            sp.Children.Add(Lbl("Strategia di acquisizione serie"));
+            CbStrategy = new ComboBox {
+                Margin = new Thickness(0, 0, 0, 4),
+                ToolTip = "Adattiva HCFR+ (consigliata): 1–5 letture guidate dalla luminanza Y reale.\nVeloce 1:1: 1 lettura per patch senza retry.\nRigorosa/Laboratorio: repliche fisse + controllo stabilità stretto.\nNota: AutoCal usa sempre verifica multi-lettura rigorosa."
+            };
+            CbStrategy.Items.Add("Adattiva HCFR+ (Consigliata)");
+            CbStrategy.Items.Add("Veloce 1:1 (HCFR base)");
+            CbStrategy.Items.Add("Rigorosa / Laboratorio");
+            CbStrategy.SelectedIndex = 0;
+            CbStrategy.SelectionChanged += (s, e) => {
+                if (suppressingEvents) return;
+                cfg.Strategy = CbStrategy.SelectedIndex == 1 ? AcquisitionStrategy.Fast1x
+                    : (CbStrategy.SelectedIndex == 2 ? AcquisitionStrategy.StrictLab : AcquisitionStrategy.AdaptiveHcfr);
+                if (OnSetupChanged != null) OnSetupChanged();
+            };
+            sp.Children.Add(CbStrategy);
+
+            ChkRetryInstable = new CheckBox {
+                Content = "Retry automatico su instabilità (serie)",
+                IsChecked = true,
+                Margin = new Thickness(0, 2, 0, 4),
+                ToolTip = "Se attivo, ripete fino a 2 volte i patch con σY o rumore cromatico fuori soglia (non ripete su Nero < 0.5 nit con Y stabile)."
+            };
+            ChkRetryInstable.Checked += (s, e) => { if (!suppressingEvents) cfg.RetryOnInstability = true; };
+            ChkRetryInstable.Unchecked += (s, e) => { if (!suppressingEvents) cfg.RetryOnInstability = false; };
+            sp.Children.Add(ChkRetryInstable);
+
             var g3 = TwoCol(4);
             TbDelay = AddNum(g3, 0, 0, "Attesa (ms)", "1200");
             TbRepeat = AddNum(g3, 0, 1, "Repliche chiaro", "3");
@@ -474,8 +511,10 @@ namespace D65Cal {
             TbFloor = AddNum(g3, 2, 0, "Soglia bassa", "0.1");
             TbCeiling = AddNum(g3, 2, 1, "Soglia alta", "200");
             TbLimit = AddNum(g3, 3, 0, "Max prove Auto", "180");
-            TbDarkRepeat.ToolTip = "Low Light Handler: numero di repliche mediate automaticamente in XYZ sui patch scuri (es. 5 per Spyder5, incluso Nero 0%).";
-            TbDarkThreshold.ToolTip = "Soglia in nit sotto la quale si attiva il Low Light Handler (default 5 nit per Spyder5; 1–2 nit per i1Display Pro; 0 = disattivo).";
+            TbPatchTimeout = AddNum(g3, 3, 1, "Timeout patch (s)", "90");
+            TbDarkRepeat.ToolTip = "Low Light Handler: numero di repliche mediate automaticamente in XYZ sui patch scuri in modalità Rigorosa e nell'ancoraggio Nero 0%.";
+            TbDarkThreshold.ToolTip = "Soglia in nit sotto la quale si attiva il Low Light Handler in modalità Rigorosa (default 5 nit per Spyder5; 1–2 nit per i1Display Pro; 0 = disattivo).";
+            TbPatchTimeout.ToolTip = "Limite temporale complessivo (in secondi) per singolo patch incluse repliche e retry (default 90 s).";
             sp.Children.Add(g3);
 
             sp.Children.Add(Sec("Contesto & Note Sessione"));
@@ -547,6 +586,9 @@ namespace D65Cal {
                 TbBg.Text = cfg.Background.ToString(CultureInfo.InvariantCulture);
                 TbApl.Text = cfg.Apl.ToString(CultureInfo.InvariantCulture);
                 ChkConstApl.IsChecked = cfg.Constant;
+                ChkTempLinearLut.IsChecked = cfg.TempLinearLutSdr;
+                ChkTempLinearLut.IsEnabled = !cfg.Hdr;
+                if (cfg.Hdr && cfg.TempLinearLutSdr) { cfg.TempLinearLutSdr = false; ChkTempLinearLut.IsChecked = false; }
                 TbWhite.Text = cfg.White.ToString(CultureInfo.InvariantCulture);
                 TbBlack.Text = cfg.Black.ToString(CultureInfo.InvariantCulture);
                 ChkRelativeSdr.IsChecked = cfg.RelativeSdr;
@@ -556,6 +598,8 @@ namespace D65Cal {
                 TbCll.Text = cfg.CLL.ToString(CultureInfo.InvariantCulture);
                 TbFall.Text = cfg.Fall.ToString(CultureInfo.InvariantCulture);
                 TbHdrKnee.Text = cfg.HdrLinearPeak.ToString(CultureInfo.InvariantCulture);
+                CbStrategy.SelectedIndex = cfg.Strategy == AcquisitionStrategy.Fast1x ? 1 : (cfg.Strategy == AcquisitionStrategy.StrictLab ? 2 : 0);
+                ChkRetryInstable.IsChecked = cfg.RetryOnInstability;
                 TbDelay.Text = cfg.Delay.ToString(CultureInfo.InvariantCulture);
                 TbRepeat.Text = cfg.Repeat.ToString(CultureInfo.InvariantCulture);
                 TbDarkRepeat.Text = cfg.DarkRepeat.ToString(CultureInfo.InvariantCulture);
@@ -563,6 +607,7 @@ namespace D65Cal {
                 TbFloor.Text = cfg.Floor.ToString(CultureInfo.InvariantCulture);
                 TbCeiling.Text = cfg.Ceiling.ToString(CultureInfo.InvariantCulture);
                 TbLimit.Text = cfg.Limit.ToString(CultureInfo.InvariantCulture);
+                TbPatchTimeout.Text = cfg.PatchTimeoutSec.ToString(CultureInfo.InvariantCulture);
                 TbInput.Text = cfg.Input;
                 TbMode.Text = cfg.Mode;
                 TbNotes.Text = cfg.Notes;
@@ -614,6 +659,9 @@ namespace D65Cal {
             cfg.Floor = PD(TbFloor.Text, cfg.Floor, 0.001, 20);
             cfg.Ceiling = PD(TbCeiling.Text, cfg.Ceiling, 10, 10000);
             cfg.Limit = PI(TbLimit.Text, cfg.Limit, 20, 600);
+            cfg.PatchTimeoutSec = PI(TbPatchTimeout.Text, cfg.PatchTimeoutSec, 15, 600);
+            cfg.RetryOnInstability = ChkRetryInstable.IsChecked == true;
+            cfg.TempLinearLutSdr = !cfg.Hdr && ChkTempLinearLut.IsChecked == true;
             cfg.Input = (TbInput.Text ?? "").Trim();
             cfg.Mode = (TbMode.Text ?? "").Trim();
             cfg.Notes = (TbNotes.Text ?? "").Trim();

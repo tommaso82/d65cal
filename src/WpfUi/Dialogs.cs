@@ -15,7 +15,7 @@ namespace D65Cal {
             FontSize = 12.2;
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
-            Title = "D65Cal 0.5.4 · Guida & Riferimenti Metrologici";
+            Title = "D65Cal 0.6.0 · Guida & Riferimenti Metrologici";
             Width = 720;
             Height = 560;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -46,9 +46,11 @@ namespace D65Cal {
                     "• Ottimizzazione contrasto: Off · Nitidezza: 0 · Riduzione rumore (Digital Clean View): Off.\n" +
                     "• LED Clear Motion (BFI): Off durante le misure · Local Dimming: Standard.\n" +
                     "• Su Samsung 2020: 'backlight' = Luminosità pannello (0–50), 'brightness' = Dettaglio ombre (-5..+5)."),
-                Tuple.Create("Signal Integrity Check (Soft Gate) & Low Light Handler",
-                    "• Signal Integrity Check (pannello Source o pagina 'Segnale 4:4:4 & Clipping'): verifica RGB 4:4:4, 8/10 bpc, HDR/ACM (Win11 V2), Luce Notturna Windows, Gamma Ramp GPU e tag binari ICC (VCGT/MHC2). Prima di avviare Hardware Reale avvisa in caso di anomalie critiche senza bloccare mai l'utente (Soft Gate) e registra lo stato nel report.\n" +
-                    "• Low Light Handler (Targets): 3 repliche sui patch chiari e 5 repliche automatiche sotto 5 nit (incluso Nero 0% in AnchorSdr), con fino a 2 retry automatici sui patch instabili e stop/conferma se l'instabilità persiste."),
+                Tuple.Create("Signal Integrity Check, LUT Temporanea & Strategie di Acquisizione (0.6.0)",
+                    "• Signal Integrity Check (pannello Source o pagina 'Segnale 4:4:4 & Clipping'): verifica RGB 4:4:4, 8/10 bpc, HDR/ACM (Win11 V2), Luce Notturna Windows, Gamma Ramp GPU e tag binari ICC (VCGT/MHC2). Opzionalmente, in solo SDR è possibile attivare la LUT GPU 1:1 temporanea crash-safe (salva gpu-lut-recovery.json e verifica readback).\n" +
+                    "• Strategie di acquisizione (Targets): 'Adattiva HCFR+' (default: 1–5 letture guidate dalla Y reale), 'Veloce 1:1' (stile HCFR base) e 'Rigorosa / Laboratorio' (3 chiaro / 5 scuro). AutoCal usa sempre verifica multi-lettura rigorosa.\n" +
+                    "• Basse luci (< 0.5 nit): la luminanza è valutata con soglia Max(0.01 nit; 5%) mentre il rumore cromatico al nero è solo diagnostico (contribuisce al contrasto senza forzare retry inutili).\n" +
+                    "• Sessione ArgyllCMS persistente: modalità nativa ARGYLL_NOT_INTERACTIVE=1 con rilascio USB garantito e telemetria live per ogni singola replica."),
                 Tuple.Create("Soglie Metrologiche di Riferimento",
                     "• ΔE2000 (SDR): < 1.5 eccellente, < 3.0 buono · ΔE ITP (HDR10): < 2.0 eccellente, < 4.0 buono.\n" +
                     "• RGB Balance: 100% ± 2% (fascia verde) · Gamma SDR: BT.1886 (curva 2.4 adattata al nero reale).\n" +

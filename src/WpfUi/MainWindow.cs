@@ -51,7 +51,11 @@ namespace D65Cal {
                 Duv = double.IsNaN(r.Duv) ? "—" : r.Duv.ToString("+0.0000;-0.0000", inv),
                 Cx = double.IsNaN(r.xyY.X) ? "—" : r.xyY.X.ToString("F4", inv),
                 Cy = double.IsNaN(r.xyY.Y) ? "—" : r.xyY.Y.ToString("F4", inv),
-                Esito = (r.Flag != "" ? "[" + r.Flag + "] " : "") + (r.RollOff ? "[Roll-Off] " : "") + (r.GamutClipped ? "[Gamut clip] " : "") + r.Advice
+                Esito = (r.Flag != "" ? "[" + r.Flag + "] " : "")
+                    + (r.Quality == ReadingQuality.DarkChromaUncertain ? "[Croma nero incerta] " : "")
+                    + (r.Quality == ReadingQuality.SingleValid ? "[1x] " : "")
+                    + (r.RollOff ? "[Roll-Off] " : "")
+                    + (r.GamutClipped ? "[Gamut clip] " : "") + r.Advice
             };
         }
     }
@@ -179,7 +183,7 @@ namespace D65Cal {
             sim = new VirtualTv(setup);
             activePatch = Patterns.Gray(setup, 80);
 
-            Title = "D65Cal 0.5.4";
+            Title = "D65Cal 0.6.0";
             Width = 1420;
             Height = 880;
             MinWidth = 1080;
@@ -196,6 +200,7 @@ namespace D65Cal {
             SelectPage(1);
 
             PreviewKeyDown += OnKeyShortcut;
+            Loaded += (s, e) => CheckPendingGpuLutRecovery();
             Closing += (s, e) => { if (running != null) CancelRun(); };
         }
 
@@ -1122,6 +1127,7 @@ namespace D65Cal {
                     }
                 });
             } catch (Exception ex) {
+                CloseSurface();
                 if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, title);
             } finally {
                 CloseSurface();
@@ -1184,34 +1190,22 @@ namespace D65Cal {
 
         void RefreshCcssList(string preferPath = null) {
             string target = preferPath != null ? preferPath : LocalPrefs.Load().CorrectionPath;
-            bool suppressPrev = false;
+            bool explicitNone = LocalPrefs.IsExplicitNoneCorrection(target);
             var prevHandler = drawer.OnSelectSpectral;
             drawer.OnSelectSpectral = null;
             try {
                 drawer.CbCcss.Items.Clear();
                 drawer.CbCcss.Items.Add(new ComboBoxItem { Content = "Nessuna correzione (matrice interna)", Tag = "" });
-                int sel = 0;
-                int q90Fallback = -1;
-                bool matchedTarget = false;
-                foreach (string f in Spectrum.DiscoverCcssFiles()) {
+                var discovered = Spectrum.DiscoverCcssFiles();
+                foreach (string f in discovered) {
                     bool isCsv = string.Equals(Path.GetExtension(f), ".csv", StringComparison.OrdinalIgnoreCase);
                     string label = Path.GetFileNameWithoutExtension(f) + (isCsv ? "  [CSV → auto CCSS]" : "  [.ccss]");
                     drawer.CbCcss.Items.Add(new ComboBoxItem { Content = label, Tag = f, ToolTip = f });
-                    int idx = drawer.CbCcss.Items.Count - 1;
-                    if (!string.IsNullOrEmpty(target) && string.Equals(f, target, StringComparison.OrdinalIgnoreCase)) {
-                        sel = idx; matchedTarget = true;
-                    }
-                    if (q90Fallback < 0 && Path.GetFileName(f).IndexOf("Q90T", StringComparison.OrdinalIgnoreCase) >= 0) {
-                        q90Fallback = idx;
-                    }
                 }
-                if (!matchedTarget && !string.IsNullOrEmpty(target) && File.Exists(target)) {
+                int sel = LocalPrefs.ResolveInitialCorrectionIndex(target, discovered, preferPath == null);
+                if (sel == 0 && !explicitNone && !string.IsNullOrEmpty(target) && File.Exists(target)) {
                     drawer.CbCcss.Items.Add(new ComboBoxItem { Content = Path.GetFileNameWithoutExtension(target) + "  [.ccss]", Tag = target, ToolTip = target });
                     sel = drawer.CbCcss.Items.Count - 1;
-                    matchedTarget = true;
-                }
-                if (!matchedTarget && string.IsNullOrEmpty(target) && preferPath == null && q90Fallback > 0) {
-                    sel = q90Fallback;
                 }
                 drawer.CbCcss.SelectedIndex = sel;
                 var selItem = drawer.CbCcss.SelectedItem as ComboBoxItem;
@@ -1226,7 +1220,7 @@ namespace D65Cal {
                 }
                 UpdateSpectralStatus();
             } finally {
-                if (!suppressPrev) drawer.OnSelectSpectral = prevHandler;
+                drawer.OnSelectSpectral = prevHandler;
             }
         }
 
@@ -1535,6 +1529,47 @@ namespace D65Cal {
             UpdateHardwareLeds();
         }
 
+        void CheckPendingGpuLutRecovery() {
+            var pending = GpuLutGuard.LoadPendingRecovery();
+            if (pending == null) return;
+            var res = MessageBox.Show(this,
+                "È stato rilevato un backup LUT GPU non chiuso da una sessione precedente (" + pending.DisplayName + ", " + pending.TimestampUtc + ").\n\n" +
+                "Vuoi ripristinare subito la LUT GPU originale salvata prima della chiusura anomala?\n" +
+                "• Sì = Ripristina LUT originale ora\n" +
+                "• No = Elimina il file di ripristino e mantieni lo stato attuale",
+                "Ripristino LUT GPU dopo chiusura anomala", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.Yes);
+            if (res == MessageBoxResult.Yes) {
+                string msg;
+                GpuLutGuard.RestorePendingRecovery(out msg);
+                AddLog(msg);
+                RunSignalAudit(false);
+                MessageBox.Show(this, msg, "Ripristino LUT GPU", MessageBoxButton.OK, MessageBoxImage.Information);
+            } else {
+                GpuLutGuard.DiscardPendingRecovery();
+                AddLog("File di ripristino LUT GPU eliminato su richiesta utente.");
+            }
+        }
+
+        GpuLutGuard TryCreateLutGuard(Setup cfg) {
+            if (!cfg.Hardware || cfg.Hdr || !cfg.TempLinearLutSdr) return null;
+            return new GpuLutGuard(cfg.Panel, cfg.Hdr, AddLog);
+        }
+
+        T ShowSafeDialog<T>(Func<T> show) {
+            return (T)Dispatcher.Invoke(new Func<T>(() => {
+                bool hadSurface = surface != null;
+                if (hadSurface) surface.SuspendForDialog();
+                try {
+                    Activate();
+                    return show();
+                } finally {
+                    if (hadSurface && surface != null && running != null && !running.IsCancellationRequested) {
+                        surface.ResumeAfterDialog();
+                    }
+                }
+            }));
+        }
+
         // ── Measurements, Continuous Read & Staged Calibration ──
         async void MeasureSdrAnchorAsync() {
             if (running != null) return;
@@ -1547,14 +1582,23 @@ namespace D65Cal {
             running = new CancellationTokenSource();
             var ct = running.Token;
             SetBusy(true, "Misura Bianco 100% e Nero 0% (Relative Y)…");
-            IMeter meter = null; bool owns = false;
+            IMeter meter = null; bool owns = false; GpuLutGuard lutGuard = null;
             try {
                 await Task.Run(() => {
                     Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+                    lutGuard = TryCreateLutGuard(cfg);
                     meter = AcquireMeter(cfg, ct, out owns);
                     OpenSurface(cfg, running);
                     if (meter != null) {
-                        var eng = new Engine { C = cfg, Meter = meter, Stop = ct, Log = AddLog };
+                        var eng = new Engine {
+                            C = cfg,
+                            Meter = meter,
+                            Stop = ct,
+                            Log = AddLog,
+                            BackendLabel = (meter is Argyll) ? ((Argyll)meter).BackendLabel : "VirtualTv",
+                            SignalAuditFingerprint = lastSignalAudit != null ? lastSignalAudit.SummaryLine : "",
+                            OnReplicaProgress = prog => Dispatcher.BeginInvoke(new Action(() => UpdateReplicaTelemetry(prog)))
+                        };
                         if (cfg.Hardware) {
                             eng.Display = p => {
                                 Dispatcher.Invoke(() => surface.PaintPatch(p));
@@ -1569,9 +1613,11 @@ namespace D65Cal {
                 drawer.UpdateAnchorLabel();
                 RefreshAllCharts();
             } catch (Exception ex) {
+                CloseSurface();
                 if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Misura W/B");
             } finally {
                 if (owns && meter != null) try { meter.Dispose(); } catch { }
+                if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
                 CloseSurface(); running.Dispose(); running = null;
                 SetBusy(false, "Ancoraggio SDR aggiornato.");
             }
@@ -1614,7 +1660,7 @@ namespace D65Cal {
         }
 
         InstabilityAction PromptOnInstability(Patch p, Reading r) {
-            return (InstabilityAction)Dispatcher.Invoke(new Func<InstabilityAction>(() => {
+            return ShowSafeDialog(() => {
                 string msg = string.Format(CultureInfo.InvariantCulture,
                     "Il patch \"{0}\" è rimasto INSTABILE anche dopo 2 tentativi automatici.\n" +
                     "Deviazione Y: σ = {1:F4} nit · Rumore ΔE = {2:F2}\n\n" +
@@ -1628,7 +1674,7 @@ namespace D65Cal {
                 if (ans == MessageBoxResult.Yes) return InstabilityAction.Retry;
                 if (ans == MessageBoxResult.No) return InstabilityAction.Abort;
                 return InstabilityAction.Skip;
-            }));
+            });
         }
 
         IMeter AcquireMeter(Setup cfg, CancellationToken ct, out bool owns) {
@@ -1657,10 +1703,11 @@ namespace D65Cal {
             running = new CancellationTokenSource();
             var ct = running.Token;
             SetBusy(true, "Lettura singola · " + p.Name);
-            IMeter meter = null; bool owns = false;
+            IMeter meter = null; bool owns = false; GpuLutGuard lutGuard = null;
             try {
                 await Task.Run(() => {
                     Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+                    lutGuard = TryCreateLutGuard(cfg);
                     meter = AcquireMeter(cfg, ct, out owns);
                     OpenSurface(cfg, running);
                     if (cfg.Hardware && surface != null) {
@@ -1669,15 +1716,16 @@ namespace D65Cal {
                     }
                     if (meter != null) {
                         V xyz = meter.Read(p, ct);
-                        var r = new Reading(cfg, p, new[] { xyz, xyz }, "Singola");
-                        r.Raw = new[] { xyz };
+                        var r = new Reading(cfg, p, new[] { xyz }, "Singola");
                         Dispatcher.Invoke(() => UpdateLiveTelemetry(r));
                     }
                 });
             } catch (Exception ex) {
+                CloseSurface();
                 if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Lettura Singola");
             } finally {
                 if (owns && meter != null) try { meter.Dispose(); } catch { }
+                if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
                 CloseSurface(); running.Dispose(); running = null; SetBusy(false);
             }
         }
@@ -1693,10 +1741,11 @@ namespace D65Cal {
             btnReadCont.Content = "■ Ferma Continua";
             btnReadCont.Style = (Style)Resources["DangerButton"];
             SetBusy(true, "Lettura Continua attiva…");
-            IMeter meter = null; bool owns = false;
+            IMeter meter = null; bool owns = false; GpuLutGuard lutGuard = null;
             try {
                 await Task.Run(() => {
                     Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+                    lutGuard = TryCreateLutGuard(cfg);
                     meter = AcquireMeter(cfg, ct, out owns);
                     OpenSurface(cfg, running);
                     Patch last = null;
@@ -1709,16 +1758,17 @@ namespace D65Cal {
                         }
                         if (meter == null) { if (ct.WaitHandle.WaitOne(250)) break; continue; }
                         V xyz = meter.Read(cur, ct);
-                        var r = new Reading(cfg, cur, new[] { xyz, xyz }, "Continua");
-                        r.Raw = new[] { xyz };
+                        var r = new Reading(cfg, cur, new[] { xyz }, "Continua");
                         Dispatcher.Invoke(() => UpdateLiveTelemetry(r));
                         if (!cfg.Hardware && ct.WaitHandle.WaitOne(280)) break;
                     }
                 });
             } catch (Exception ex) {
+                CloseSurface();
                 if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Lettura Continua");
             } finally {
                 if (owns && meter != null) try { meter.Dispose(); } catch { }
+                if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
                 CloseSurface();
                 continuousActive = false;
                 btnReadCont.Content = "⟳ Continua";
@@ -1742,11 +1792,12 @@ namespace D65Cal {
             else if (kind == 4) ccReadings.Clear();
             liveReadings.Clear(); allRows.Clear(); greyRows.Clear(); colorRows.Clear();
             SetBusy(true, phase + " · " + Patterns.Names[kind] + "…");
-            IMeter meter = null; bool owns = false;
+            IMeter meter = null; bool owns = false; GpuLutGuard lutGuard = null;
             int totalPatches = preSeq.Count;
             try {
                 await Task.Run(() => {
                     Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+                    lutGuard = TryCreateLutGuard(cfg);
                     meter = AcquireMeter(cfg, ct, out owns);
                     OpenSurface(cfg, running);
                     using (var report = new Report(cfg, phase + " · " + Patterns.Names[kind])) {
@@ -1773,6 +1824,7 @@ namespace D65Cal {
                         report.PostRefBlack = postRefBlack;
                         var seq = Patterns.Series(cfg, kind);
                         totalPatches = seq.Count;
+                        engine.TotalPatchCount = seq.Count;
                         int n = 0;
                         report.Notify = (ph, r) => {
                             n++;
@@ -1786,14 +1838,16 @@ namespace D65Cal {
                                 if (r.P.Grey) greyRows.Add(row); else colorRows.Add(row);
                                 UpdateLiveTelemetry(r);
                                 RefreshAllCharts();
-                                txtLiveAdvice.Text = string.Format("{0} {1}/{2} · {3}", phase, n, seq.Count, r.P.Name);
+                                txtLiveAdvice.Text = string.Format("{0} {1}/{2} · {3} · {4}", phase, n, seq.Count, r.P.Name, engine.BackendLabel);
                             });
                         };
                         try {
-                            foreach (var p in seq) {
+                            for (int i = 0; i < seq.Count; i++) {
+                                var p = seq[i];
                                 ct.ThrowIfCancellationRequested();
+                                engine.CurrentPatchIndex = i + 1;
                                 if (cfg.Hardware && cfg.PatternOnly) engine.Display(p);
-                                else engine.Sample(p, phase);
+                                else engine.Sample(p, phase, false, true);
                                 if (cfg.Hardware && p.Hot(cfg)) engine.CoolDown();
                             }
                             report.Complete("Completata");
@@ -1806,9 +1860,11 @@ namespace D65Cal {
                 });
                 AddLog("Serie completata: " + phase + " (" + totalPatches + " patch) → " + lastReportPath);
             } catch (Exception ex) {
+                CloseSurface();
                 if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Misura");
             } finally {
                 if (owns && meter != null) try { meter.Dispose(); } catch { }
+                if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
                 CloseSurface(); running.Dispose(); running = null;
                 SetBusy(false, "Completata · " + phase);
                 RefreshAllCharts();
@@ -1838,12 +1894,13 @@ namespace D65Cal {
             preReadings.Clear(); postReadings.Clear(); liveReadings.Clear(); allRows.Clear(); greyRows.Clear(); colorRows.Clear();
             pbAuto.Value = 0;
             SetBusy(true, (dryRun ? "Dry-Run Calibrazione" : "Calibrazione a Stadi") + "…");
-            IMeter meter = null; bool owns = false;
+            IMeter meter = null; bool owns = false; GpuLutGuard lutGuard = null;
             try {
                 await Task.Run(() => {
                     Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
                     IControls controls;
                     if (realTv) {
+                        lutGuard = TryCreateLutGuard(cfg);
                         meter = AcquireMeter(cfg, ct, out owns);
                         OpenSurface(cfg, running);
                         controls = new SamsungTvControls(tvClient, cfg, ct);
@@ -1902,9 +1959,11 @@ namespace D65Cal {
                     }
                 });
             } catch (Exception ex) {
+                CloseSurface();
                 if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Calibrazione");
             } finally {
                 if (owns && meter != null) try { meter.Dispose(); } catch { }
+                if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
                 CloseSurface(); running.Dispose(); running = null;
                 SetBusy(false, "Calibrazione conclusa.");
                 RefreshAllCharts();
@@ -1912,7 +1971,17 @@ namespace D65Cal {
         }
 
         Engine BuildEngine(Setup cfg, IMeter meter, Report report, CancellationToken ct) {
-            var engine = new Engine { C = cfg, Meter = meter, Record = report.Record, Log = m => { report.Log(m); AddLog(m); }, Stop = ct };
+            string backend = (meter is Argyll) ? ((Argyll)meter).BackendLabel : (cfg.PatternOnly ? "Solo Pattern" : "VirtualTv");
+            var engine = new Engine {
+                C = cfg,
+                Meter = meter,
+                Record = report.Record,
+                Log = m => { report.Log(m); AddLog(m); },
+                Stop = ct,
+                BackendLabel = backend,
+                SignalAuditFingerprint = lastSignalAudit != null ? lastSignalAudit.SummaryLine : "",
+                OnReplicaProgress = prog => Dispatcher.BeginInvoke(new Action(() => UpdateReplicaTelemetry(prog)))
+            };
             if (cfg.Hardware) {
                 engine.Display = p => {
                     Dispatcher.Invoke(() => surface.PaintPatch(p));
@@ -1926,6 +1995,24 @@ namespace D65Cal {
                 };
             }
             return engine;
+        }
+
+        void UpdateReplicaTelemetry(ReplicaProgress p) {
+            var inv = CultureInfo.InvariantCulture;
+            string patchPos = p.PatchTotal > 1 ? string.Format(inv, "{0}/{1} · ", p.PatchIndex, p.PatchTotal) : "";
+            if (p.FromAnchorCache) {
+                txtLivePatch.Text = patchPos + p.PatchName + " · Ancoraggio";
+                txtLiveMetrics.Text = string.Format(inv, "Y: {0:F4} nit  ·  σY: {1:F4}  ·  cache valida ({2}x)",
+                    p.ProvisionalY, double.IsNaN(p.ProvisionalSigmaY) ? 0.0 : p.ProvisionalSigmaY, p.ReplicaTarget);
+                txtLiveAdvice.Text = p.Phase + " · Ancoraggio riutilizzato · " + p.Backend;
+                return;
+            }
+            txtLivePatch.Text = string.Format(inv, "{0}{1} · Lettura {2}/{3}", patchPos, p.PatchName, p.ReplicaIndex, p.ReplicaTarget);
+            string yTxt = double.IsNaN(p.ProvisionalY) ? "—" : (p.ProvisionalY < 1.0 ? p.ProvisionalY.ToString("F4", inv) : p.ProvisionalY.ToString("F2", inv)) + " nit";
+            string sTxt = double.IsNaN(p.ProvisionalSigmaY) ? "—" : p.ProvisionalSigmaY.ToString("F4", inv);
+            string rTxt = p.RetryMax > 0 ? string.Format(inv, "  ·  Retry {0}/{1}", p.RetryIndex, p.RetryMax) : "";
+            txtLiveMetrics.Text = string.Format(inv, "Y provv: {0}  ·  σY: {1}  ·  {2:0} s{3}", yTxt, sTxt, p.ElapsedSec, rTxt);
+            txtLiveAdvice.Text = string.Format(inv, "{0} · Acquisizione in corso · {1}", p.Phase, p.Backend);
         }
 
         void ExportPrePostReport() {
@@ -2006,10 +2093,10 @@ namespace D65Cal {
                 kpiPreGamut.Text = FormatGamut(preReadings);
             }
 
-            // Page 2 & 3: Dynamic Range & FALD
+            // Page 2 & 3: Dynamic Range & FALD (photometric black/white/contrast includes DarkChromaUncertain!)
             dynGamma.SetData(active, null, setup);
             dynDe.SetData(active, null, setup);
-            var greys = active.Where(r => r.P.Grey && r.XYZ.Y > 0).ToList();
+            var greys = active.Where(r => r.P.Grey && r.XYZ.Y >= 0 && r.Quality != ReadingQuality.Unstable).ToList();
             if (greys.Count >= 2) {
                 double minY = greys.Min(r => r.XYZ.Y), maxY = greys.Max(r => r.XYZ.Y);
                 kpiDynBlack.Text = minY.ToString("F4", inv);
@@ -2120,6 +2207,7 @@ namespace D65Cal {
         // Visual regression preview generator for Test.exe --render
         internal void RenderPreviews(string outDir) {
             Directory.CreateDirectory(outDir);
+            if (drawer != null && drawer.TbTvIp != null) drawer.TbTvIp.Text = "192.168.1.100"; // Never embed local LAN IP in screenshots!
             // Populate realistic Pre-Cal, Grayscale 21pt, ColorChecker 24 & sample 20pt Q90T grid
             foreach (var p in Patterns.Series(setup, 11)) {
                 var r = new Reading(setup, p, new[] { sim.Read(p, CancellationToken.None), sim.Read(p, CancellationToken.None) }, "Prima");
