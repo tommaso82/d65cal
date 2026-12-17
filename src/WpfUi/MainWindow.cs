@@ -1473,16 +1473,38 @@ namespace D65Cal {
             SetBusy(true, "Creazione Backup Completo Verificato (SHA-256)…");
             pbQ90.IsIndeterminate = true;
             try {
-                string dir = Local.Folder(@"sessioni\TV-BACKUP-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture));
-                string path = Path.Combine(dir, "tv-backup-full.json");
-                var b = await Task.Run(() => tvClient.SaveBackup(path, ct, m => Dispatcher.BeginInvoke(new Action(() => txtQ90Progress.Text = m))));
+                string path = "";
+                var b = await Task.Run(() => {
+                    string liveCtx = tvClient.ReadActiveContext(ct);
+                    string[] p = (liveCtx ?? "").Split('|');
+                    string inp = p.Length >= 1 ? p[0] : "UnknownInput";
+                    string mod = p.Length >= 2 ? p[1] : "UnknownMode";
+                    string gm = p.Length >= 3 ? p[2] : "";
+                    string sig = SamsungClient.ClassifySignalMode(gm);
+                    string ctxDir = SamsungClient.BuildContextBackupFolder(sig, inp, mod);
+                    path = Path.Combine(ctxDir, "tv-backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".json");
+                    var saved = tvClient.SaveBackup(path, ct, m => Dispatcher.BeginInvoke(new Action(() => txtQ90Progress.Text = m)));
+                    try { tvClient.PersistVerifiedBackup(saved, Path.Combine(ctxDir, "latest.json")); } catch { }
+                    return saved;
+                });
                 lastTvBackupPath = path;
                 if (tvClient.LastSnapshot != null) ApplyTvSnapshot(tvClient.LastSnapshot);
-                string summary = string.Format("Backup completo verificato: {0} parametri base + {1} punti WB 20pt ({2} valori) + {3} assi CMS · SHA-256 {4}…",
-                    b.Values.Count, b.Wb20Grid.Count, b.Wb20Grid.Count * 3, b.CmsGrid.Count, b.Digest.Substring(0, 12));
+                int unrCnt = b.Unreadable != null ? b.Unreadable.Count : 0;
+                int nrCnt = b.NonRestorable != null ? b.NonRestorable.Count : 0;
+                string summary = string.Format(
+                    "Backup v{0} ({1} · {2}) verificato: {3} parametri + {4} WB 20pt ({5} val.) + {6} CMS · Non leggibili: {7} · Sola lettura: {8} · SHA-256 {9}…",
+                    b.SchemaVersion, b.SignalMode ?? "?", b.Context ?? "?",
+                    b.Values.Count, b.Wb20Grid.Count, b.Wb20Grid.Count * 3, b.CmsGrid.Count,
+                    unrCnt, nrCnt, b.Digest.Substring(0, 12));
                 AddLog(summary + " → " + path);
+                if (unrCnt > 0) AddLog("Non leggibili: " + string.Join(", ", b.Unreadable.Keys.OrderBy(k => k)));
+                if (nrCnt > 0) AddLog("Non ripristinabili (sola lettura): " + string.Join(", ", b.NonRestorable.Keys.OrderBy(k => k)));
                 txtQ90Progress.Text = summary;
-                MessageBox.Show(this, summary + "\n\nFile: " + path, "Backup Completo Verificato", MessageBoxButton.OK, MessageBoxImage.Information);
+                string extraMsg = "";
+                if (!b.IsComplete) extraMsg += "\n\n⚠ Nota: in modalità Sola Lettura le griglie inattive (WB20=Off o CMS≠Custom) non vengono attivate; per includerle sblocca prima la scrittura (o avvia AutoCal, che le acquisisce in automatico con la sequenza sicura a 6 passi).";
+                if (unrCnt > 0) extraMsg += "\n\nNon leggibili (" + unrCnt + "): " + string.Join(", ", b.Unreadable.Keys.OrderBy(k => k));
+                if (nrCnt > 0) extraMsg += "\nSola lettura / non ripristinabili (" + nrCnt + "): " + string.Join(", ", b.NonRestorable.Keys.OrderBy(k => k));
+                MessageBox.Show(this, summary + extraMsg + "\n\nFile: " + path, "Backup Completo Verificato", MessageBoxButton.OK, MessageBoxImage.Information);
             } catch (Exception ex) {
                 if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Backup TV");
             } finally {
@@ -1529,10 +1551,11 @@ namespace D65Cal {
         }
 
         void TvRestoreFromFileAsync() {
+            string bkpRoot = Local.PathOf(@"sessioni\tv-backups");
             var dlg = new OpenFileDialog {
-                InitialDirectory = Local.Folder("sessioni"),
+                InitialDirectory = Directory.Exists(bkpRoot) ? bkpRoot : Local.Folder("sessioni"),
                 Filter = "Backup TV JSON (*.json)|*.json",
-                Title = "Seleziona file tv-backup-full.json da ripristinare"
+                Title = "Seleziona file backup TV JSON da ripristinare"
             };
             if (dlg.ShowDialog(this) == true) ExecuteRestoreAsync(dlg.FileName);
         }
@@ -1555,10 +1578,12 @@ namespace D65Cal {
             pbQ90.IsIndeterminate = true;
             try {
                 int count = await Task.Run(() => tvClient.RestoreBackup(path, ct, AddLog, m => Dispatcher.BeginInvoke(new Action(() => txtQ90Progress.Text = m))));
-                var snap = await Task.Run(() => tvClient.CaptureFullWithGrids(false, ct, null));
+                var cert = tvClient.LastRestoreVerification;
+                var snap = await Task.Run(() => tvClient.CaptureFullWithGrids(true, ct, null));
                 ApplyTvSnapshot(snap);
-                AddLog("Ripristino integrale completato (" + count + " controlli riscritti e verificati).");
-                MessageBox.Show(this, "Ripristino completato: " + count + " valori riportati allo stato originale e verificati.", "Ripristino Riuscito", MessageBoxButton.OK, MessageBoxImage.Information);
+                string certMsg = cert != null ? ("\n" + cert.Summary) : "";
+                AddLog("Ripristino integrale completato (" + count + " controlli riscritti)." + (cert != null ? " " + cert.Summary : ""));
+                MessageBox.Show(this, "Ripristino completato: " + count + " valori riportati allo stato originale." + certMsg, "Ripristino Certificato", MessageBoxButton.OK, MessageBoxImage.Information);
             } catch (Exception ex) {
                 MessageBox.Show(this, ex.GetBaseException().Message, "Ripristino Fallito");
             } finally {
@@ -1577,8 +1602,10 @@ namespace D65Cal {
         void ApplyTvSnapshot(SamsungSnapshot snap) {
             if (!string.IsNullOrEmpty(snap.InputSource)) setup.Input = snap.InputSource;
             if (!string.IsNullOrEmpty(snap.PictureMode)) setup.Mode = snap.PictureMode;
-            string hdr = string.Format("✓ Q90T ({0}) · {1} · {2} · {3} parametri · WB20: {4}/20 · CMS: {5}/6",
-                tvClient.Ip, snap.InputSource ?? "?", snap.PictureMode ?? "?", snap.Values.Count, snap.Wb20Grid.Count, snap.CmsGrid.Count);
+            string hdr = string.Format("✓ {0} ({1}) · {2} · {3} · {4} · {5} param. (non legg.: {6}) · WB20: {7}/20 · CMS: {8}/6",
+                !string.IsNullOrEmpty(snap.Device != null ? snap.Device.DeviceModel : "") ? snap.Device.DeviceModel : "Q90T",
+                tvClient.Ip, snap.SignalMode ?? "?", snap.InputSource ?? "?", snap.PictureMode ?? "?",
+                snap.Values.Count, snap.Missing.Count, snap.Wb20Grid.Count, snap.CmsGrid.Count);
             drawer.TxtTvStatus.Text = hdr;
             drawer.TxtTvStatus.Foreground = StudioTheme.Good;
             txtQ90Status.Text = hdr;

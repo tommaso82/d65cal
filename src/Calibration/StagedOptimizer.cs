@@ -603,7 +603,7 @@ namespace D65Cal {
             ClearAnchorCache(); // Never reuse pre-DDC cached readings during AutoCal!
 
             string expectedContext = tv.IsRealHardware ? tv.Context : C.Context;
-            var tx = new Transaction(tv, expectedContext, file, Log);
+            var tx = new Transaction(tv, expectedContext, file, Log, opts);
             if (!C.Hdr && C.RelativeSdr) {
                 EmitProgress("Ancoraggio SDR", "Misura bianco 100% e nero 0% reali (Relative Y)", 0, 5, 0);
                 AnchorSdr(true, true); // AutoCal always uses strict multi-sample anchor

@@ -29,16 +29,20 @@ namespace D65Cal {
         readonly string context;
         readonly Action<string> log;
         public readonly int[] Original;
+        public bool LastRestoreCertified { get; private set; }
         int[] last;
 
-        public Transaction(IControls t, string expected, string file, Action<string> logger) {
+        public Transaction(IControls t, string expected, string file, Action<string> logger, CalibrationOptions opts = null) {
             tv = t;
             context = expected;
             log = logger;
+            string journalPath = "";
             if (!string.IsNullOrEmpty(file)) {
                 string dir = Path.GetDirectoryName(file);
-                if (!string.IsNullOrEmpty(dir)) tv.SetJournalPath(Path.Combine(dir, "tv-journal.json"));
+                if (!string.IsNullOrEmpty(dir)) journalPath = Path.Combine(dir, "tv-journal.json");
             }
+            // Execute full 6-step crash-safe pre-calibration capture, context backup, and fail-closed original validation BEFORE any write!
+            tv.PrepareForCalibration(opts, journalPath, log);
             Check();
             var v = tv.Snapshot();
             var b = new Backup {
@@ -84,6 +88,7 @@ namespace D65Cal {
         }
 
         public void Restore(int[] values) {
+            LastRestoreCertified = false;
             if (values == null || values.Length != last.Length ||
                 values.Where((v, i) => v < tv.MinBound(i) || v > tv.MaxBound(i)).Any()) {
                 throw new InvalidDataException("Backup incompatibile con i controlli attivi");
@@ -92,21 +97,24 @@ namespace D65Cal {
                 Check();
                 for (int i = 0; i < values.Length; i++) Set(i, values[i]);
                 Check();
+                LastRestoreCertified = true;
                 return;
             }
-            // Real hardware: delegate to RestoreState which uses a fresh independent cancellation token
-            // (so ESC/cancel during AutoCal never aborts rollback!) and restores colorSpace/WB20PointMode/selectors too.
+            // Real hardware: delegate to RestoreState which uses an independent timeout token,
+            // read-before-retry on transient network errors, and integral before/after certification!
             tv.RestoreState(values, log);
             last = (int[])tv.Snapshot().Clone();
+            LastRestoreCertified = true;
         }
 
         // Safe restore for catch blocks: uses hardware-safe fresh token and logs errors without masking root exception.
         public void TryRestoreSafe(int[] values) {
             try {
                 Restore(values);
-                if (log != null) log("Ripristino automatico dello stato TV originale completato e verificato.");
+                if (log != null) log("Ripristino automatico dello stato TV originale completato e CERTIFICATO (0 divergenze).");
             } catch (Exception ex) {
-                if (log != null) log("ATTENZIONE · ripristino automatico fallito: " + ex.Message);
+                LastRestoreCertified = false;
+                if (log != null) log("ATTENZIONE · ripristino automatico NON certificato / fallito: " + ex.Message);
             }
         }
     }

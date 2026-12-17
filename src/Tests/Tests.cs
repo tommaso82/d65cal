@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -325,8 +326,10 @@ namespace D65Cal {
             Assert(cmsStore["Red"][0] == 52 && cmsStore["Yellow"][2] == 46, "Ripristino integrale CMS 6 assi");
             Assert(Convert.ToString(store["WB20P.Interval"]) == "5%" && Convert.ToString(store["colorSpace.Color"]) == "Red", "Cursori ripristinati dopo Restore");
 
-            // SamsungTvControls real-hardware adapter: loads all real WB2, Gamma, 18 CMS and 60 WB20 values from TV
+            // SamsungTvControls real-hardware adapter: blocks any write before verified backup, then loads all real WB2, Gamma, 18 CMS and 60 WB20 values
             var tvCtrl = new SamsungTvControls(client, new Setup { Multipoint = true }, CancellationToken.None);
+            Throws<InvalidOperationException>(() => tvCtrl.Change(26, 42)); // Invariant: zero writes before verified pre-cal backup!
+            tvCtrl.PrepareForCalibration(null, Path.Combine(Path.GetDirectoryName(bkpPath), "tvctrl-journal.json"), null);
             int[] tvSnap = tvCtrl.Snapshot();
             Assert(tvSnap.Length == 86, "SamsungTvControls 86 canali in modalità 20pt");
             Assert(tvSnap[0] == 10 && tvSnap[3] == 11 && tvSnap[6] == 0 && tvSnap[7] == 0, "SamsungTvControls init WB2/Gamma/Ombre");
@@ -1588,6 +1591,498 @@ namespace D65Cal {
             }
         }
 
+        // Reusable stateful strict mock Samsung Q90T with fine-grained fault injection for pre-AutoCal safety testing.
+        sealed class FaultableMockQ90T {
+            public readonly Fields Store;
+            public readonly Dictionary<string, int[]> Wb20 = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
+            public readonly Dictionary<string, int[]> Cms = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
+            public string DeviceId = "UUID-Q90T-001";
+            public string DeviceModel = "QE65Q90TATXZT";
+            public string FirmwareVersion = "T-NKMDEUC-2505.1";
+            public int WriteCount;
+            public int ReadCount;
+            public Func<string, Fields, bool, Fields> OnBeforeCall;  // (method, params, isWrite) -> optional custom return or throw
+            public Action<string, Fields, bool> OnAfterApply;        // (method, params, isWrite) -> optional post-apply throw or silent drift!
+
+            public FaultableMockQ90T() {
+                for (int step = 5; step <= 100; step += 5) {
+                    Wb20[step + "%"] = step == 10 ? new[] { 4, -2, 1 } : new[] { 0, 0, 0 };
+                }
+                Cms["Red"] = new[] { 35, 52, 47 };
+                Cms["Green"] = new[] { 50, 50, 50 };
+                Cms["Blue"] = new[] { 50, 50, 50 };
+                Cms["Cyan"] = new[] { 48, 51, 50 };
+                Cms["Magenta"] = new[] { 52, 49, 50 };
+                Cms["Yellow"] = new[] { 50, 51, 46 };
+                Store = new Fields {
+                    { "inputSource", "HDMI1" }, { "pictureMode", "Movie" }, { "pictureSize", "16:9" },
+                    { "brightness", 0 }, { "contrast", 45 }, { "sharpness", 0 }, { "color", 25 }, { "tint", 0 },
+                    { "backlight", 13 }, { "localDimming", "Standard" }, { "contrastEnhancer", "Off" },
+                    { "colorTone", "Warm2" }, { "gammaMode", "BT.1886" }, { "gamma.BT1886", 0 },
+                    { "R-Gain", 10 }, { "G-Gain", 0 }, { "B-Gain", -2 },
+                    { "R-Offset", 1 }, { "G-Offset", 0 }, { "B-Offset", -1 },
+                    { "WB20PointMode", "Off" }, { "WB20P.Interval", "5%" },
+                    { "RGBOnlyMode", "Off" }, { "colorSpace", "Auto" }, { "colorSpace.Color", "Red" },
+                    { "digitalCleanView", "Off" }, { "filmMode", "Off" }, { "autoMotionPlus", "Off" },
+                    { "HDRToneMapping", "Static" }, { "peakBrightness", "High" }
+                };
+            }
+
+            public Fields Handle(string method, Fields packet) {
+                var p = packet.ContainsKey("params") ? packet["params"] as Fields : new Fields();
+                bool isWrite = p != null && p.Count > 1;
+                if (OnBeforeCall != null) {
+                    var custom = OnBeforeCall(method, p, isWrite);
+                    if (custom != null) return custom;
+                }
+                if (isWrite) WriteCount++; else ReadCount++;
+
+                bool wb20On = Store.ContainsKey("WB20PointMode") && string.Equals(Convert.ToString(Store["WB20PointMode"]), "On", StringComparison.OrdinalIgnoreCase);
+                bool cmsCustom = Store.ContainsKey("colorSpace") && string.Equals(Convert.ToString(Store["colorSpace"]), "Custom", StringComparison.OrdinalIgnoreCase);
+                if (method.StartsWith("WB20P.", StringComparison.OrdinalIgnoreCase) && !wb20On) {
+                    throw new UnsupportedRead(method, -32001);
+                }
+                if (method.StartsWith("colorSpace.", StringComparison.OrdinalIgnoreCase) && !cmsCustom) {
+                    throw new UnsupportedRead(method, -32002);
+                }
+
+                string curInt = Store.ContainsKey("WB20P.Interval") ? Convert.ToString(Store["WB20P.Interval"]) : "5%";
+                string curAx = Store.ContainsKey("colorSpace.Color") ? Convert.ToString(Store["colorSpace.Color"]) : "Red";
+                if (isWrite) {
+                    foreach (var kv in p) {
+                        if (kv.Key == "AccessToken") continue;
+                        if (kv.Key == "WB20P.Red") Wb20[curInt][0] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "WB20P.Green") Wb20[curInt][1] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "WB20P.Blue") Wb20[curInt][2] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "colorSpace.Red") Cms[curAx][0] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "colorSpace.Green") Cms[curAx][1] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "colorSpace.Blue") Cms[curAx][2] = Convert.ToInt32(kv.Value);
+                        else Store[kv.Key] = kv.Value;
+                    }
+                    if (OnAfterApply != null) OnAfterApply(method, p, true);
+                    return new Fields { { "status", "ok" } };
+                }
+
+                Fields res;
+                if (method == "getDeviceInformation") {
+                    res = new Fields { { "deviceId", DeviceId }, { "modelName", DeviceModel }, { "firmwareVersion", FirmwareVersion } };
+                } else if (method == "getTVStates") {
+                    res = new Fields { { "inputSource", Store["inputSource"] }, { "pictureMode", Store["pictureMode"] }, { "pictureSize", Store["pictureSize"] } };
+                } else if (method == "getVideoStates") {
+                    res = new Fields();
+                    foreach (string k in new[] { "brightness", "contrast", "sharpness", "color", "tint" }) {
+                        if (Store.ContainsKey(k)) res[k] = Store[k];
+                    }
+                } else if (method == "WB2PointControl") {
+                    res = new Fields();
+                    foreach (string k in new[] { "R-Gain", "G-Gain", "B-Gain", "R-Offset", "G-Offset", "B-Offset" }) {
+                        if (Store.ContainsKey(k)) res[k] = Store[k];
+                    }
+                } else if (method == "WB20P.RedControl") res = new Fields { { "WB20P.Red", Wb20[curInt][0] } };
+                else if (method == "WB20P.GreenControl") res = new Fields { { "WB20P.Green", Wb20[curInt][1] } };
+                else if (method == "WB20P.BlueControl") res = new Fields { { "WB20P.Blue", Wb20[curInt][2] } };
+                else if (method == "colorSpace.RedControl") res = new Fields { { "colorSpace.Red", Cms[curAx][0] } };
+                else if (method == "colorSpace.GreenControl") res = new Fields { { "colorSpace.Green", Cms[curAx][1] } };
+                else if (method == "colorSpace.BlueControl") res = new Fields { { "colorSpace.Blue", Cms[curAx][2] } };
+                else {
+                    string key = method.EndsWith("Control") ? method.Substring(0, method.Length - 7) : method;
+                    if (!Store.ContainsKey(key)) throw new UnsupportedRead(method, -32601);
+                    res = new Fields { { key, Store[key] } };
+                }
+                if (OnAfterApply != null) OnAfterApply(method, p, false);
+                return res;
+            }
+        }
+
+        static void RealTvSafetyHardeningTests() {
+            const string tok = "q90t_safety_token";
+
+            // 0A) Transient error classification (strict: never treats generic IOException as transient!)
+            Assert(SamsungClient.IsTransientNetworkError(new SocketException((int)SocketError.ConnectionReset)), "SocketException ConnectionReset è transitorio");
+            Assert(SamsungClient.IsTransientNetworkError(new SocketException((int)SocketError.TimedOut)), "SocketException TimedOut è transitorio");
+            Assert(SamsungClient.IsTransientNetworkError(new TimeoutException("timeout")), "TimeoutException è transitorio");
+            Assert(SamsungClient.IsTransientNetworkError(new IOException("wrapped", new SocketException((int)SocketError.NetworkReset))), "IOException con SocketException interna è transitorio");
+            Assert(!SamsungClient.IsTransientNetworkError(new IOException("Contesto TV cambiato")), "IOException generica NON è transitoria");
+            Assert(!SamsungClient.IsTransientNetworkError(new IOException("Spazio su disco esaurito")), "IOException disco NON è transitoria");
+            Assert(!SamsungClient.IsTransientNetworkError(new InvalidOperationException("blocco")), "InvalidOperationException NON è transitoria");
+            Assert(!SamsungClient.IsTransientNetworkError(new UnauthorizedAccessException("401")), "UnauthorizedAccessException NON è transitoria");
+            Assert(!SamsungClient.IsTransientNetworkError(new UnsupportedRead("foo", -32601)), "UnsupportedRead NON è transitoria");
+
+            // 0B) SDR / HDR10 / HLG distinction + HLG AutoCal explicit hard-block + context-separated folders
+            Assert(SamsungClient.ClassifySignalMode("BT.1886") == "SDR" &&
+                   SamsungClient.ClassifySignalMode("ST.2084") == "HDR10" &&
+                   SamsungClient.ClassifySignalMode("HLG") == "HLG",
+                   "Classificazione distinta SDR / HDR10 / HLG");
+            var hlgMock = new FaultableMockQ90T();
+            hlgMock.Store["gammaMode"] = "HLG";
+            hlgMock.Store["gamma.HLG"] = 0;
+            var hlgTv = new SamsungClient(hlgMock.Handle, tok);
+            hlgTv.SetWriteUnlocked(true);
+            Throws<InvalidOperationException>(() => new SamsungTvControls(hlgTv, new Setup { Hdr = true }, CancellationToken.None));
+            Throws<InvalidOperationException>(() => new SamsungTvControls(hlgTv, new Setup { Hdr = false }, CancellationToken.None));
+            // SDR vs HDR10 mismatch also hard-blocks!
+            var hdrMock = new FaultableMockQ90T();
+            hdrMock.Store["gammaMode"] = "ST.2084";
+            hdrMock.Store["gamma.ST2084"] = 0;
+            var hdrTv = new SamsungClient(hdrMock.Handle, tok);
+            hdrTv.SetWriteUnlocked(true);
+            Throws<InvalidOperationException>(() => new SamsungTvControls(hdrTv, new Setup { Hdr = false }, CancellationToken.None));
+            // Context-separated archive folders for SDR / HDR10 / HLG / Input / PictureMode
+            string fSdr = SamsungClient.BuildContextBackupFolder("SDR", "HDMI1", "Movie");
+            string fHdr = SamsungClient.BuildContextBackupFolder("HDR10", "HDMI1", "Movie");
+            string fHlg = SamsungClient.BuildContextBackupFolder("HLG", "HDMI1", "Movie");
+            string fIn2 = SamsungClient.BuildContextBackupFolder("SDR", "HDMI2", "Filmmaker");
+            Assert(fSdr != fHdr && fHdr != fHlg && fSdr != fIn2 && fHlg.Contains("HLG"),
+                   "Cartelle backup separate per segnale (SDR/HDR10/HLG), ingresso e modalità");
+
+            // 0C) SchemaVersion=2 SHA-256 tamper protection + V1 legacy backward compatibility + Unreadable/NonRestorable disclosure
+            var mSchema = new FaultableMockQ90T();
+            var tvRo = new SamsungClient(mSchema.Handle, tok); // Read-only (WriteUnlocked=false)
+            string roPath = Path.Combine(Local.Folder(@"verifiche\schema-" + Guid.NewGuid().ToString("N").Substring(0, 6)), "ro-backup.json");
+            var roBkp = tvRo.SaveBackup(roPath, CancellationToken.None);
+            Assert(mSchema.WriteCount == 0 && roBkp.SchemaVersion == 2 && !roBkp.IsComplete &&
+                   roBkp.DeviceId == "UUID-Q90T-001" && roBkp.DeviceModel == "QE65Q90TATXZT" &&
+                   roBkp.FirmwareVersion == "T-NKMDEUC-2505.1" && roBkp.SignalMode == "SDR" &&
+                   roBkp.Unreadable.ContainsKey("WB20Grid") && roBkp.Unreadable.ContainsKey("CmsGrid") &&
+                   roBkp.NonRestorable.ContainsKey("HDRToneMapping") && roBkp.NonRestorable.ContainsKey("inputSource"),
+                   "Backup v2 sola lettura: 0 scritture, identità TV, Unreadable e NonRestorable espliciti");
+            // Tampering DeviceId in V2 JSON MUST break SHA-256!
+            string tamperedPath = roPath + ".tampered.json";
+            Local.VerifiedOverwrite(tamperedPath, File.ReadAllText(roPath).Replace("UUID-Q90T-001", "UUID-OTHER-TV"));
+            Throws<InvalidDataException>(() => tvRo.LoadBackup(tamperedPath));
+            // Legacy V1 backup (SchemaVersion=0) still loads cleanly!
+            var v1Vals = new Dictionary<string, string>(StringComparer.Ordinal) { { "R-Gain", "10" }, { "backlight", "13" } };
+            var v1Rec = new TvBackupRecord {
+                SchemaVersion = 0,
+                Timestamp = "2026-01-01T00:00:00Z",
+                Ip = "192.168.1.100",
+                Context = "HDMI1|Movie|BT.1886",
+                Values = v1Vals,
+                Wb20Grid = new Dictionary<string, int[]>(),
+                CmsGrid = new Dictionary<string, int[]>(),
+                Digest = TvBackupRecord.ComputeDigest("HDMI1|Movie|BT.1886", v1Vals)
+            };
+            string v1Path = roPath + ".v1.json";
+            Local.VerifiedOverwrite(v1Path, new JavaScriptSerializer().Serialize(v1Rec));
+            var loadedV1 = tvRo.LoadBackup(v1Path);
+            Assert(loadedV1.SchemaVersion == 0 && loadedV1.Values["R-Gain"] == "10", "Retrocompatibilità caricamento backup legacy SchemaVersion V1");
+
+            // 1) Network drop BEFORE TV applies write -> rollback + integral certification PASS
+            {
+                var m = new FaultableMockQ90T();
+                var tv = new SamsungClient(m.Handle, tok); tv.SetWriteUnlocked(true);
+                var cfg = new Setup { Hdr = false, Multipoint = true };
+                using (var rep = new Report(cfg, "S1 DropBeforeWrite")) {
+                    var ctrl = new SamsungTvControls(tv, cfg, CancellationToken.None);
+                    var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                    Assert(File.Exists(ctrl.ContextBackupPath) && ctrl.VerifiedPreCalBackup.IsComplete, "S1 Backup integrale di contesto creato e verificato");
+                    bool armDrop = true;
+                    m.OnBeforeCall = (meth, p, isW) => {
+                        if (armDrop && isW && meth == "WB2PointControl") { armDrop = false; throw new SocketException((int)SocketError.ConnectionReset); }
+                        return null;
+                    };
+                    Throws<SocketException>(() => tx.Set(0, 21));
+                    Assert(Convert.ToInt32(m.Store["R-Gain"]) == 10, "S1 TV non modificato su drop pre-scrittura");
+                    tx.Restore(tx.Original);
+                    Assert(tx.LastRestoreCertified && tv.LastRestoreVerification.Certified && tv.LastRestoreVerification.Mismatches.Count == 0,
+                           "S1 Certificazione integrale ripristino OK dopo drop pre-write");
+                    rep.Complete("OK");
+                }
+            }
+
+            // 2) Network drop AFTER TV applied write, BEFORE HTTP response returns -> rollback restores + certifies
+            {
+                var m = new FaultableMockQ90T();
+                var tv = new SamsungClient(m.Handle, tok); tv.SetWriteUnlocked(true);
+                var cfg = new Setup { Hdr = false, Multipoint = false };
+                using (var rep = new Report(cfg, "S2 DropPostWritePreResponse")) {
+                    var ctrl = new SamsungTvControls(tv, cfg, CancellationToken.None);
+                    var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                    bool armDrop = true;
+                    m.OnAfterApply = (meth, p, isW) => {
+                        if (armDrop && isW && meth == "WB2PointControl") { armDrop = false; throw new SocketException((int)SocketError.ConnectionAborted); }
+                    };
+                    Throws<SocketException>(() => tx.Set(0, 22));
+                    Assert(Convert.ToInt32(m.Store["R-Gain"]) == 22, "S2 TV ha applicato R-Gain=22 prima del drop risposta");
+                    tx.Restore(tx.Original);
+                    Assert(Convert.ToInt32(m.Store["R-Gain"]) == 10 && tx.LastRestoreCertified, "S2 Rollback live-read ripristina 22->10 e certifica");
+                    rep.Complete("OK");
+                }
+            }
+
+            // 3) Network drop DURING readback right after write -> rollback restores + certifies
+            {
+                var m = new FaultableMockQ90T();
+                var tv = new SamsungClient(m.Handle, tok); tv.SetWriteUnlocked(true);
+                var cfg = new Setup { Hdr = false, Multipoint = false };
+                using (var rep = new Report(cfg, "S3 DropDuringReadback")) {
+                    var ctrl = new SamsungTvControls(tv, cfg, CancellationToken.None);
+                    var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                    bool wroteRg = false; bool armDrop = true;
+                    m.OnAfterApply = (meth, p, isW) => { if (isW && meth == "WB2PointControl") wroteRg = true; };
+                    m.OnBeforeCall = (meth, p, isW) => {
+                        if (armDrop && wroteRg && !isW && meth == "WB2PointControl") { armDrop = false; throw new TimeoutException("Readback timeout"); }
+                        return null;
+                    };
+                    Throws<TimeoutException>(() => tx.Set(0, 25));
+                    Assert(Convert.ToInt32(m.Store["R-Gain"]) == 25, "S3 R-Gain=25 applicato prima del drop readback");
+                    tx.Restore(tx.Original);
+                    Assert(Convert.ToInt32(m.Store["R-Gain"]) == 10 && tx.LastRestoreCertified, "S3 Rollback ripristina 25->10 e certifica");
+                    rep.Complete("OK");
+                }
+            }
+
+            // 4) Network drop MID-mode-switch (PrepareStage switched colorSpace=Custom then dropped) -> rollback restores colorSpace=Auto
+            {
+                var m = new FaultableMockQ90T();
+                var tv = new SamsungClient(m.Handle, tok); tv.SetWriteUnlocked(true);
+                var cfg = new Setup { Hdr = false, Multipoint = false };
+                using (var rep = new Report(cfg, "S4 DropMidModeSwitch")) {
+                    var ctrl = new SamsungTvControls(tv, cfg, CancellationToken.None);
+                    var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                    bool armDrop = true;
+                    m.OnBeforeCall = (meth, p, isW) => {
+                        if (armDrop && meth == "colorSpace.ColorControl" && isW && p.ContainsKey("colorSpace.Color") && Convert.ToString(p["colorSpace.Color"]) == "Green") {
+                            armDrop = false;
+                            throw new SocketException((int)SocketError.ConnectionReset);
+                        }
+                        return null;
+                    };
+                    Throws<SocketException>(() => tx.PrepareStage(false, true));
+                    Assert(Convert.ToString(m.Store["colorSpace"]) == "Custom", "S4 colorSpace rimasto Custom dopo drop mid-stage");
+                    tx.Restore(tx.Original);
+                    Assert(Convert.ToString(m.Store["colorSpace"]) == "Auto" && tx.LastRestoreCertified, "S4 Rollback riporta colorSpace->Auto e certifica");
+                    rep.Complete("OK");
+                }
+            }
+
+            // 5) Transient network drop DURING rollback (post-write drop): retry re-reads FIRST and sends 0 duplicate writes!
+            {
+                var m = new FaultableMockQ90T();
+                var tv = new SamsungClient(m.Handle, tok); tv.SetWriteUnlocked(true);
+                var cfg = new Setup { Hdr = false, Multipoint = false };
+                using (var rep = new Report(cfg, "S5 TransientDropDuringRollback")) {
+                    var ctrl = new SamsungTvControls(tv, cfg, CancellationToken.None);
+                    var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                    tx.Set(0, 18);
+                    int wbRestoreWrites = 0;
+                    bool dropOnce = true;
+                    m.OnAfterApply = (meth, p, isW) => {
+                        if (isW && meth == "WB2PointControl") {
+                            wbRestoreWrites++;
+                            if (dropOnce) { dropOnce = false; throw new SocketException((int)SocketError.TimedOut); }
+                        }
+                    };
+                    tx.Restore(tx.Original);
+                    Assert(Convert.ToInt32(m.Store["R-Gain"]) == 10 && wbRestoreWrites == 1 && tx.LastRestoreCertified,
+                           "S5 Retry rollback rilegge prima di riscrivere: 1 sola scrittura WB2 + certificato dopo drop transitorio");
+                    rep.Complete("OK");
+                }
+            }
+
+            // 6) Permanent network outage DURING rollback -> Restore throws (never fake OK!), journal intact, later recovery certified!
+            {
+                var m = new FaultableMockQ90T();
+                var tv = new SamsungClient(m.Handle, tok); tv.SetWriteUnlocked(true);
+                var cfg = new Setup { Hdr = false, Multipoint = false };
+                string savedJournal;
+                using (var rep = new Report(cfg, "S6 PermanentDropDuringRollback")) {
+                    var ctrl = new SamsungTvControls(tv, cfg, CancellationToken.None);
+                    var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                    savedJournal = rep.FileName("tv-journal.json");
+                    tx.Set(0, 24);
+                    m.OnBeforeCall = (meth, p, isW) => { throw new SocketException((int)SocketError.HostUnreachable); };
+                    Throws<SocketException>(() => tx.Restore(tx.Original));
+                    Assert(!tx.LastRestoreCertified, "S6 Rollback con rete assente NON dichiara mai ripristino certificato");
+                    rep.Complete("Errore rete");
+                }
+                // Network returns -> fresh client recovers integrally from persistent SHA-256 journal!
+                m.OnBeforeCall = null;
+                var freshTv = new SamsungClient(m.Handle, tok); freshTv.SetWriteUnlocked(true);
+                int recCnt = freshTv.RestoreBackup(savedJournal, CancellationToken.None, null);
+                Assert(recCnt >= 1 && Convert.ToInt32(m.Store["R-Gain"]) == 10 && freshTv.LastRestoreVerification.Certified,
+                       "S6 Ripristino da journal dopo ritorno rete certificato 100%");
+            }
+
+            // 7) Crash DURING inactive grid acquisition (Step 2-3): Step 1 pre-probe backup on disk recovers toggles cleanly!
+            {
+                var m = new FaultableMockQ90T();
+                var tv = new SamsungClient(m.Handle, tok); tv.SetWriteUnlocked(true);
+                string crashPreProbe = Path.Combine(Local.Folder(@"verifiche\preprobe-" + Guid.NewGuid().ToString("N").Substring(0, 6)), "pre-probe.json");
+                bool crashOnce = true;
+                m.OnBeforeCall = (meth, p, isW) => {
+                    // Simulate total power/process crash mid-WB20 acquisition (blocks both read and finally-restore!)
+                    if (meth == "WB20P.IntervalControl" && isW && p.ContainsKey("WB20P.Interval") && Convert.ToString(p["WB20P.Interval"]) == "35%") {
+                        crashOnce = false;
+                        m.OnBeforeCall = (m2, p2, w2) => { throw new SocketException((int)SocketError.ConnectionReset); };
+                        throw new SocketException((int)SocketError.ConnectionReset);
+                    }
+                    return null;
+                };
+                Throws<SocketException>(() => tv.CaptureFullWithGrids(true, true, crashPreProbe, CancellationToken.None, null));
+                Assert(!crashOnce && File.Exists(crashPreProbe) && Convert.ToString(m.Store["WB20PointMode"]) == "On",
+                       "S7 Crash durante lettura griglia inattiva lascia pre-probe SHA-256 su disco con WB20 rimasto On");
+                var loadedPre = tv.LoadBackup(crashPreProbe);
+                Assert(loadedPre.SchemaVersion == 2 && !loadedPre.IsComplete && loadedPre.BackupStage == "pre-grid-probe" && loadedPre.Values["WB20PointMode"] == "Off",
+                       "S7 pre-probe contiene stato iniziale WB20PointMode=Off sigillato SHA-256");
+                // Recover after crash with fresh client!
+                m.OnBeforeCall = null;
+                var recTv = new SamsungClient(m.Handle, tok); recTv.SetWriteUnlocked(true);
+                recTv.RestoreBackup(crashPreProbe, CancellationToken.None, null);
+                Assert(Convert.ToString(m.Store["WB20PointMode"]) == "Off" && recTv.LastRestoreVerification.Certified,
+                       "S7 Ripristino post-crash da pre-probe riporta WB20PointMode=Off e certifica");
+            }
+
+            // 8) Disk full / I/O error during backup -> absolute block with ZERO write RPCs sent to TV!
+            {
+                var m = new FaultableMockQ90T();
+                var tv = new SamsungClient(m.Handle, tok); tv.SetWriteUnlocked(true);
+                var cfg = new Setup { Hdr = false, Multipoint = true };
+                string lockDir = Local.Folder(@"verifiche\diskerr-" + Guid.NewGuid().ToString("N").Substring(0, 6));
+                string lockJournal = Path.Combine(lockDir, "tv-journal.json");
+                using (var fs = new FileStream(lockJournal, FileMode.Create, FileAccess.ReadWrite, FileShare.None)) {
+                    var ctrl = new SamsungTvControls(tv, cfg, CancellationToken.None);
+                    m.WriteCount = 0;
+                    Throws<IOException>(() => new Transaction(ctrl, ctrl.InitialTvContext, Path.Combine(lockDir, "backup.json"), null));
+                    Assert(m.WriteCount == 0 && Convert.ToString(m.Store["WB20PointMode"]) == "Off" && Convert.ToString(m.Store["colorSpace"]) == "Auto",
+                           "S8 Errore disco/backup blocca AutoCal con ZERO scritture inviate al TV");
+                }
+            }
+
+            // 9) Missing OR out-of-range modifiable parameter -> absolute hard-block with ZERO write RPCs!
+            {
+                // 9a: brightness missing while RunEotf=true
+                var mMiss = new FaultableMockQ90T();
+                mMiss.Store.Remove("brightness");
+                var tvMiss = new SamsungClient(mMiss.Handle, tok); tvMiss.SetWriteUnlocked(true);
+                var cfgMiss = new Setup { Hdr = false, Multipoint = false };
+                using (var rep = new Report(cfgMiss, "S9a MissingBrightness")) {
+                    var ctrl = new SamsungTvControls(tvMiss, cfgMiss, CancellationToken.None);
+                    var optsEotf = new CalibrationOptions { RunEotf = true, RunWb2 = true, RunWb20 = false, RunCms = false };
+                    mMiss.WriteCount = 0;
+                    Throws<InvalidOperationException>(() => new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log, optsEotf));
+                    Assert(mMiss.WriteCount == 0, "S9a Parametro modificabile mancante (brightness) blocca AutoCal con 0 scritture");
+                    rep.Complete("Bloccato");
+                }
+                // 9b: R-Gain out of range (99 > 50)
+                var mOor = new FaultableMockQ90T();
+                mOor.Store["R-Gain"] = 99;
+                var tvOor = new SamsungClient(mOor.Handle, tok); tvOor.SetWriteUnlocked(true);
+                using (var rep = new Report(cfgMiss, "S9b OutOfRangeRGain")) {
+                    var ctrl = new SamsungTvControls(tvOor, cfgMiss, CancellationToken.None);
+                    var optsWb = new CalibrationOptions { RunEotf = false, RunWb2 = true, RunWb20 = false, RunCms = false };
+                    mOor.WriteCount = 0;
+                    Throws<InvalidOperationException>(() => new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log, optsWb));
+                    Assert(mOor.WriteCount == 0, "S9b Parametro fuori intervallo (R-Gain=99) blocca AutoCal con 0 scritture");
+                    rep.Complete("Bloccato");
+                }
+            }
+
+            // 10) Remote-control HDMI input switch during AutoCal -> immediate abort, 0 writes on new input!
+            {
+                var m = new FaultableMockQ90T();
+                var tv = new SamsungClient(m.Handle, tok); tv.SetWriteUnlocked(true);
+                var cfg = new Setup { Hdr = false, Multipoint = false };
+                using (var rep = new Report(cfg, "S10 RemoteInputSwitch")) {
+                    var ctrl = new SamsungTvControls(tv, cfg, CancellationToken.None);
+                    var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                    m.Store["inputSource"] = "HDMI2"; // User pressed Source on TV remote!
+                    int beforeW = m.WriteCount;
+                    Throws<IOException>(() => tx.Set(0, 15));
+                    Assert(m.WriteCount == beforeW && Convert.ToInt32(m.Store["R-Gain"]) == 10,
+                           "S10 Cambio ingresso da telecomando blocca immediatamente senza scrivere su HDMI2");
+                    rep.Complete("Bloccato");
+                }
+            }
+
+            // 11) External remote parameter edit during AutoCal -> detected by live Snapshot() in Transaction.Check()!
+            {
+                var m = new FaultableMockQ90T();
+                var tv = new SamsungClient(m.Handle, tok); tv.SetWriteUnlocked(true);
+                var cfg = new Setup { Hdr = false, Multipoint = false };
+                using (var rep = new Report(cfg, "S11 ExternalEditMidCal")) {
+                    var ctrl = new SamsungTvControls(tv, cfg, CancellationToken.None);
+                    var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                    m.Store["brightness"] = 3; // External edit on Shadow Detail via TV remote!
+                    int beforeW = m.WriteCount;
+                    Throws<IOException>(() => tx.Set(0, 14));
+                    Assert(m.WriteCount == beforeW && Convert.ToInt32(m.Store["R-Gain"]) == 10,
+                           "S11 Modifica esterna parametro (brightness) rilevata da Snapshot live -> calibrazione bloccata");
+                    rep.Complete("Bloccato");
+                }
+            }
+
+            // 12) Formally valid (SHA-256 OK) but INCOMPLETE backup -> blocked for AutoCal authorization!
+            {
+                Throws<InvalidOperationException>(() => SamsungTvControls.ValidateBackupCompleteForCalibration(
+                    roBkp, new CalibrationOptions { RunEotf = true, RunWb2 = true, RunWb20 = true, RunCms = true }, false, true));
+                // Even if IsComplete=true was forced in a valid SHA-256 backup missing one CMS axis -> still blocked!
+                var partialCms = new FaultableMockQ90T();
+                var tvP = new SamsungClient(partialCms.Handle, tok); tvP.SetWriteUnlocked(true);
+                var fullSnap = tvP.CaptureFullWithGrids(true, true, null, CancellationToken.None, null);
+                fullSnap.CmsGrid.Remove("Yellow");
+                var partialRec = tvP.BuildBackupRecord(fullSnap, "complete", true);
+                Throws<InvalidOperationException>(() => SamsungTvControls.ValidateBackupCompleteForCalibration(
+                    partialRec, new CalibrationOptions { RunCms = true }, false, false));
+            }
+
+            // 13) Restore on DIFFERENT TV (DeviceId / Model / TLS Cert) OR DIFFERENT context (SDR vs HDR10/HLG, input, mode) -> BLOCKED!
+            {
+                var mOrig = new FaultableMockQ90T();
+                var tvOrig = new SamsungClient(mOrig.Handle, tok, "CERT_TV_A"); tvOrig.SetWriteUnlocked(true);
+                string bkpA = Path.Combine(Local.Folder(@"verifiche\devcheck-" + Guid.NewGuid().ToString("N").Substring(0, 6)), "tvA.json");
+                tvOrig.SaveBackup(bkpA, CancellationToken.None);
+
+                // Different DeviceId
+                var mOtherId = new FaultableMockQ90T { DeviceId = "UUID-OTHER-999" };
+                var tvOtherId = new SamsungClient(mOtherId.Handle, tok, "CERT_TV_A"); tvOtherId.SetWriteUnlocked(true);
+                mOtherId.WriteCount = 0;
+                Throws<InvalidOperationException>(() => tvOtherId.RestoreBackup(bkpA, CancellationToken.None, null));
+                Assert(mOtherId.WriteCount == 0, "S13a Ripristino bloccato su TV con DeviceId diverso (0 scritture)");
+
+                // Different TLS Certificate fingerprint
+                var mOtherCert = new FaultableMockQ90T();
+                var tvOtherCert = new SamsungClient(mOtherCert.Handle, tok, "CERT_TV_B"); tvOtherCert.SetWriteUnlocked(true);
+                mOtherCert.WriteCount = 0;
+                Throws<InvalidOperationException>(() => tvOtherCert.RestoreBackup(bkpA, CancellationToken.None, null));
+                Assert(mOtherCert.WriteCount == 0, "S13b Ripristino bloccato su TV con certificato TLS diverso");
+
+                // Different context (HLG / HDR10 / HDMI2)
+                var mDiffCtx = new FaultableMockQ90T();
+                mDiffCtx.Store["gammaMode"] = "HLG";
+                var tvDiffCtx = new SamsungClient(mDiffCtx.Handle, tok, "CERT_TV_A"); tvDiffCtx.SetWriteUnlocked(true);
+                mDiffCtx.WriteCount = 0;
+                Throws<IOException>(() => tvDiffCtx.RestoreBackup(bkpA, CancellationToken.None, null));
+                Assert(mDiffCtx.WriteCount == 0, "S13c Ripristino bloccato su segnale diverso (HLG vs SDR)");
+            }
+
+            // 14) Apparently successful restore with silent divergence detected ONLY in final integral verification!
+            {
+                var m = new FaultableMockQ90T();
+                var tv = new SamsungClient(m.Handle, tok); tv.SetWriteUnlocked(true);
+                var cfg = new Setup { Hdr = false, Multipoint = false };
+                using (var rep = new Report(cfg, "S14 SilentDriftCaughtByFinalCert")) {
+                    var ctrl = new SamsungTvControls(tv, cfg, CancellationToken.None);
+                    var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                    tx.Set(0, 16);
+                    // Right after R-Gain=10 is restored cleanly, TV firmware silently corrupts untouched B-Offset (-1 -> -9)!
+                    bool triggered = false;
+                    m.OnAfterApply = (meth, p, isW) => {
+                        if (!triggered && isW && meth == "WB2PointControl" && p.ContainsKey("R-Gain") && Convert.ToInt32(p["R-Gain"]) == 10) {
+                            triggered = true;
+                            m.Store["B-Offset"] = -9;
+                        }
+                    };
+                    Throws<IOException>(() => tx.Restore(tx.Original));
+                    Assert(!tx.LastRestoreCertified && tv.LastRestoreVerification != null && !tv.LastRestoreVerification.Certified &&
+                           tv.LastRestoreVerification.Mismatches.Any(x => x.Contains("B-Offset")),
+                           "S14 Verifica integrale finale intercetta divergenza silente su B-Offset e fallisce esplicitamente");
+                    Assert(File.Exists(rep.FileName("restore-verification.json")), "S14 restore-verification.json salvato con dettagli divergenza");
+                    rep.Complete("Divergenza rilevata");
+                }
+            }
+        }
+
         static void RenderWpfPreviews() {
             var app = new System.Windows.Application();
             var win = new MainWindow();
@@ -1712,6 +2207,7 @@ namespace D65Cal {
                 Hardening060Tests();
                 Hardening061Tests();
                 CustomSdrGammaTests();
+                RealTvSafetyHardeningTests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
                     foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {

@@ -10,6 +10,7 @@ namespace D65Cal {
         int[] Snapshot();
         void Change(int index, int value);
         void SetJournalPath(string path);
+        void PrepareForCalibration(CalibrationOptions opts, string journalPath, Action<string> log);
         void PrepareStage(bool enableWb20, bool enableCms, Action<string> log);
         void RestoreState(int[] targetValues, Action<string> log);
         int MinBound(int index);
@@ -56,7 +57,7 @@ namespace D65Cal {
         }
 
         public void SetJournalPath(string path) { }
-
+        public void PrepareForCalibration(CalibrationOptions opts, string journalPath, Action<string> log) { }
         public void PrepareStage(bool enableWb20, bool enableCms, Action<string> log) { }
 
         public void RestoreState(int[] targetValues, Action<string> log) {
