@@ -164,6 +164,12 @@ namespace D65Cal {
                     "Ancoraggio SDR fallito: Bianco 100% persistentemente instabile dopo {0} tentativi (σ={1:F3} nit, noise={2:F2} ΔE). Verifica sonda/FALD o aumenta Attesa (ms).",
                     MaxInstabilityRetries, wRead.Sigma, wRead.Noise));
             }
+            // Reject ANY non-trivial probe flag on White 100% (e.g. saturation above Ceiling or low light below Floor!)
+            if (wRead.Flag != "" && wRead.Flag != "Lettura singola") {
+                throw new InvalidDataException(string.Format(CultureInfo.InvariantCulture,
+                    "Ancoraggio SDR rifiutato su Bianco 100%: {0} ({1:F2} nit · soglie {2}–{3} nit). Abbassa Backlight o verifica Soglia alta.",
+                    wRead.Flag, wRead.XYZ.Y, C.Floor, C.Ceiling));
+            }
             if (wRead.XYZ.Y > 5.0 && !double.IsNaN(wRead.XYZ.Y) && !double.IsInfinity(wRead.XYZ.Y)) {
                 C.MeasuredWhite = wRead.XYZ.Y;
             } else {
@@ -171,6 +177,7 @@ namespace D65Cal {
             }
 
             int nB = 0;
+            double bSigma = double.NaN;
             if (includeBlack) {
                 int targetNB = C.RepeatsFor(0.0);
                 Patch blackPatch = Patterns.Gray(C, 0);
@@ -183,18 +190,35 @@ namespace D65Cal {
                         if (!double.IsNaN(bx.Y) && !double.IsInfinity(bx.Y) && bx.Y >= 0.0 && bx.Y < C.EffectiveWhite * 0.15) {
                             bSamples.Add(bx);
                         }
-                    } catch { /* Keep remaining valid black samples or configured black floor */ }
+                    } catch { /* Keep remaining valid black samples */ }
                 }
                 nB = bSamples.Count;
                 if (bSamples.Count > 0) {
                     V bAvg = bSamples.Aggregate(new V(), (a, b) => a + b) * (1.0 / bSamples.Count);
                     C.MeasuredBlack = bAvg.Y;
+                    if (bSamples.Count >= 2) {
+                        double ss = 0.0;
+                        foreach (var bx in bSamples) { double d = bx.Y - bAvg.Y; ss += d * d; }
+                        bSigma = Math.Sqrt(ss / (bSamples.Count - 1));
+                        if (bSigma > Math.Max(0.02, 0.25 * bAvg.Y) && Log != null) {
+                            Log(string.Format(CultureInfo.InvariantCulture,
+                                "ATTENZIONE · Nero 0% rumoroso (media={0:F4} nit, σ={1:F4} nit su {2} letture)", bAvg.Y, bSigma, nB));
+                        }
+                    }
+                } else {
+                    // Never silently retain a stale MeasuredBlack from a previous session if all new reads failed!
+                    C.MeasuredBlack = double.NaN;
+                    if (Log != null) {
+                        Log(string.Format(CultureInfo.InvariantCulture,
+                            "ATTENZIONE · tutte le {0} letture Nero 0% non valide: ripristino nero nominale {1:F4} nit", targetNB, C.Black));
+                    }
                 }
             }
             if (Log != null) {
+                string bSigTxt = double.IsNaN(bSigma) ? "" : (", σ=" + bSigma.ToString("F4", CultureInfo.InvariantCulture));
                 Log(string.Format(CultureInfo.InvariantCulture,
-                    "Ancoraggio SDR Relative Y · Bianco = {0:F2} nit ({1}x, σ={2:F3}) · Nero = {3:F4} nit ({4}x)",
-                    C.EffectiveWhite, nW, wRead.Sigma, C.EffectiveBlack, nB));
+                    "Ancoraggio SDR Relative Y · Bianco = {0:F2} nit ({1}x, σ={2:F3}) · Nero = {3:F4} nit ({4}x{5})",
+                    C.EffectiveWhite, nW, wRead.Sigma, C.EffectiveBlack, nB, bSigTxt));
             }
         }
 
@@ -403,6 +427,8 @@ namespace D65Cal {
                 // ── STAGE 3: 20-Point White Balance (Node-by-Node Single-Patch, BEFORE CMS!) ──
                 if (doWb20 && Trials < C.Limit) {
                     VerifySignalBetweenStages("WB 20 Punti");
+                    tx.PrepareStage(true, false);
+                    state = tv.Snapshot();
                     currentStage++;
                     int lim = opts.RunCms ? capWb20 : C.Limit;
                     double tol = C.Hdr ? 0.55 : 0.25;
@@ -437,6 +463,8 @@ namespace D65Cal {
                 // ── STAGE 4: 6-Axis CMS (75% Stimulus / 75% Saturation, Single-Patch Per Axis!) ──
                 if (opts.RunCms && Trials < C.Limit) {
                     VerifySignalBetweenStages("CMS 6 Assi");
+                    tx.PrepareStage(false, true);
+                    state = tv.Snapshot();
                     currentStage++;
                     double tol = C.Hdr ? 0.50 : 0.22;
                     for (int pass = 0; pass < 2 && Trials < C.Limit; pass++) {

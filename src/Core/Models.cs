@@ -178,7 +178,11 @@ namespace D65Cal {
         public double Ire;
         public int Master;
         public int CLL;
+        public int Fall;
         public int Color;
+        public bool IsHdr;
+        public bool IsLimited;
+        public double GammaSetting;
         public bool PrimarySweep;
         public bool Grey;
         public bool OutOfGamutClipped;
@@ -192,9 +196,13 @@ namespace D65Cal {
             Codes = codes;
             Grey = grey;
             Color = color;
+            IsHdr = cfg.Hdr;
+            IsLimited = cfg.Limited;
+            GammaSetting = cfg.Hdr ? -1.0 : cfg.Gamma;
             Area = area > 0 ? area : cfg.Area;
             Master = master > 0 ? master : cfg.Master;
             CLL = master > 0 ? master : cfg.CLL;
+            Fall = cfg.Hdr ? cfg.Fall : 0;
             V signal = codes.Map(cfg.Signal);
             Linear = signal.Map(cfg.Decode);
             Target = cfg.RGB.Apply(Linear);
@@ -403,13 +411,14 @@ namespace D65Cal {
             return s;
         }
 
-        // Physical patch identity: combines stimulus name, quantized RGB codes, window area, background code, and mastering level
-        // so Pre/Post comparisons never match patches measured under different signal/window settings.
+        // Full physical patch identity: combines stimulus name, SDR/HDR mode, Full/Limited range, transfer curve,
+        // quantized RGB codes, window area, background code, Master, MaxCLL, MaxFALL, and Grey flag.
         public static string PatchKey(Patch p) {
             if (p == null) return "";
             return string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                "{0}|{1:0},{2:0},{3:0}|a={4:0.##}|bg={5:0}|m={6}|g={7}",
-                p.Name ?? "", p.Codes.X, p.Codes.Y, p.Codes.Z, p.Area, p.Back, p.Master, p.Grey ? 1 : 0);
+                "{0}|hdr={1}|lim={2}|tf={3:0.##}|{4:0},{5:0},{6:0}|a={7:0.##}|bg={8:0}|m={9}|cll={10}|fall={11}|g={12}",
+                p.Name ?? "", p.IsHdr ? 1 : 0, p.IsLimited ? 1 : 0, p.GammaSetting,
+                p.Codes.X, p.Codes.Y, p.Codes.Z, p.Area, p.Back, p.Master, p.CLL, p.Fall, p.Grey ? 1 : 0);
         }
 
         // Strict Pre vs Post comparison on the exact intersection of physically identical patches valid in BOTH sessions.

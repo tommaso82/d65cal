@@ -2,7 +2,7 @@
 <html lang="it">
 <head>
 <meta charset="utf-8">
-<title>D65Cal 0.5.2 — Manuale Completo For Dummies</title>
+<title>D65Cal 0.5.3 — Manuale Completo For Dummies</title>
 <style>
   @page {
     size: A4;
@@ -249,7 +249,7 @@
 <section class="cover">
   <div class="cover-top">
     <div class="cover-brand">D65Cal · STUDIO DI CALIBRAZIONE DISPLAY</div>
-    <div class="cover-ver">VERSIONE 0.5.2 · GPL-3.0</div>
+    <div class="cover-ver">VERSIONE 0.5.3 · GPL-3.0</div>
   </div>
   <div class="cover-hero">
     <div class="cover-kicker">Guida Completa “For Dummies” — Dalla A alla Z</div>
@@ -265,7 +265,7 @@
       <div class="cover-badge">Validazione colour-science 0.4.7 (12/12 PASS)</div>
     </div>
     <div class="cover-shot">
-      <img src="../.temp/d65-dark-grayscale-ddc.png" alt="Schermata principale D65Cal 0.5.2">
+      <img src="../.temp/d65-dark-grayscale-ddc.png" alt="Schermata principale D65Cal 0.5.3">
     </div>
   </div>
   <div class="cover-foot">
@@ -481,8 +481,8 @@
       <tr><td><strong>Modalità Sonda (3 scelte)</strong></td><td>• <strong>Simulatore offline (VirtualTv):</strong> usa il TV virtuale interno (default).<br>• <strong>Sonda ArgyllCMS + Pattern HDMI:</strong> usa la tua sonda fisica USB + uscita HDMI DX11.<br>• <strong>Solo Pattern HDMI (senza sonda):</strong> mostra solo i pattern sul TV senza misurare.</td></tr>
       <tr><td><strong>Tendina sonda + <span class="btn-chip">Find Meter</span></strong></td><td>Cerca le sonde collegate via USB tramite ArgyllCMS (Spyder5, i1Display Pro, ColorMunki, spettrometri) e popola la tendina (<code>Auto</code> o porta specifica). Imposta anche il bianco diffuso HDR suggerito: <code>100 nit</code> per Spyder5, <code>203 nit</code> per i1Display/spettrometri.</td></tr>
       <tr><td><strong>☑ spotread persistente</strong></td><td>Mantiene attivo il processo <code>spotread.exe</code> tra una lettura e l'altra: rende la <em>Lettura Continua</em> e le serie <strong>5–10× più veloci</strong>. Deselezionalo solo se la sonda ha problemi di timeout USB.</td></tr>
-      <tr><td><strong>Correzione Spettrale (CCSS)</strong></td><td>Tendina automatica di tutti i file <code>.ccss</code> trovati sul PC. Un file <code>.ccss</code> corregge i filtri interni del colorimetro per lo spettro esatto del tuo pannello (es. QLED Samsung).</td></tr>
-      <tr><td><span class="btn-chip">Sfoglia .ccss…</span> / <span class="btn-chip">Converti Q90T.csv</span></td><td><strong>Sfoglia .ccss:</strong> carica e valida qualunque file <code>.ccss</code> ArgyllCMS/DisplayCAL dal disco.<br><strong>Converti Q90T.csv:</strong> converte un file CSV spettrale a 401 bande (380–780 nm) nel file locale verificato <code>Q90T.ccss</code>.</td></tr>
+      <tr><td><strong>Correzione Spettrale (Display)</strong></td><td>Tendina unificata di tutti i profili <code>.ccss</code> e <code>.csv</code> a 401 bande (<code>380–780 nm</code>) trovati sul PC (<code>Q90T.ccss</code>, <code>ccss\</code>, <code>spectral-csv\</code>, ArgyllCMS/DisplayCAL). Selezionando un <code>.csv</code> viene convertito e validato <strong>automaticamente</strong> in <code>ccss\&lt;Modello&gt;.ccss</code> senza mai sovrascrivere altri TV; la riga verde sotto conferma il profilo attivo e la scelta è ricordata in <code>config-local.json</code>.</td></tr>
+      <tr><td><span class="btn-chip">Carica file (.ccss / .csv)…</span></td><td>Apre il selettore file per caricare qualsiasi profilo <code>.ccss</code> ArgyllCMS/DisplayCAL oppure qualsiasi <code>.csv</code> spettrale a 401 bande (conversione automatica trasparente).</td></tr>
       <tr><td><strong>Dati OEM Spyder4/5</strong></td><td>Mostra in verde <code>✓</code> se il file di calibrazione fabbrica <code>spyd4cal.bin</code> è stato trovato (obbligatorio per far funzionare la Spyder5 con ArgyllCMS), oppure in giallo <code>⚠</code> se manca.</td></tr>
       <tr><td><span class="btn-chip">Reset Simulatore (fabbrica)</span></td><td>Riporta il TV virtuale <code>VirtualTv</code> allo stato iniziale sballato di fabbrica e azzera i grafici (utile per rifare prove di calibrazione simulata).</td></tr>
     </tbody>
@@ -718,7 +718,7 @@
       <ul>
         <li><strong>Whitelist rigorosa:</strong> D65Cal ammette <em>solo</em> comandi immagine documentati; blocca a livello di codice <code>factoryReset</code>, <code>powerControl</code>, rete o menu di servizio.</li>
         <li><strong>Verifica contesto continua:</strong> se durante una lettura o scrittura cambia ingresso HDMI, modalità immagine o curva gamma, D65Cal blocca immediatamente l'operazione.</li>
-        <li><strong>Readback &amp; Rollback atomico su token indipendente:</strong> ogni valore scritto sul TV viene riletto e confrontato subito; se premi <kbd>Esc</kbd> o scatta un errore durante AutoCal, il rollback usa un token fresco dedicato (mai annullato!), ripristina solo i controlli realmente toccati e riporta allo stato originale anche <code>colorSpace</code> (es. <code>Auto</code>), <code>WB20PointMode</code> (es. <code>Off</code>) e i selettori menu.</li>
+        <li><strong>Write-Intent, Journal SHA-256 &amp; Rollback verificato live:</strong> prima di ogni scrittura registra l'intenzione di modifica e aggiorna su disco il journal <code>tv-journal.json</code> (compatibile con <em>Ripristina da File Backup…</em>). Se premi <kbd>Esc</kbd> o cade la connessione prima della conferma, il rollback usa un token fresco dedicato, <strong>rilegge dal TV</strong> il valore reale (senza fidarsi della cache) e ripristina anche <code>colorSpace</code> (es. <code>Auto</code>), <code>WB20PointMode</code> (es. <code>Off</code>) e selettori menu.</li>
         <li><strong>Backup 20 punti senza modifiche RGB:</strong> sfoglia solo la tendina selettore (<code>WB20P.Interval</code> / <code>colorSpace.Color</code>) e la riporta sempre al valore iniziale nel blocco <code>finally</code>.</li>
       </ul>
     </div>
@@ -777,7 +777,7 @@
   </table>
 
   <h2>10.2 Validazione Numerica Indipendente (<code>colour-science 0.4.7</code>)</h2>
-  <p>Tutti i calcoli colorimetrici e i generatori di target di D65Cal 0.5.2 sono verificati numericamente senza codice condiviso tramite lo script riproducibile <code>validation/verify_metrology.py</code> (dipendenze bloccate in <code>validation/requirements.txt</code>) contro la libreria scientifica <strong>colour-science 0.4.7</strong> (<strong>12/12 suite PASS</strong> — validazione numerica indipendente, distinta da una certificazione formale di laboratorio accreditato):</p>
+  <p>Tutti i calcoli colorimetrici e i generatori di target di D65Cal 0.5.3 sono verificati numericamente senza codice condiviso tramite lo script riproducibile <code>validation/verify_metrology.py</code> (dipendenze bloccate in <code>validation/requirements.txt</code>) contro la libreria scientifica <strong>colour-science 0.4.7</strong> (<strong>12/12 suite PASS</strong> — validazione numerica indipendente, distinta da una certificazione formale di laboratorio accreditato):</p>
   <table>
     <thead><tr><th>Verifica Indipendente</th><th>Campioni</th><th>Scarto Massimo Misurato</th><th>Esito</th></tr></thead>
     <tbody>
@@ -811,7 +811,7 @@
   </p>
 
   <div class="footer-note">
-    <strong>D65Cal 0.5.2</strong> — Copyright © 2026 <strong>tommaso82</strong> · Software libero rilasciato sotto licenza <strong>GNU GPL-3.0</strong> · https://github.com/tommaso82/d65cal
+    <strong>D65Cal 0.5.3</strong> — Copyright © 2026 <strong>tommaso82</strong> · Software libero rilasciato sotto licenza <strong>GNU GPL-3.0</strong> · https://github.com/tommaso82/d65cal
   </div>
 </section>
 

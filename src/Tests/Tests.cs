@@ -668,6 +668,150 @@ namespace D65Cal {
             try { File.Delete(converted); } catch { }
         }
 
+        sealed class FailingBlackOrHighWhiteMeter : IMeter {
+            public double WhiteY = 100.0;
+            public bool FailBlack = false;
+            public V Read(Patch p, CancellationToken stop) {
+                if (p.Codes.Max == 0) {
+                    if (FailBlack) throw new IOException("Errore lettura nero");
+                    return Science.D65 * 0.015;
+                }
+                return Science.D65 * WhiteY;
+            }
+            public void Dispose() { }
+        }
+
+        static void Hardening053Tests() {
+            const string tok = "wal_drop_test_token";
+            var wb20Store = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
+            for (int step = 5; step <= 100; step += 5) {
+                wb20Store[step + "%"] = step == 10 ? new[] { 4, -2, 1 } : new[] { 0, 0, 0 };
+            }
+            var cmsStore = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase) {
+                { "Red", new[] { 35, 52, 47 } }, { "Green", new[] { 50, 50, 50 } }, { "Blue", new[] { 50, 50, 50 } },
+                { "Cyan", new[] { 50, 50, 50 } }, { "Magenta", new[] { 50, 50, 50 } }, { "Yellow", new[] { 50, 50, 50 } }
+            };
+            var store = new Fields {
+                { "inputSource", "HDMI1" }, { "pictureMode", "Movie" }, { "pictureSize", "16:9" },
+                { "brightness", 0 }, { "contrast", 45 }, { "sharpness", 0 }, { "color", 25 }, { "tint", 0 },
+                { "backlight", 13 }, { "localDimming", "Standard" }, { "contrastEnhancer", "Off" },
+                { "colorTone", "Warm2" }, { "gammaMode", "BT.1886" }, { "gamma.BT1886", 0 },
+                { "R-Gain", 10 }, { "G-Gain", 0 }, { "B-Gain", -2 },
+                { "R-Offset", 1 }, { "G-Offset", 0 }, { "B-Offset", -1 },
+                { "WB20PointMode", "Off" }, { "WB20P.Interval", "5%" },
+                { "RGBOnlyMode", "Off" }, { "colorSpace", "Auto" }, { "colorSpace.Color", "Red" },
+                { "digitalCleanView", "Off" }, { "filmMode", "Off" }, { "autoMotionPlus", "Off" }
+            };
+
+            bool dropNextReadbackAfterWrite = false;
+            bool justWroteRGain = false;
+            Func<string, Fields, Fields> mock = (method, packet) => {
+                var p = packet.ContainsKey("params") ? packet["params"] as Fields : new Fields();
+                string curInt = Convert.ToString(store["WB20P.Interval"]);
+                string curAx = Convert.ToString(store["colorSpace.Color"]);
+                if (p != null && p.Count > 1) {
+                    foreach (var kv in p) {
+                        if (kv.Key == "AccessToken") continue;
+                        if (kv.Key == "WB20P.Red") wb20Store[curInt][0] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "WB20P.Green") wb20Store[curInt][1] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "WB20P.Blue") wb20Store[curInt][2] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "colorSpace.Red") cmsStore[curAx][0] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "colorSpace.Green") cmsStore[curAx][1] = Convert.ToInt32(kv.Value);
+                        else if (kv.Key == "colorSpace.Blue") cmsStore[curAx][2] = Convert.ToInt32(kv.Value);
+                        else {
+                            store[kv.Key] = kv.Value;
+                            if (kv.Key == "R-Gain") justWroteRGain = true;
+                        }
+                    }
+                    return new Fields { { "status", "ok" } };
+                }
+                if (method == "WB2PointControl" && dropNextReadbackAfterWrite && justWroteRGain) {
+                    dropNextReadbackAfterWrite = false;
+                    justWroteRGain = false;
+                    throw new IOException("Connessione persa subito dopo applicazione TV prima della conferma!");
+                }
+                if (method == "getTVStates") return new Fields { { "inputSource", store["inputSource"] }, { "pictureMode", store["pictureMode"] }, { "pictureSize", store["pictureSize"] } };
+                if (method == "getVideoStates") return new Fields { { "brightness", store["brightness"] }, { "contrast", store["contrast"] }, { "sharpness", store["sharpness"] }, { "color", store["color"] }, { "tint", store["tint"] } };
+                if (method == "WB2PointControl") return new Fields { { "R-Gain", store["R-Gain"] }, { "G-Gain", store["G-Gain"] }, { "B-Gain", store["B-Gain"] }, { "R-Offset", store["R-Offset"] }, { "G-Offset", store["G-Offset"] }, { "B-Offset", store["B-Offset"] } };
+                if (method == "WB20P.RedControl") return new Fields { { "WB20P.Red", wb20Store[curInt][0] } };
+                if (method == "WB20P.GreenControl") return new Fields { { "WB20P.Green", wb20Store[curInt][1] } };
+                if (method == "WB20P.BlueControl") return new Fields { { "WB20P.Blue", wb20Store[curInt][2] } };
+                if (method == "colorSpace.RedControl") return new Fields { { "colorSpace.Red", cmsStore[curAx][0] } };
+                if (method == "colorSpace.GreenControl") return new Fields { { "colorSpace.Green", cmsStore[curAx][1] } };
+                if (method == "colorSpace.BlueControl") return new Fields { { "colorSpace.Blue", cmsStore[curAx][2] } };
+                string key = method.EndsWith("Control") ? method.Substring(0, method.Length - 7) : method;
+                return store.ContainsKey(key) ? new Fields { { key, store[key] } } : new Fields();
+            };
+
+            var tv = new SamsungClient(mock, tok);
+            tv.SetWriteUnlocked(true);
+            var cfg = new Setup { Hdr = false, Multipoint = true };
+
+            // 1) P0 Drop-After-Write: TV applies R-Gain=19, connection drops BEFORE readback confirmation!
+            //    Write-intent was recorded BEFORE sending, and RestoreState reads LIVE value (19 != 10) instead of trusting stale cache (10)!
+            using (var rep = new Report(cfg, "Test P0 DropAfterWrite")) {
+                var ctrl = new SamsungTvControls(tv, cfg, CancellationToken.None);
+                var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                dropNextReadbackAfterWrite = true;
+                Throws<IOException>(() => tx.Set(0, 19));
+                Assert(Convert.ToInt32(store["R-Gain"]) == 19, "P0 TV ha applicato R-Gain=19 prima della caduta conferma");
+                tx.TryRestoreSafe(tx.Original);
+                Assert(Convert.ToInt32(store["R-Gain"]) == 10, "P0 Rollback live-read ripristina R-Gain=10 anche dopo caduta conferma!");
+                rep.Complete("OK");
+            }
+
+            // 2) P0 Persistent SHA-256 WAL Journal + P1 PrepareStage real starting state (35, NOT placeholder 50!)
+            using (var rep = new Report(cfg, "Test P0 WAL + P1 PrepareStage")) {
+                var ctrl = new SamsungTvControls(tv, cfg, CancellationToken.None);
+                var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                string journalPath = rep.FileName("tv-journal.json");
+                Assert(File.Exists(journalPath), "P0 tv-journal.json creato all'avvio transazione");
+
+                // PrepareStage activates CMS Custom and reads REAL Red=35 (NOT placeholder 50!) + persists to SHA-256 journal!
+                tx.PrepareStage(false, true);
+                int[] liveSnap = ctrl.Snapshot();
+                Assert(liveSnap[8] == 35 && liveSnap[9] == 52 && liveSnap[10] == 47, "P1 PrepareStage aggiorna stato ottimizzatore ai valori reali CMS (35/52/47)");
+                var journal = tv.LoadBackup(journalPath);
+                Assert(journal.Values["colorSpace"] == "Auto" && journal.CmsGrid.ContainsKey("Red") && journal.CmsGrid["Red"][0] == 35,
+                    "P0 tv-journal.json SHA-256 contiene colorSpace=Auto e CMS Red reale=35");
+
+                // Mutate from real 35 -> 38, then rollback -> restores 35 AND colorSpace=Auto!
+                tx.Set(8, 38);
+                Assert(cmsStore["Red"][0] == 38, "P1 CMS Red scritto a 38 partendo da 35 reale");
+                tx.TryRestoreSafe(tx.Original);
+                Assert(cmsStore["Red"][0] == 35 && Convert.ToString(store["colorSpace"]) == "Auto", "P0+P1 Rollback ripristina Red=35 e colorSpace=Auto");
+                rep.Complete("OK");
+            }
+
+            // 3) P1 AnchorSdr rejects White 100% exceeding Ceiling (Oltre soglia) AND clears stale MeasuredBlack if all black reads fail
+            var mHigh = new FailingBlackOrHighWhiteMeter { WhiteY = 260.0 };
+            var cfgAnchor = new Setup { Hdr = false, RelativeSdr = true, Ceiling = 200.0, Black = 0.01, MeasuredBlack = 0.044, Repeat = 3, DarkRepeat = 5 };
+            var engHigh = new Engine { C = cfgAnchor.Clone(), Meter = mHigh };
+            Throws<InvalidDataException>(() => engHigh.AnchorSdr(true));
+
+            var mFailBlk = new FailingBlackOrHighWhiteMeter { WhiteY = 100.0, FailBlack = true };
+            var engBlk = new Engine { C = cfgAnchor.Clone(), Meter = mFailBlk };
+            engBlk.AnchorSdr(true);
+            Assert(double.IsNaN(engBlk.C.MeasuredBlack) && Math.Abs(engBlk.C.EffectiveBlack - 0.01) < 1e-9,
+                "P1 AnchorSdr azzera vecchio MeasuredBlack se tutte le letture nero falliscono");
+
+            // 4) P2 Extended physical PatchKey separates Gamma 2.2 vs 2.4 & HDR MaxCLL/MaxFALL, and ReferenceShifted flags >2% target shift
+            var s22 = new Setup { Hdr = false, Gamma = 2.2, White = 100.0, Black = 0.01, RelativeSdr = false };
+            var s24 = new Setup { Hdr = false, Gamma = 2.4, White = 100.0, Black = 0.01, RelativeSdr = false };
+            var r22 = new Reading(s22, Patterns.Gray(s22, 50), new[] { Patterns.Gray(s22, 50).Target, Patterns.Gray(s22, 50).Target }, "Prima");
+            var r24 = new Reading(s24, Patterns.Gray(s24, 50), new[] { Patterns.Gray(s24, 50).Target, Patterns.Gray(s24, 50).Target }, "Dopo");
+            Assert(Metrics.ComparePaired(new[] { r22 }, new[] { r24 }).CommonValidCount == 0, "P2 PatchKey separa Gamma 2.2 vs 2.4");
+
+            var sW100 = new Setup { Hdr = false, Gamma = 0.0, White = 100.0, Black = 0.01, RelativeSdr = false };
+            var sW115 = new Setup { Hdr = false, Gamma = 0.0, White = 115.0, Black = 0.01, RelativeSdr = false };
+            var p100 = Patterns.Gray(sW100, 50);
+            var p115 = Patterns.Gray(sW115, 50);
+            var r100 = new Reading(sW100, p100, new[] { p100.Target, p100.Target }, "Prima");
+            var r115 = new Reading(sW115, p115, new[] { p115.Target, p115.Target }, "Dopo");
+            var cmpShift = Metrics.ComparePaired(new[] { r100 }, new[] { r115 });
+            Assert(cmpShift.CommonValidCount == 1 && cmpShift.ReferenceShifted, "P2 ComparePaired rileva ReferenceShifted quando target bianco varia >2%");
+        }
+
         static void RenderWpfPreviews() {
             var app = new System.Windows.Application();
             var win = new MainWindow();
@@ -776,6 +920,7 @@ namespace D65Cal {
                 GuardsAndExposureTests();
                 Hardening051Tests();
                 Hardening052Tests();
+                Hardening053Tests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
                     foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {

@@ -35,6 +35,10 @@ namespace D65Cal {
             tv = t;
             context = expected;
             log = logger;
+            if (!string.IsNullOrEmpty(file)) {
+                string dir = Path.GetDirectoryName(file);
+                if (!string.IsNullOrEmpty(dir)) tv.SetJournalPath(Path.Combine(dir, "tv-journal.json"));
+            }
             Check();
             var v = tv.Snapshot();
             var b = new Backup {
@@ -69,6 +73,14 @@ namespace D65Cal {
             tv.Change(i, v);
             last[i] = v;
             Check();
+        }
+
+        // Activates CMS Custom or WB20 On BEFORE optimizing those stages, reads real stored TV values into
+        // both the persistent journal and optimizer state, and realigns Transaction tracking without false divergence.
+        public void PrepareStage(bool enableWb20, bool enableCms) {
+            Check();
+            tv.PrepareStage(enableWb20, enableCms, log);
+            last = (int[])tv.Snapshot().Clone();
         }
 
         public void Restore(int[] values) {

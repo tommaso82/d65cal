@@ -158,8 +158,11 @@ namespace D65Cal {
                     b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Riduzione Errore</div><div class='val {1}'>{0:+0.0;-0.0}%</div></div>", -cmp.ImprovementPct, cmp.ImprovementPct > 0 ? "good" : "warn");
                     b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Massimo (comuni)</div><div class='val'>{0:F2} → {1:F2}</div></div>", cmp.PreMax, cmp.PostMax);
                     b.Append("</div>");
-                    b.AppendFormat(inv, "<p style='color:#7d93aa;font-size:12px;margin:0'>Confronto accoppiato su <strong>{0}</strong> patch valide in entrambe le sessioni (Prima valide {1}/{2}, Dopo valide {3}/{4}).</p>",
+                    b.AppendFormat(inv, "<p style='color:#7d93aa;font-size:12px;margin:0'>Confronto accoppiato su <strong>{0}</strong> patch fisicamente identiche valide in entrambe le sessioni (Prima valide {1}/{2}, Dopo valide {3}/{4}).</p>",
                         cmp.CommonValidCount, cmp.PreValidCount, cmp.TotalPre, cmp.PostValidCount, cmp.TotalPost);
+                    if (cmp.ReferenceShifted) {
+                        b.Append("<p class='warn' style='font-size:12.5px;margin:4px 0 0'>⚠ Attenzione: i target colorimetrici (luminanza di riferimento) differiscono di oltre il 2% tra Prima e Dopo. Per un confronto sullo stesso target assoluto, usa l'opzione 'Blocca W/B Pre su Post-Cal'.</p>");
+                    }
                 } else {
                     b.AppendFormat(inv, "<p class='warn'>Nessuna patch comune valida tra Prima ({0}/{1}) e Dopo ({2}/{3}): confronto ΔE non calcolabile.</p>",
                         cmp.PreValidCount, cmp.TotalPre, cmp.PostValidCount, cmp.TotalPost);

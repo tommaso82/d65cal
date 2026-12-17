@@ -9,6 +9,8 @@ namespace D65Cal {
         bool IsRealHardware { get; }
         int[] Snapshot();
         void Change(int index, int value);
+        void SetJournalPath(string path);
+        void PrepareStage(bool enableWb20, bool enableCms, Action<string> log);
         void RestoreState(int[] targetValues, Action<string> log);
         int MinBound(int index);
         int MaxBound(int index);
@@ -52,6 +54,10 @@ namespace D65Cal {
             if (value < MinBound(index) || value > MaxBound(index)) throw new ArgumentOutOfRangeException("value");
             values[index] = value;
         }
+
+        public void SetJournalPath(string path) { }
+
+        public void PrepareStage(bool enableWb20, bool enableCms, Action<string> log) { }
 
         public void RestoreState(int[] targetValues, Action<string> log) {
             if (!Connected) throw new IOException("Connessione persa");

@@ -179,7 +179,7 @@ namespace D65Cal {
             sim = new VirtualTv(setup);
             activePatch = Patterns.Gray(setup, 80);
 
-            Title = "D65Cal 0.5.2";
+            Title = "D65Cal 0.5.3";
             Width = 1420;
             Height = 880;
             MinWidth = 1080;
@@ -2057,15 +2057,16 @@ namespace D65Cal {
             postDe.SetData(resData, overlay, setup);
 
             if (postReadings.Count > 0) {
+                PairedComparison postCmp = null;
                 if (preReadings.Count > 0) {
-                    var cmp = Metrics.ComparePaired(preReadings, postReadings);
-                    if (cmp.HasCommon) {
-                        string suf = cmp.CommonValidCount < Math.Max(cmp.TotalPre, cmp.TotalPost)
-                            ? string.Format(inv, " ({0} com.)", cmp.CommonValidCount) : "";
-                        kpiPostAvg.Text = string.Format(inv, "{0:F2} → {1:F2}{2}", cmp.PreAvg, cmp.PostAvg, suf);
-                        kpiPostMax.Text = string.Format(inv, "{0:F2} → {1:F2}", cmp.PreMax, cmp.PostMax);
-                        kpiPostImp.Text = string.Format(inv, "{0:+0.0;-0.0}%", -cmp.ImprovementPct);
-                        kpiPostImp.Foreground = cmp.ImprovementPct > 0 ? StudioTheme.Good : StudioTheme.Warn;
+                    postCmp = Metrics.ComparePaired(preReadings, postReadings);
+                    if (postCmp.HasCommon) {
+                        string suf = postCmp.CommonValidCount < Math.Max(postCmp.TotalPre, postCmp.TotalPost)
+                            ? string.Format(inv, " ({0} com.)", postCmp.CommonValidCount) : "";
+                        kpiPostAvg.Text = string.Format(inv, "{0:F2} → {1:F2}{2}", postCmp.PreAvg, postCmp.PostAvg, suf);
+                        kpiPostMax.Text = string.Format(inv, "{0:F2} → {1:F2}", postCmp.PreMax, postCmp.PostMax);
+                        kpiPostImp.Text = string.Format(inv, "{0:+0.0;-0.0}%", -postCmp.ImprovementPct);
+                        kpiPostImp.Foreground = postCmp.ImprovementPct > 0 ? StudioTheme.Good : StudioTheme.Warn;
                     } else {
                         kpiPostAvg.Text = "N/D (0 comuni)";
                         kpiPostMax.Text = "N/D";
@@ -2078,21 +2079,30 @@ namespace D65Cal {
                     kpiPostImp.Text = "—";
                 }
                 kpiPostGamut.Text = FormatGamut(postReadings);
+                if (txtPostWhiteRef != null && postCmp != null && postCmp.ReferenceShifted && !setup.Hdr) {
+                    txtPostWhiteRef.Foreground = StudioTheme.Warn;
+                }
             }
             if (txtPostWhiteRef != null) {
+                bool refShifted = preReadings.Count > 0 && postReadings.Count > 0 && Metrics.ComparePaired(preReadings, postReadings).ReferenceShifted;
                 if (setup.Hdr) {
                     double estKnee = Metrics.EstimateHdrRollOff(resData);
                     string kneeHint = double.IsNaN(estKnee) ? "" : string.Format(inv, " · Roll-Off stimato ~{0:0} nit", estKnee);
                     txtPostWhiteRef.Text = string.Format(inv, "HDR10 PQ (Absolute Y) · Bianco diffuso {0:0} nit · Ginocchio Roll-Off {1:0} nit{2}", setup.HdrDiffuseWhite, setup.HdrLinearPeak, kneeHint);
+                    txtPostWhiteRef.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
                 } else if (!double.IsNaN(preRefWhite) || !double.IsNaN(postRefWhite)) {
                     double wp = double.IsNaN(preRefWhite) ? setup.EffectiveWhite : preRefWhite;
                     double wa = double.IsNaN(postRefWhite) ? setup.EffectiveWhite : postRefWhite;
                     double bp = double.IsNaN(preRefBlack) ? setup.EffectiveBlack : preRefBlack;
                     double ba = double.IsNaN(postRefBlack) ? setup.EffectiveBlack : postRefBlack;
                     double diff = Math.Abs(wa - wp) / Math.Max(1.0, wp) * 100.0;
+                    string shiftNote = (diff > 2.0 || refShifted)
+                        ? string.Format(inv, "  ⚠ target cambiato ({0:F1}% · usa 'Blocca W/B Pre' per stesso target)", diff)
+                        : "  (coerente)";
                     txtPostWhiteRef.Text = string.Format(inv, "Ancoraggio SDR ({0}): W {1:F2} → {2:F2} nit · B {3:F4} → {4:F4} nit{5}",
-                        setup.RelativeSdr ? "Relative Y" : "Absolute Y", wp, wa, bp, ba,
-                        diff > 2.0 ? string.Format(inv, "  ⚠ scarto W {0:F1}%", diff) : "  (coerente)");
+                        setup.RelativeSdr ? "Relative Y" : "Absolute Y", wp, wa, bp, ba, shiftNote);
+                    if (diff > 2.0 || refShifted) txtPostWhiteRef.Foreground = StudioTheme.Warn;
+                    else txtPostWhiteRef.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
                 }
             }
         }
