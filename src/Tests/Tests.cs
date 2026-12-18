@@ -4384,6 +4384,7 @@ namespace D65Cal {
                 FaseA2Tests();
                 FaseA3Tests();
                 AdioMathUnitTests();
+                AdioBenchmark.RunAll(Assert);
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
                     foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {
