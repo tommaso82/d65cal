@@ -631,6 +631,11 @@ namespace D65Cal {
         // Stage 4: 6-Axis CMS (75% stimulus / 75% saturation single-patch per axis)
         // Stage 5: Independent Pre/Post Verification + Automatic Rollback Gate
         public void Auto(IControls tv, string file, CalibrationOptions opts) {
+            var samsung = tv as SamsungTvControls;
+            using (samsung == null ? null : samsung.Operation()) AutoCore(tv, file, opts);
+        }
+
+        void AutoCore(IControls tv, string file, CalibrationOptions opts) {
             if (C.Repeat < 2) throw new InvalidOperationException("La calibrazione automatica richiede almeno 2 repliche per stimare il rumore.");
             if (tv == null) throw new ArgumentNullException("tv");
             if (C.Hardware && !tv.IsRealHardware) throw new InvalidOperationException("Controllore non corrispondente all'hardware.");

@@ -318,6 +318,10 @@ namespace D65Cal {
         }
 
         public void SetWriteUnlocked(bool unlocked) {
+            using (Operation(CancellationToken.None)) SetWriteUnlockedCore(unlocked);
+        }
+
+        void SetWriteUnlockedCore(bool unlocked) {
             if (unlocked && !IsPaired) throw new InvalidOperationException("Associare il TV prima di sbloccare la scrittura.");
             WriteUnlocked = unlocked;
         }
@@ -413,10 +417,73 @@ namespace D65Cal {
             };
         }
 
+        // Hold one reentrant lock for the entire logical operation, including cleanup.
+        // Synchronous scopes must be released by the same worker that acquired them.
+        internal IDisposable Operation(CancellationToken token) {
+            return new OperationScope(transportLock, token);
+        }
+
+        sealed class OperationScope : IDisposable {
+            readonly object gate;
+            public OperationScope(object gate, CancellationToken token) {
+                this.gate = gate;
+                do { token.ThrowIfCancellationRequested(); } while (!Monitor.TryEnter(gate, 40));
+                if (token.IsCancellationRequested) {
+                    Monitor.Exit(gate);
+                    token.ThrowIfCancellationRequested();
+                }
+            }
+            public void Dispose() { Monitor.Exit(gate); }
+        }
+
+        internal static Fields ParseReply(string method, int id, string body) {
+            string tag = method + " · RPC #" + id + " · ";
+            Fields data;
+            try {
+                data = new JavaScriptSerializer { MaxJsonLength = 131072, RecursionLimit = 16 }.Deserialize<Fields>(body);
+            } catch (Exception) { throw new IOException(tag + "JSON non valido"); }
+            object value;
+            if (data == null || !data.TryGetValue("id", out value) || !object.Equals(value, id)
+                || !data.TryGetValue("jsonrpc", out value) || !object.Equals(value, "2.0"))
+                throw new IOException(tag + "ID o versione non corrispondente");
+            if (data.ContainsKey("result") == data.ContainsKey("error"))
+                throw new IOException(tag + "risultato ambiguo o mancante");
+            if (data.TryGetValue("error", out value)) {
+                var err = value as Fields;
+                object codeValue, message;
+                if (err == null || !err.TryGetValue("code", out codeValue) || !(codeValue is int)
+                    || !err.TryGetValue("message", out message) || !(message is string))
+                    throw new IOException(tag + "errore malformato");
+                // Never include message, data, params or the actual response in diagnostics.
+                int code = (int)codeValue;
+                if (code == -32601) throw new UnsupportedRead(method + " #" + id, code);
+                if (code == -32010) throw new UnauthorizedAccessException(tag + "autorizzazione TV rifiutata (-32010)");
+                throw new IOException(tag + code + (code == -32700 ? " · errore parsing richiesta" :
+                    code == -32602 ? " · parametri non validi" : " · errore TV, supporto non determinato"));
+            }
+            var result = data["result"] as Fields;
+            if (result == null) throw new IOException(tag + "risultato non strutturato");
+            return result;
+        }
+
         Fields SendPacket(string method, Fields payload, CancellationToken cancel, Func<string, bool> confirmCert) {
-            lock (transportLock) {
-                cancel.ThrowIfCancellationRequested();
-                return SendPacketCore(method, payload, cancel, confirmCert);
+            using (Operation(cancel)) {
+                var id = (int)payload["id"];
+                try {
+                    var reply = SendPacketCore(method, payload, cancel, confirmCert);
+                    cancel.ThrowIfCancellationRequested();
+                    if (reply == null) throw new IOException(method + " · RPC #" + id + " · risposta assente");
+                    return reply;
+                } catch (WebException ex) {
+                    cancel.ThrowIfCancellationRequested();
+                    var response = ex.Response as HttpWebResponse;
+                    string status = response == null ? ex.Status.ToString() : "HTTP " + (int)response.StatusCode;
+                    if (response != null) response.Dispose();
+                    throw new WebException(method + " · RPC #" + id + " · " + status, null, ex.Status, null);
+                } catch (IOException) {
+                    cancel.ThrowIfCancellationRequested();
+                    throw;
+                }
             }
         }
 
@@ -451,33 +518,7 @@ namespace D65Cal {
                     var buf = new char[131073];
                     int n = input.ReadBlock(buf, 0, buf.Length);
                     if (n == buf.Length) throw new IOException("Risposta TV eccessiva");
-                    Fields data;
-                    try {
-                        data = json.Deserialize<Fields>(new string(buf, 0, n));
-                    } catch {
-                        throw new IOException("Risposta JSON TV non valida");
-                    }
-                    if (data == null || !data.ContainsKey("id") || Convert.ToString(data["id"]) != expectedId.ToString(CultureInfo.InvariantCulture) ||
-                        !data.ContainsKey("jsonrpc") || !object.Equals(data["jsonrpc"], "2.0")) {
-                        throw new IOException("TV · risposta non corrispondente a " + method);
-                    }
-                    object fault;
-                    if (data.TryGetValue("error", out fault)) {
-                        var err = fault as Fields;
-                        object rawCode;
-                        int code;
-                        if (!pair && err != null && err.TryGetValue("code", out rawCode) && int.TryParse(Convert.ToString(rawCode), out code)) {
-                            if (code == -32010 || code == -32700) {
-                                throw new UnauthorizedAccessException("IP Remote · autorizzazione rifiutata (RPC " + code + "). Riassociare il TV.");
-                            }
-                            throw new UnsupportedRead(method, code);
-                        }
-                        throw new IOException("TV · " + method + " rifiutato");
-                    }
-                    if (!data.ContainsKey("result") || !(data["result"] is Fields)) {
-                        throw new IOException("TV · " + method + " non disponibile o senza risultato");
-                    }
-                    return (Fields)data["result"];
+                    return ParseReply(method, expectedId, new string(buf, 0, n));
                 }
             }
         }
@@ -485,6 +526,10 @@ namespace D65Cal {
         // Direct TLS pairing flow identical to 0.1.3: verifies certificate SHA-256 right inside the
         // createAccessToken HTTPS 1516 handshake (no fragile separate pre-probe request).
         public void Pair(Func<string, bool> confirmCert, CancellationToken cancel) {
+            using (Operation(cancel)) PairCore(confirmCert, cancel);
+        }
+
+        void PairCore(Func<string, bool> confirmCert, CancellationToken cancel) {
             int id = Interlocked.Increment(ref serial);
             var packet = SamsungProtocol.ReadPacket("createAccessToken", id, null);
             var r = SendPacket("createAccessToken", packet, cancel, confirmCert);
@@ -496,6 +541,10 @@ namespace D65Cal {
         }
 
         public Fields ReadMethod(string method, CancellationToken cancel) {
+            using (Operation(cancel)) return ReadMethodCore(method, cancel);
+        }
+
+        Fields ReadMethodCore(string method, CancellationToken cancel) {
             int id = Interlocked.Increment(ref serial);
             var packet = SamsungProtocol.ReadPacket(method, id, grant);
             return SendPacket(method, packet, cancel, null);
@@ -531,7 +580,7 @@ namespace D65Cal {
             string s = Convert.ToString(raw, CultureInfo.InvariantCulture);
             if (string.IsNullOrWhiteSpace(s) || s.Length > 96 || s.Any(char.IsControl) ||
                 (!string.IsNullOrEmpty(grant) && s.Contains(grant)) ||
-                Regex.IsMatch(s, @"[{}\[\]]|token|password|secret|credential|serial|auth", RegexOptions.IgnoreCase)) {
+                Regex.IsMatch(s, @"[{}\[\]]|token|password|secret|credential|serial|auth|grant|bearer|accesskey", RegexOptions.IgnoreCase)) {
                 return null;
             }
             return s;
@@ -561,6 +610,10 @@ namespace D65Cal {
         }
 
         public string ReadActiveContext(CancellationToken cancel) {
+            using (Operation(cancel)) return ReadActiveContextCore(cancel);
+        }
+
+        string ReadActiveContextCore(CancellationToken cancel) {
             var states = ReadMethod("getTVStates", cancel);
             string inp = ExtractValue(states, "inputSource") ?? "?";
             string mode = ExtractValue(states, "pictureMode") ?? "?";
@@ -633,6 +686,10 @@ namespace D65Cal {
         // Safe idempotent write for rollback/restore: ALWAYS re-reads the live TV value before writing/retrying
         // so a write that succeeded right before a network drop is NEVER sent twice, and ONLY retries verified transient network errors.
         internal string WriteVerifiedIdempotentWithRetry(string key, object targetValue, string expectedContext, CancellationToken cancel, Action<string> log, out bool wrote) {
+            using (Operation(cancel)) return WriteVerifiedIdempotentWithRetryCore(key, targetValue, expectedContext, cancel, log, out wrote);
+        }
+
+        string WriteVerifiedIdempotentWithRetryCore(string key, object targetValue, string expectedContext, CancellationToken cancel, Action<string> log, out bool wrote) {
             wrote = false;
             string expectedStr = Convert.ToString(targetValue, CultureInfo.InvariantCulture);
             int maxAttempts = 3;
@@ -661,6 +718,14 @@ namespace D65Cal {
             throw new IOException("Impossibile completare il ripristino su " + key);
         }
 
+        void CheckSelector(string key, string axis, CancellationToken token) {
+            if (key.StartsWith("WB20P.", StringComparison.Ordinal)) {
+                RequireActiveGrid(key, token);
+                if (!IsEq(ReadSingleValue("WB20P.Interval", token), axis))
+                    throw new IOException("Intervallo WB20 cambiato.");
+            } else CheckDdcAxis(axis, token);
+        }
+
         void CheckDdcAxis(string axis, CancellationToken token) {
             RequireActiveGrid("colorSpace.Color", token);
             if (!IsEq(ReadSingleValue("colorSpace.Color", token), axis))
@@ -669,6 +734,10 @@ namespace D65Cal {
 
         // Axis changes never implicitly enable Custom or write RGB values.
         internal void Ddc(string context, string axis, string key, int value, int expected, CancellationToken token) {
+            using (Operation(token)) DdcCore(context, axis, key, value, expected, token);
+        }
+
+        void DdcCore(string context, string axis, string key, int value, int expected, CancellationToken token) {
             var snap = LastSnapshot;
             if (!WriteUnlocked || snap == null || !snap.ContextVerified || string.IsNullOrEmpty(context) ||
                 !IsEq(snap.Context, context) || !IsEq(ReadActiveContext(token), context))
@@ -712,6 +781,11 @@ namespace D65Cal {
         // Write a single verified control with context check and readback confirmation!
         public Dictionary<string, object> WriteVerified(string key, object newValue, string expectedContext, CancellationToken cancel,
             string expectedAxis = null, int? expectedBefore = null) {
+            using (Operation(cancel)) return WriteVerifiedCore(key, newValue, expectedContext, cancel, expectedAxis, expectedBefore);
+        }
+
+        Dictionary<string, object> WriteVerifiedCore(string key, object newValue, string expectedContext, CancellationToken cancel,
+            string expectedAxis = null, int? expectedBefore = null) {
             if (!CanWriteKey(key)) {
                 throw new InvalidOperationException(gridInspectionDepth > 0
                     ? ("Ispezione griglie: scrittura bloccata sul controllo immagine '" + key + "' (consentiti solo i 4 selettori/toggle WB20 e CMS).")
@@ -730,7 +804,8 @@ namespace D65Cal {
 
             RequireActiveGrid(spec.Key, cancel);
             string before = null;
-            try { before = ReadSingleValue(spec.Key, cancel); } catch (UnsupportedRead) { }
+            before = ReadSingleValue(spec.Key, cancel);
+            if (string.IsNullOrWhiteSpace(before)) throw new IOException("Valore iniziale assente per " + spec.Key);
 
             if (expectedBefore.HasValue && !IsEq(before, expectedBefore.Value.ToString(CultureInfo.InvariantCulture)))
                 throw new IOException("Valore TV cambiato (" + key + "). Rileggere il TV prima di riprovare.");
@@ -754,17 +829,20 @@ namespace D65Cal {
 
             int id = Interlocked.Increment(ref serial);
             var packet = SamsungProtocol.WritePacket(spec.Method, id, grant, paramDict);
-            if (expectedBefore.HasValue && !IsEq(ReadActiveContext(cancel), expectedContext))
+            if (!string.IsNullOrEmpty(expectedContext) && !IsEq(ReadActiveContext(cancel), expectedContext))
                 throw new IOException("Contesto TV cambiato prima della scrittura DDC.");
-            if (expectedAxis != null) CheckDdcAxis(expectedAxis, cancel);
+            if (expectedAxis != null) CheckSelector(key, expectedAxis, cancel);
             SendPacket(spec.Method, packet, cancel, null);
 
             // Mandatory readback verification
             string confirmed = ReadSingleValue(spec.Key, cancel);
             string expectedStr = Convert.ToString(newValue, CultureInfo.InvariantCulture);
             if (!string.Equals(confirmed, expectedStr, StringComparison.OrdinalIgnoreCase)) {
-                throw new IOException("Verifica rilettura fallita per " + spec.Key + ": inviato '" + expectedStr + "', letto '" + (confirmed ?? "null") + "'.");
+                throw new IOException("Verifica rilettura fallita per " + spec.Key + ".");
             }
+            if (expectedAxis != null) CheckSelector(key, expectedAxis, cancel);
+            if (!string.IsNullOrEmpty(expectedContext) && !IsEq(ReadActiveContext(cancel), expectedContext))
+                throw new IOException("Contesto cambiato dopo la scrittura.");
             if (LastSnapshot != null) LastSnapshot.Values[spec.Key] = confirmed;
 
             return new Dictionary<string, object> {
@@ -779,6 +857,10 @@ namespace D65Cal {
         // Uses write-intent BEFORE sending the probe RPC, fresh independent rollback timeout token,
         // context-verified read-before-retry on transient network errors, and final live readback confirmation.
         public Dictionary<string, object> TestReversibleWrite(CancellationToken cancel, Action<string> log = null) {
+            using (Operation(cancel)) return TestReversibleWriteCore(cancel, log);
+        }
+
+        Dictionary<string, object> TestReversibleWriteCore(CancellationToken cancel, Action<string> log = null) {
             if (!WriteUnlocked) throw new InvalidOperationException("Sbloccare prima la modalità scrittura TV.");
             string ctx = ReadActiveContext(cancel);
             string origStr = ReadSingleValue("backlight", cancel);
@@ -844,6 +926,10 @@ namespace D65Cal {
         }
 
         public SamsungSnapshot CaptureStructured(bool includeExtra, CancellationToken cancel, Action<string> progress) {
+            using (Operation(cancel)) return CaptureStructuredCore(includeExtra, cancel, progress);
+        }
+
+        SamsungSnapshot CaptureStructuredCore(bool includeExtra, CancellationToken cancel, Action<string> progress) {
             if (!IsPaired) throw new InvalidOperationException("Prima associare il TV.");
             var snap = new SamsungSnapshot();
             var sb = new StringBuilder();
@@ -1079,6 +1165,10 @@ namespace D65Cal {
         }
 
         public void SelectGridCursor(string selectorKey, string targetValue, string expectedContext, CancellationToken cancel) {
+            using (Operation(cancel)) SelectGridCursorCore(selectorKey, targetValue, expectedContext, cancel);
+        }
+
+        void SelectGridCursorCore(string selectorKey, string targetValue, string expectedContext, CancellationToken cancel) {
             if (!CanWriteKey(selectorKey)) {
                 throw new InvalidOperationException("Modalità sola lettura (0 scritture): impossibile spostare il selettore " + selectorKey + ".");
             }
@@ -1132,6 +1222,10 @@ namespace D65Cal {
         }
 
         public TvBackupRecord PersistVerifiedBackup(TvBackupRecord rec, string filePath) {
+            using (Operation(CancellationToken.None)) return PersistVerifiedBackupCore(rec, filePath);
+        }
+
+        TvBackupRecord PersistVerifiedBackupCore(TvBackupRecord rec, string filePath) {
             if (rec == null) throw new ArgumentNullException("rec");
             if (string.IsNullOrEmpty(filePath)) throw new ArgumentException("Percorso backup non valido");
             CheckCompleteness(rec);
@@ -1154,6 +1248,12 @@ namespace D65Cal {
         }
 
         public SamsungSnapshot CaptureFullWithGrids(bool includeExtra, bool probeInactiveGrids, string preProbePath,
+            CancellationToken cancel, Action<string> progress, Action<string> log = null,
+            bool readWb20 = true, bool readCms = true, bool allowGridInspection = true) {
+            using (Operation(cancel)) return CaptureFullWithGridsCore(includeExtra, probeInactiveGrids, preProbePath, cancel, progress, log, readWb20, readCms, allowGridInspection);
+        }
+
+        SamsungSnapshot CaptureFullWithGridsCore(bool includeExtra, bool probeInactiveGrids, string preProbePath,
             CancellationToken cancel, Action<string> progress, Action<string> log = null,
             bool readWb20 = true, bool readCms = true, bool allowGridInspection = true) {
             // STEP 1: Pure read-only capture of base + extended + toggles + device identity
@@ -1414,6 +1514,10 @@ namespace D65Cal {
         }
 
         public TvBackupRecord SaveBackup(string filePath, CancellationToken cancel, Action<string> progress = null, bool allowGridInspection = true) {
+            using (Operation(cancel)) return SaveBackupCore(filePath, cancel, progress, allowGridInspection);
+        }
+
+        TvBackupRecord SaveBackupCore(string filePath, CancellationToken cancel, Action<string> progress = null, bool allowGridInspection = true) {
             string preProbePath = string.IsNullOrEmpty(filePath) ? null : (filePath + ".pre-probe.json");
             var snap = CaptureFullWithGrids(true, allowGridInspection, preProbePath, cancel, progress, null, true, true, allowGridInspection);
             if (!snap.ContextVerified) throw new IOException("Impossibile creare backup: contesto TV instabile.");
@@ -1431,6 +1535,10 @@ namespace D65Cal {
         }
 
         public TvBackupRecord LoadBackup(string filePath) {
+            using (Operation(CancellationToken.None)) return LoadBackupCore(filePath);
+        }
+
+        TvBackupRecord LoadBackupCore(string filePath) {
             var b = json.Deserialize<TvBackupRecord>(File.ReadAllText(filePath));
             if (b == null || b.Values == null) throw new InvalidDataException("Backup TV vuoto o corrotto.");
             string expected = TvBackupRecord.ComputeDigest(b);
@@ -1441,6 +1549,10 @@ namespace D65Cal {
         }
 
         public void ValidateBackupIdentityAndContext(TvBackupRecord b, CancellationToken cancel) {
+            using (Operation(cancel)) ValidateBackupIdentityAndContextCore(b, cancel);
+        }
+
+        void ValidateBackupIdentityAndContextCore(TvBackupRecord b, CancellationToken cancel) {
             if (b == null) throw new ArgumentNullException("b");
             var liveId = ReadDeviceIdentity(cancel);
             if (!string.IsNullOrEmpty(b.DeviceId) && !string.IsNullOrEmpty(liveId.DeviceId) && !IsEq(b.DeviceId, liveId.DeviceId)) {
@@ -1526,6 +1638,11 @@ namespace D65Cal {
         //   - PartialCertified ("Ripristino parziale certificato"): 0 mismatches/unverified across all available backup values, but some controls/grids were absent from backup or not verified.
         //   - NotCertified     ("Ripristino non certificato"): any mismatch, any unverified control, or 0 checks performed.
         public RestoreVerificationReport VerifyRestoredState(TvBackupRecord expected, CancellationToken cancel, Action<string> log,
+            string reportOutputPath = null, bool verifyInactiveGrids = true) {
+            using (Operation(cancel)) return VerifyRestoredStateCore(expected, cancel, log, reportOutputPath, verifyInactiveGrids);
+        }
+
+        RestoreVerificationReport VerifyRestoredStateCore(TvBackupRecord expected, CancellationToken cancel, Action<string> log,
             string reportOutputPath = null, bool verifyInactiveGrids = true) {
             string expectedSig = !string.IsNullOrEmpty(expected.SignalMode) ? expected.SignalMode : ClassifySignalMode(expected.GammaMode);
             var report = new RestoreVerificationReport {
@@ -1743,6 +1860,10 @@ namespace D65Cal {
         }
 
         public int RestoreBackup(string filePath, CancellationToken cancel, Action<string> log, Action<string> progress = null) {
+            using (Operation(cancel)) return RestoreBackupCore(filePath, cancel, log, progress);
+        }
+
+        int RestoreBackupCore(string filePath, CancellationToken cancel, Action<string> log, Action<string> progress = null) {
             if (!WriteUnlocked) throw new InvalidOperationException("Sbloccare la modalità scrittura TV per ripristinare il backup.");
             var b = LoadBackup(filePath);
             int baseCnt = b.Values != null ? b.Values.Count : BaseRestoreOrder.Length;
@@ -1980,6 +2101,7 @@ namespace D65Cal {
         public string ContextBackupPath { get { return contextBackupPath; } }
         public TvBackupRecord VerifiedPreCalBackup { get { return verifiedPreCalBackup; } }
         public RestoreVerificationReport LastRestoreVerification { get { return tv.LastRestoreVerification; } }
+        internal IDisposable Operation() { return tv.Operation(ct); }
         public bool IsRealHardware { get { return true; } }
 
         // Control index layout matches VirtualTv:
@@ -2253,6 +2375,10 @@ namespace D65Cal {
         // 5) Persist & SHA-256 verify final complete backup (session journal + context-separated archive);
         // 6) Validate EVERY modifiable control of enabled stages from the reloaded verified on-disk backup.
         public void PrepareForCalibration(CalibrationOptions opts, string journalFilePath, Action<string> log) {
+            using (tv.Operation(ct)) PrepareForCalibrationCore(opts, journalFilePath, log);
+        }
+
+        void PrepareForCalibrationCore(CalibrationOptions opts, string journalFilePath, Action<string> log) {
             journalPath = journalFilePath ?? journalPath ?? "";
             bool needEotf = opts == null || opts.RunEotf;
             bool needWb2 = opts == null || opts.RunWb2;
@@ -2379,6 +2505,10 @@ namespace D65Cal {
         // Activates WB20 or CMS mode BEFORE optimizing those stages. Original values were ALREADY captured and verified
         // in Step 1-6; verifies all channels remain valid and in-range on activation.
         public void PrepareStage(bool enableWb20, bool enableCms, Action<string> log) {
+            using (tv.Operation(ct)) PrepareStageCore(enableWb20, enableCms, log);
+        }
+
+        void PrepareStageCore(bool enableWb20, bool enableCms, Action<string> log) {
             if (enableWb20 && cache.Length > 26 && !wb20ModeActivated && !string.Equals(initialWb20Mode, "On", StringComparison.OrdinalIgnoreCase)) {
                 if (string.IsNullOrEmpty(initialWb20Mode) || verifiedPreCalBackup == null) {
                     throw new InvalidOperationException("Attivazione WB20 bloccata: stato originale non verificato nel backup.");
@@ -2446,7 +2576,7 @@ namespace D65Cal {
         // external remote-control edits on real hardware instead of trusting in-memory cache!
         internal int[] RestoredSnapshot { get; private set; }
 
-        public int[] Snapshot() { return ReadSnapshot(ct); }
+        public int[] Snapshot() { using (tv.Operation(ct)) return ReadSnapshot(ct); }
 
         int[] ReadSnapshot(CancellationToken token) {
             token.ThrowIfCancellationRequested();
@@ -2517,6 +2647,10 @@ namespace D65Cal {
         }
 
         public void Change(int index, int value) {
+            using (tv.Operation(ct)) ChangeCore(index, value);
+        }
+
+        void ChangeCore(int index, int value) {
             if (value < MinBound(index) || value > MaxBound(index)) throw new ArgumentOutOfRangeException("value");
             if (!known[index] || !verifiedInBackup[index] || verifiedPreCalBackup == null) {
                 throw new InvalidOperationException("Scrittura TV BLOCCATA · valore originale non acquisito, salvato e verificato per " + VirtualTv.Label(index) + ".");
@@ -2573,7 +2707,8 @@ namespace D65Cal {
                 Math.Max(touchedWb20Nodes, verifyWb20),
                 Math.Max(touchedCmsAxes, verifyCms),
                 true);
-            using (var restoreCts = new CancellationTokenSource(budgetMs)) {
+            using (var restoreCts = new CancellationTokenSource(budgetMs))
+            using (tv.Operation(restoreCts.Token)) {
                 CancellationToken rct = restoreCts.Token;
                 if (verifiedPreCalBackup != null) {
                     tv.ValidateBackupIdentityAndContext(verifiedPreCalBackup, rct);

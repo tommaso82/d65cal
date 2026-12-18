@@ -1968,6 +1968,45 @@ namespace D65Cal {
             Assert(eng.AnchorCacheHits == 0, "Cache invalidata da variazione di assestamento");
         }
 
+        static void AuditRpcTests() {
+            Func<string, Fields> parse = body => SamsungClient.ParseReply("getTVStates", 17, body.Replace('~', (char)34));
+            const string head = "{~jsonrpc~:~2.0~,~id~:17,";
+            Assert(parse(head + "~result~:{~ok~:1}}").Count == 1, "Risposta correlata");
+            foreach (string body in new[] { "{", "null", head + "~result~:null}", head + "~result~:{},~error~:{}}",
+                head + "~error~:{~code~:1}}", head.Replace("17", "18") + "~result~:{}}",
+                head.Replace("17", "~17~") + "~result~:{}}", head.Replace("2.0", "1.0") + "~result~:{}}" })
+                Throws<IOException>(() => parse(body));
+            Func<int, Fields> fail = code => parse(head + "~error~:{~code~:" + code + ",~message~:~privateGrant~}}");
+            Throws<UnsupportedRead>(() => fail(-32601));
+            Throws<UnauthorizedAccessException>(() => fail(-32010));
+            foreach (int code in new[] { -32700, -32602, -32000 }) {
+                try { fail(code); Assert(false, "Errore RPC atteso"); }
+                catch (IOException ex) {
+                    Assert(!(ex is UnsupportedRead) && !ex.Message.Contains("privateGrant") && ex.Message.Contains("#17")
+                        && ex.Message.Contains(code.ToString()), "Codice diagnostico senza dati del TV");
+                }
+            }
+            var m = new FaultableMockQ90T();
+            var tv = new SamsungClient(m.Handle, "mock_secret");
+            bool cancelled = false;
+            using (var cts = new CancellationTokenSource()) {
+                var other = new Thread(() => {
+                    try { tv.ReadActiveContext(cts.Token); }
+                    catch (OperationCanceledException) { cancelled = true; }
+                });
+                bool checkedGate = false;
+                tv.CaptureStructured(false, CancellationToken.None, method => {
+                    if (checkedGate) return;
+                    checkedGate = true;
+                    int before = m.ReadCount;
+                    other.Start();
+                    cts.CancelAfter(120);
+                    Assert(other.Join(2000) && cancelled && m.ReadCount == before, "Cancellazione tra RPC senza interleaving");
+                });
+                Assert(checkedGate && m.ReadCount > 0, "Operazione composta rientrante");
+            }
+        }
+
         static void RealTvSafetyHardeningTests() {
             const string tok = "q90t_safety_token";
 
@@ -2770,6 +2809,7 @@ namespace D65Cal {
                 AuditReadingTests();
             PartialAnchorTests();
             AuditPairTests();
+            AuditRpcTests();
             Q90RegressionTests();
                 BlackReferenceTests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
