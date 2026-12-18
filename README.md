@@ -8,7 +8,7 @@ No browser wrapper, no local web server, no external installer dependencies — 
 
 ## Baseline review · December 2026
 
-Read the [consolidation audit and Q90T test procedure](docs/AUDIT-2026-12-18.md), the [post-audit remediation report](docs/AUDIT-FIX-PLAN.md), and the [updated operator manual](docs/manuale.html). The 0.6.1 PDF is historical. These reviews used simulations and software tests only.
+Read the [consolidation audit and Q90T test procedure](docs/AUDIT-2026-12-18.md), the [post-audit remediation report](docs/AUDIT-FIX-PLAN.md), the [ADIO v1 WB2 SDR experimental protocol and offline benchmark](docs/ADIO-V1-PROTOCOL.md), and the [updated operator manual](docs/manuale.html). The 0.6.1 PDF is historical. These reviews used simulations and software tests only.
 
 - The meter interval is inclusive at the floor and exclusive at the ceiling. HDR10 PQ stays absolute. MaxCLL is metadata. Invalid XYZ batches and roll-off data cannot drive calibration.
 - A percentage reduction requires matching evaluation sequences, conditions, references and validity. AutoCal uses a separate evaluation suite with strict acquisition and fixed references.
