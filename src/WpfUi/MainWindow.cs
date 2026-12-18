@@ -1358,10 +1358,12 @@ namespace D65Cal {
                 if (!string.IsNullOrEmpty(selPath)) {
                     try {
                         setup.Correction = Spectrum.EnsureCcss(selPath);
+                        setup.CorrectionIdentity = "";
                         if (selItem != null) selItem.Tag = setup.Correction;
-                    } catch { setup.Correction = ""; }
+                    } catch { setup.Correction = ""; setup.CorrectionIdentity = ""; }
                 } else {
                     setup.Correction = "";
+                    setup.CorrectionIdentity = "";
                 }
                 UpdateSpectralStatus();
             } finally {
@@ -1379,6 +1381,7 @@ namespace D65Cal {
             try {
                 if (string.IsNullOrWhiteSpace(path)) {
                     setup.Correction = "";
+                    setup.CorrectionIdentity = "";
                     CheckConditions();
                     if (persist) LocalPrefs.SaveCorrection("");
                     UpdateSpectralStatus();
@@ -1388,6 +1391,7 @@ namespace D65Cal {
                 bool wasCsv = string.Equals(Path.GetExtension(path), ".csv", StringComparison.OrdinalIgnoreCase);
                 string activeCcss = Spectrum.EnsureCcss(path);
                 setup.Correction = activeCcss;
+                setup.CorrectionIdentity = "";
                 CheckConditions();
                 if (persist) LocalPrefs.SaveCorrection(activeCcss);
                 UpdateSpectralStatus();
@@ -2234,7 +2238,7 @@ namespace D65Cal {
                 MessageBox.Show(this, "Per AutoCal reale servono sonda, segnale e TV sbloccato.", "Calibrazione");
                 return;
             }
-            if (!realTv) { cfg.Hardware = cfg.PatternOnly = false; cfg.Correction = ""; }
+            if (!realTv) { cfg.Hardware = cfg.PatternOnly = false; cfg.Correction = ""; cfg.CorrectionIdentity = ""; }
             cfg.Strategy = AcquisitionStrategy.StrictLab;
             cfg.RetryOnInstability = true;
             var opts = new CalibrationOptions {

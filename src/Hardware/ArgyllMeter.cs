@@ -207,6 +207,17 @@ namespace D65Cal {
         bool fallbackUsed;
         bool disposed;
 
+        public sealed class ResolvedCorrection {
+            public string Path = "";
+            public string Hash = "";
+            public string Label = "";
+            public string CliArg = "";
+        }
+
+        public string CorrectionPath  { get; private set; }
+        public string CorrectionHash  { get; private set; }
+        public string CorrectionLabel { get; private set; }
+
         public bool IsPersistentActive { get { return persistent && ready && proc != null && !proc.HasExited; } }
         public string BackendLabel {
             get {
@@ -215,7 +226,53 @@ namespace D65Cal {
             }
         }
 
+        internal static string ResolveCorrectionPath(string configured) {
+            if (string.IsNullOrWhiteSpace(configured)) return null;
+            string trimmed = configured.Trim();
+            if (!trimmed.EndsWith(".ccss", StringComparison.OrdinalIgnoreCase)) {
+                throw new IOException("Correzione spettrale non valida: '" + trimmed + "'. Atteso un file .ccss (nessun fallback implicito).");
+            }
+            return Path.IsPathRooted(trimmed) ? trimmed : Local.PathOf(trimmed);
+        }
+
+        internal static ResolvedCorrection PrepareCorrection(Setup c) {
+            string configured = c != null ? c.Correction : null;
+            string file = ResolveCorrectionPath(configured);
+            if (file == null) {
+                if (c != null) c.CorrectionIdentity = "";
+                return new ResolvedCorrection();
+            }
+            if (!File.Exists(file)) {
+                throw new IOException("File correzione spettrale assente: " + Path.GetFileName(file));
+            }
+            // Single read eliminates TOCTOU between validation and SHA-256 identity hash.
+            byte[] raw = File.ReadAllBytes(file);
+            string text;
+            using (var ms = new MemoryStream(raw, false))
+            using (var sr = new StreamReader(ms, Encoding.UTF8, true)) {
+                text = sr.ReadToEnd();
+            }
+            Spectrum.ValidateAnyCcss(text);
+
+            string fullPath = Path.GetFullPath(file);
+            string hash = Local.Hash(raw).Substring(0, 12);
+            string label = Path.GetFileName(fullPath) + " · " + hash;
+            if (c != null) {
+                // Preserve c.Correction path untouched; update only the derived identity label.
+                c.CorrectionIdentity = label;
+            }
+            return new ResolvedCorrection {
+                Path = fullPath,
+                Hash = hash,
+                Label = label,
+                CliArg = " -X \"" + fullPath + "\""
+            };
+        }
+
         public Argyll(Setup c, CancellationToken ct) {
+            CorrectionPath = "";
+            CorrectionHash = "";
+            CorrectionLabel = "";
             var devices = ProbeDevices(ct);
             MeterDevice chosen = null;
             if (c.MeterPort > 0) {
@@ -235,17 +292,11 @@ namespace D65Cal {
             c.Meter = chosen.Name + " · porta " + chosen.Port;
             persistent = c.PersistentMeter;
 
-            string ccssArg = "";
-            if (!string.IsNullOrEmpty(c.Correction)) {
-                string file = Path.IsPathRooted(c.Correction)
-                    ? c.Correction
-                    : Local.PathOf(c.Correction.EndsWith(".ccss", StringComparison.OrdinalIgnoreCase) ? c.Correction : "Q90T.ccss");
-                if (!File.Exists(file)) throw new IOException("File correzione spettrale assente: " + Path.GetFileName(file));
-                Spectrum.ValidateAnyCcss(File.ReadAllText(file));
-                c.CorrectionIdentity = Path.GetFileName(file) + " · " + Local.Hash(File.ReadAllBytes(file)).Substring(0, 12);
-                ccssArg = " -X \"" + file + "\"";
-            }
-            baseArgs = "-e -c " + chosen.Port + ccssArg;
+            var corr = PrepareCorrection(c);
+            CorrectionPath = corr.Path;
+            CorrectionHash = corr.Hash;
+            CorrectionLabel = corr.Label;
+            baseArgs = "-e -c " + chosen.Port + corr.CliArg;
 
             if (persistent) {
                 try {

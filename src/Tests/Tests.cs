@@ -391,6 +391,84 @@ namespace D65Cal {
             Assert(rdZero.Y > 10.0 && rdZero.Y < 40.0, "FIX-03 VirtualTv offline con black=0 funziona correttamente");
         }
 
+        static void Fix04ArgyllTests() {
+            string tmpDir = Local.Folder(@"verifiche\fix04-" + Guid.NewGuid().ToString("N").Substring(0, 6));
+            string ccssA = Path.Combine(tmpDir, "OLED_Test.ccss");
+            string ccssBom = Path.Combine(tmpDir, "OLED_BOM.ccss");
+            string ccssBad = Path.Combine(tmpDir, "Broken.ccss");
+            string sampleCcss1 =
+                "CCSS\n" +
+                "DESCRIPTOR \"Test OLED A\"\n" +
+                "SPECTRAL_BANDS 3\n" +
+                "BEGIN_DATA_FORMAT\n" +
+                "SAMPLE_ID SPEC_400 SPEC_550 SPEC_700\n" +
+                "END_DATA_FORMAT\n" +
+                "NUMBER_OF_SETS 1\n" +
+                "BEGIN_DATA\n" +
+                "1 0.1 0.8 0.2\n" +
+                "END_DATA\n";
+            string sampleCcss2 = sampleCcss1.Replace("0.8", "0.9");
+            File.WriteAllText(ccssA, sampleCcss1, new UTF8Encoding(false));
+            File.WriteAllText(ccssBom, sampleCcss1, new UTF8Encoding(true));
+            File.WriteAllText(ccssBad, "NOT_A_CCSS_HEADER\n", new UTF8Encoding(false));
+
+            // 1) Does not mutate Setup.Correction; repeated calls (reconnect/retry) keep exact path & content hash
+            var setup = new Setup { Correction = ccssA };
+            var first = Argyll.PrepareCorrection(setup);
+            string expectedHash1 = Local.Hash(File.ReadAllBytes(ccssA)).Substring(0, 12);
+            Assert(setup.Correction == ccssA, "FIX-04 Setup.Correction mai sovrascritto");
+            Assert(first.Hash == expectedHash1 && first.Path == Path.GetFullPath(ccssA) &&
+                first.Label == "OLED_Test.ccss · " + expectedHash1 && setup.CorrectionIdentity == first.Label,
+                "FIX-04 hash corrisponde al contenuto reale del CCSS e aggiorna CorrectionIdentity");
+
+            string key1 = setup.AcquisitionKey();
+            var second = Argyll.PrepareCorrection(setup);
+            Assert(setup.Correction == ccssA && second.Hash == first.Hash && second.Path == first.Path &&
+                second.Label == first.Label && setup.AcquisitionKey() == key1,
+                "FIX-04 seconda costruzione/riconnessione sullo stesso Setup mantiene path, hash e chiave cache identici");
+
+            // 2) Non-default correction persists cleanly in report (condizioni.json & report.html) after reconnect
+            using (var rep = new Report(setup, "FIX-04 Report CCSS")) {
+                rep.Complete("OK");
+                string condJson = File.ReadAllText(rep.FileName("condizioni.json"));
+                string htmlDecoded = WebUtility.HtmlDecode(File.ReadAllText(rep.FileName("report.html")));
+                var condObj = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(condJson);
+                string savedCorr = Convert.ToString(condObj["Correction"]);
+                string savedCorrId = Convert.ToString(condObj["CorrectionIdentity"]);
+                string folderToken = Path.GetFileName(tmpDir);
+                Assert(savedCorr == "OLED_Test.ccss · " + expectedHash1 && savedCorrId == savedCorr &&
+                    !condJson.Contains(folderToken) && htmlDecoded.Contains("OLED_Test.ccss · " + expectedHash1),
+                    "FIX-04 identità CCSS coerente in condizioni.json e report.html senza esporre path completo");
+            }
+
+            // 3) Modifying CCSS content changes hash and invalidates AcquisitionKey
+            File.WriteAllText(ccssA, sampleCcss2, new UTF8Encoding(false));
+            var afterEdit = Argyll.PrepareCorrection(setup);
+            string expectedHash2 = Local.Hash(File.ReadAllBytes(ccssA)).Substring(0, 12);
+            Assert(afterEdit.Hash == expectedHash2 && afterEdit.Hash != first.Hash && setup.AcquisitionKey() != key1,
+                "FIX-04 cambio contenuto CCSS aggiorna hash e invalida AcquisitionKey");
+
+            // 4) UTF-8 BOM CCSS validates cleanly in single read and hashes raw bytes
+            var bomSetup = new Setup { Correction = ccssBom };
+            var bomRes = Argyll.PrepareCorrection(bomSetup);
+            Assert(bomRes.Hash == Local.Hash(File.ReadAllBytes(ccssBom)).Substring(0, 12), "FIX-04 CCSS con UTF-8 BOM gestito in lettura singola");
+
+            // 5) Non-.ccss value (including label format or arbitrary string) throws IOException — NEVER falls back to Q90T.ccss!
+            Throws<IOException>(() => Argyll.PrepareCorrection(new Setup { Correction = "OLED_Test.ccss · " + expectedHash1 }));
+            Throws<IOException>(() => Argyll.PrepareCorrection(new Setup { Correction = "Q90T" }));
+            Throws<IOException>(() => Argyll.PrepareCorrection(new Setup { Correction = "profile.txt" }));
+            // Missing .ccss -> IOException
+            Throws<IOException>(() => Argyll.PrepareCorrection(new Setup { Correction = Path.Combine(tmpDir, "missing.ccss") }));
+            // Invalid CCSS syntax -> FormatException
+            Throws<FormatException>(() => Argyll.PrepareCorrection(new Setup { Correction = ccssBad }));
+
+            // 6) Clearing Correction resets CorrectionIdentity so stale identity cannot pollute cache/report
+            setup.Correction = "";
+            var emptyRes = Argyll.PrepareCorrection(setup);
+            Assert(emptyRes.Path == "" && emptyRes.Hash == "" && setup.CorrectionIdentity == "",
+                "FIX-04 rimozione correzione azzera CorrectionIdentity");
+        }
+
         static void HardwareDriverTests() {
             Near(Argyll.Parse(" Result is XYZ: 1.1 2.2e+1 3.3, Yxy: ...").Y, 22);
             Near(Argyll.Detect("  3 = 'usb: Datacolor Spyder5'"), 3);
@@ -3133,6 +3211,7 @@ namespace D65Cal {
                 Fix01CctDuvTests();
                 Fix02MatrixInvertTests();
                 Fix03Bt1886Tests();
+                Fix04ArgyllTests();
                 HardwareDriverTests();
                 SamsungReadWriteTests();
                 GuardsAndExposureTests();
