@@ -92,6 +92,7 @@ namespace D65Cal {
         public double MeasuredBlack;
         public const double HcfrFallbackNit = 0.012;
         public bool BlackFallback; // Confirmed by the operator after a failed measurement. Never a probe sample.
+        public bool BlackBelowFloor;
         public double HdrDiffuseWhite;
         public double HdrLinearPeak;
         public double DarkThreshold;
@@ -182,7 +183,8 @@ namespace D65Cal {
                 if (OverrideSdrBlack) return "impostato dall’utente";
                 if (BlackFallback) return "sostitutivo HCFR 0,012 nit · nero non misurato";
                 if (double.IsNaN(MeasuredBlack)) return "nero da misurare";
-                return MeasuredBlack < Floor ? "misurato sotto soglia · indicativo" : "misurato";
+                if (MeasuredBlack == 0) return "zero misurato · indicativo";
+                return BlackBelowFloor || MeasuredBlack < Floor ? "misurato sotto soglia · indicativo" : "misurato";
             }
         }
 
@@ -211,10 +213,11 @@ namespace D65Cal {
             MeasuredWhite = from.MeasuredWhite;
             MeasuredBlack = from.MeasuredBlack;
             BlackFallback = from.BlackFallback;
+            BlackBelowFloor = from.BlackBelowFloor;
         }
 
         public void ClearSdrAnchor() {
-            BlackFallback = false;
+            BlackFallback = BlackBelowFloor = false;
             MeasuredWhite = double.NaN;
             MeasuredBlack = double.NaN;
         }
@@ -401,9 +404,15 @@ namespace D65Cal {
             get { return Quality == ReadingQuality.StableAverage && !RollOff && Flag == ""; }
         }
 
+        public bool AboveMaxCLL;
+
+        internal static bool ValidXYZ(V v) {
+            return v.Min >= 0 && !double.IsNaN(v.Max) && !double.IsInfinity(v.Max);
+        }
+
         public Reading(Setup c, Patch p, V[] raw, string phase = "") {
             P = p;
-            Raw = raw;
+            Raw = raw = raw ?? new V[0];
             Phase = phase;
             RadialError = double.NaN;
             Gamma = double.NaN;
@@ -415,11 +424,29 @@ namespace D65Cal {
             Flag = "";
             Advice = "";
 
-            XYZ = raw.Aggregate(new V(), (a, b) => a + b) * (1.0 / raw.Length);
-            xyY = XYZ.XYy();
-            UV = Science.UV(XYZ);
             TargetXyY = p.Target.XYy();
             TargetUV = Science.UV(p.Target);
+            // Compare the quantized stimulus, never the meter reading, with content metadata.
+            AboveMaxCLL = c.Hdr && p.CLL > 0 &&
+                Math.Max(p.Codes.Max, p.Area < 100 ? p.Back : 0) > c.Code(c.Encode(p.CLL));
+            Balance = new V(double.NaN, double.NaN, double.NaN);
+            if (!(c.Floor >= 0 && c.Ceiling > c.Floor) || double.IsInfinity(c.Ceiling))
+                Flag = "Soglie sonda non valide";
+            else if (raw.Length == 0 || raw.Any(v => !ValidXYZ(v))) Flag = "XYZ non valido";
+            else if (raw.Any(v => v.Y >= c.Ceiling)) Flag = "Oltre soglia · saturazione possibile";
+            if (Flag == "") {
+                XYZ = raw.Aggregate(new V(), (a, b) => a + b) * (1.0 / raw.Length);
+                if (!ValidXYZ(XYZ)) Flag = "Media XYZ non valida";
+            }
+            if (Flag != "") {
+                Quality = ReadingQuality.OutOfRange;
+                XYZ = xyY = UV = Deviation = Balance;
+                Noise = Delta = Sigma = Relative = double.NaN;
+                Advice = BuildAdvice(c, p);
+                return;
+            }
+            xyY = XYZ.XYy();
+            UV = Science.UV(XYZ);
             Delta = c.Delta(XYZ, p.Target);
 
             var ss = new V();
@@ -431,22 +458,16 @@ namespace D65Cal {
             Sigma = Deviation.Y;
             Relative = p.Target.Y > 0.0 ? 100.0 * (XYZ.Y / p.Target.Y - 1.0) : double.NaN;
 
-            // Experimental 3-tier low-light stability evaluation + clean separation of SingleValid vs Unstable vs DarkChromaUncertain
-            if (c.Hdr && p.Linear.Max > p.CLL * 1.01) {
-                Flag = "Stimolo oltre MaxCLL";
+            if (!ValidXYZ(Deviation) || double.IsNaN(Delta + Noise) || double.IsInfinity(Delta + Noise)) {
+                Flag = "Calcolo fuori intervallo";
                 Quality = ReadingQuality.OutOfRange;
-            }
-            if (raw.Any(v => v.Min < 0.0 || double.IsNaN(v.Max) || double.IsInfinity(v.Max))) {
-                Flag = "XYZ non valido";
-                Quality = ReadingQuality.OutOfRange;
-            } else if (raw.Any(v => v.Y >= c.Ceiling)) {
-                Flag = "Oltre soglia · saturazione possibile";
-                Quality = ReadingQuality.OutOfRange;
-            } else if (Flag == "" && raw.Any(v => v.Y < c.Floor)) {
+                Noise = double.NaN;
+            } else if (raw.Any(v => v.Y < c.Floor)) {
                 Quality = ReadingQuality.BelowMeterFloor;
                 Flag = "Sotto soglia sonda";
                 Advice = "Y indicativa. Esclusa da ΔE, gamma e punteggio AutoCal.";
-                Delta = double.NaN;
+                Delta = Relative = Noise = double.NaN;
+                xyY = UV = Balance;
                 return;
             } else if (Flag == "") {
                 if (raw.Length < 2) {
@@ -483,6 +504,13 @@ namespace D65Cal {
                 }
             }
 
+            if (!IsChromaticValid) {
+                Delta = double.NaN;
+                xyY = UV = Balance;
+                if (!IsPhotometricValid) Relative = double.NaN;
+                Advice = BuildAdvice(c, p);
+                return;
+            }
             if (!p.Grey && XYZ.Y > 0.0) {
                 V center = Science.UV(Science.D65);
                 RadialError = (UV - center).Norm - (TargetUV - center).Norm;
@@ -502,7 +530,7 @@ namespace D65Cal {
                 }
             }
 
-            Advice = BuildAdvice(c, p);
+            Advice = (AboveMaxCLL ? "Stimolo oltre MaxCLL · " : "") + BuildAdvice(c, p);
         }
 
         string BuildAdvice(Setup c, Patch p) {
@@ -563,6 +591,7 @@ namespace D65Cal {
                 { "cct", Clean(Temperature) },
                 { "duv", Clean(Duv) },
                 { "rollOff", RollOff },
+                { "aboveMaxCLL", AboveMaxCLL },
                 { "gamutClipped", GamutClipped },
                 { "quality", Quality.ToString() },
                 { "photoValid", IsPhotometricValid },

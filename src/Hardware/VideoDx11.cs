@@ -256,7 +256,7 @@ namespace D65Cal {
         public void Draw(Patch patch) {
             ValidateOutput();
             if (cfg.Hdr) {
-                var meta = Metadata.Make(patch.Master, patch.CLL, cfg.Fall);
+                var meta = Metadata.Make(patch.Master, patch.CLL, patch.Fall);
                 Check(Method<SetMetaDel>(swap4, SLOT_SWAPCHAIN4_SETHDRMETADATA)(
                     swap4, DXGI_HDR_METADATA_TYPE_HDR10, Marshal.SizeOf(typeof(Metadata)), ref meta));
             }

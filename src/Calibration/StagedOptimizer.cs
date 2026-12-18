@@ -335,6 +335,7 @@ namespace D65Cal {
             Stop.ThrowIfCancellationRequested();
             ClearAnchorCache();
             if (includeBlack) {
+                C.BlackBelowFloor = false;
                 C.MeasuredBlack = double.NaN;
                 C.BlackFallback = false;
                 includeBlack = !C.OverrideSdrBlack;
@@ -413,7 +414,7 @@ namespace D65Cal {
                             try {
                                 string bLbl = string.Format(CultureInfo.InvariantCulture, "replica {0}/{1} su Ancoraggio Nero 0%", i + 1, targetNB);
                                 V bx = ReadWithPatchBudget(blackPatch, bWatch, patchLimitMs, bLbl);
-                                if (bx.Min >= 0 && !double.IsInfinity(bx.Max) && bx.Y < C.Ceiling && bx.Y < C.EffectiveWhite * 0.15) {
+                            if (Reading.ValidXYZ(bx) && bx.Y < C.Ceiling && bx.Y < C.EffectiveWhite * 0.15) {
                                     bSamples.Add(bx);
                                     if (Log != null) Log(string.Format(CultureInfo.InvariantCulture,
                                         "Nero 0% · replica {0} · XYZ {1:R} {2:R} {3:R}", i + 1, bx.X, bx.Y, bx.Z));
@@ -437,7 +438,15 @@ namespace D65Cal {
                                 bWatch.Elapsed.TotalSeconds, curMean, curSig, 0, 0);
                         }
                         Stop.ThrowIfCancellationRequested();
-                        if (bSamples.Count > 0) break;
+                    if (bSamples.Count == targetNB) {
+                        var check = new Reading(C, blackPatch, bSamples.ToArray(), "Ancoraggio");
+                        if (check.IsPhotometricValid || check.Quality == ReadingQuality.BelowMeterFloor) {
+                            C.BlackBelowFloor = check.Quality == ReadingQuality.BelowMeterFloor;
+                            break;
+                        }
+                        failure = check.Flag;
+                    }
+                    bSamples.Clear(); // Never mix attempts or accept a partial set after timeout.
                         var choice = OnMissingBlack == null ? BlackFailureAction.Abort : OnMissingBlack(failure);
                         Stop.ThrowIfCancellationRequested();
                         if (choice == BlackFailureAction.Retry) continue;
@@ -480,6 +489,10 @@ namespace D65Cal {
                         "Ancoraggio SDR Relative Y · Bianco = {0:F2} nit ({1}x, σ={2:F3}) · Nero = {3:F4} nit ({4}x{5})",
                         C.EffectiveWhite, wRaw != null ? wRaw.Length : nW, wRead.Sigma, C.EffectiveBlack, nB, bSigTxt));
                 }
+            } catch {
+                ClearAnchorCache();
+                C.ClearSdrAnchor();
+                throw;
             } finally {
                 CurrentPatchIndex = prevIdx;
                 TotalPatchCount = prevTot;

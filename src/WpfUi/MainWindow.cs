@@ -61,7 +61,7 @@ namespace D65Cal {
                 Stimolo = r.P.Name,
                 Fase = r.Phase,
                 YRif = r.P.Target.Y.ToString("F2", inv),
-                YNit = r.XYZ.Y.ToString(r.Quality == ReadingQuality.BelowMeterFloor ? "F5" : "F3", inv),
+                YNit = double.IsNaN(r.XYZ.Y) ? "—" : r.XYZ.Y.ToString(r.Quality == ReadingQuality.BelowMeterFloor ? "F5" : "F3", inv),
                 DeltaE = double.IsNaN(r.Delta) ? "—" : r.Delta.ToString("F2", inv),
                 Gamma = double.IsNaN(r.Gamma) ? "—" : r.Gamma.ToString("F2", inv),
                 RPct = r.P.Grey && !double.IsNaN(r.Delta) && r.XYZ.Y > 0 ? r.Balance.X.ToString("F1", inv) : "—",
@@ -2335,7 +2335,7 @@ namespace D65Cal {
             string cctTxt = double.IsNaN(r.Temperature) ? "—"
                 : r.Temperature.ToString("F0", inv) + " K" + (double.IsNaN(r.Duv) ? "" : " (" + r.Duv.ToString("+0.0000;-0.0000", inv) + ")");
             txtLiveMetrics.Text = string.Format(inv, "Y: {0:F4} nit ({1:F2})  ·  CCT: {2}  ·  xy: {3}",
-                r.XYZ.Y, r.P.Target.Y, cctTxt,
+                double.IsNaN(r.XYZ.Y) ? "—" : r.XYZ.Y.ToString("F4", inv), r.P.Target.Y, cctTxt,
                 double.IsNaN(r.xyY.X) ? "—" : r.xyY.X.ToString("F4", inv) + "/" + r.xyY.Y.ToString("F4", inv));
             txtLiveDelta.Text = double.IsNaN(r.Delta) ? "ΔE —" : "ΔE " + r.Delta.ToString("F2", inv);
             var dBrush = double.IsNaN(r.Delta) ? StudioTheme.Warn : r.Delta <= (setup.Hdr ? 2.0 : 1.5) ? StudioTheme.Good : r.Delta <= (setup.Hdr ? 4.0 : 3.0) ? StudioTheme.Warn : StudioTheme.Bad;
@@ -2352,7 +2352,7 @@ namespace D65Cal {
             }
 
             // Update Page 4 Luminance KPIs
-            kpiLumY.Text = r.XYZ.Y.ToString("F2", inv) + " nit";
+            kpiLumY.Text = double.IsNaN(r.XYZ.Y) ? "—" : r.XYZ.Y.ToString("F2", inv) + " nit";
             kpiLumTarget.Text = r.P.Target.Y.ToString("F2", inv) + " nit";
             kpiLumErr.Text = double.IsNaN(r.Relative) ? "—" : r.Relative.ToString("+0.0;-0.0", inv) + "%";
             kpiLumGamma.Text = double.IsNaN(r.Gamma) ? "—" : r.Gamma.ToString("F2", inv);
@@ -2382,7 +2382,8 @@ namespace D65Cal {
                     kpiPreAvg.Text = string.Format(inv, "N/D (0/{0})", ps.TotalCount);
                     kpiPreMax.Text = "N/D";
                 }
-                kpiPrePeak.Text = preReadings.Max(r => r.XYZ.Y).ToString("F1", inv);
+                var photo = preReadings.Where(r => r.IsPhotometricValid).ToList();
+                kpiPrePeak.Text = photo.Count == 0 ? "—" : photo.Max(r => r.XYZ.Y).ToString("F1", inv);
                 kpiPreGamut.Text = FormatGamut(preReadings);
             }
 
@@ -2392,11 +2393,13 @@ namespace D65Cal {
             var greys = active.Where(r => r.P.Grey && r.XYZ.Y >= 0 && (r.IsPhotometricValid || r.Quality == ReadingQuality.BelowMeterFloor)).ToList();
             kpiDynBlack.Text = kpiDynWhite.Text = kpiDynContrast.Text = "—";
             kpiDynContrast.ToolTip = null;
-            if (greys.Count >= 2) {
-                double minY = greys.Min(r => r.XYZ.Y), maxY = greys.Max(r => r.XYZ.Y);
+            var dark = greys.LastOrDefault(r => r.P.Codes.Max == setup.Code(0));
+            var white = greys.LastOrDefault(r => r.IsPhotometricValid && r.P.Codes.Min == setup.Code(1));
+            if (dark != null && white != null && dark.P.Area == white.P.Area && dark.P.Back == white.P.Back) {
+                double minY = dark.XYZ.Y, maxY = white.XYZ.Y;
                 kpiDynBlack.Text = minY.ToString("F4", inv);
                 kpiDynWhite.Text = maxY.ToString("F1", inv);
-                bool indicative = greys.Any(r => r.Quality == ReadingQuality.BelowMeterFloor);
+                bool indicative = dark.Quality == ReadingQuality.BelowMeterFloor;
                 kpiDynContrast.Text = minY > 0 ? string.Format(inv, "{0}{1:N0} : 1", indicative ? "≈ " : "", maxY / minY) : "N/D";
                 if (indicative) kpiDynContrast.ToolTip = "Contrasto indicativo. Nero sotto soglia, dipendente dal pattern e dal local dimming (FALD).";
             }
@@ -2492,7 +2495,7 @@ namespace D65Cal {
         }
 
         static string FormatGamut(List<Reading> list) {
-            var g = list.Where(r => r.P.PrimarySweep && r.Flag == "").GroupBy(r => r.P.Name.Split('·').Last()).FirstOrDefault();
+            var g = list.Where(r => r.P.PrimarySweep && r.IsChromaticValid).GroupBy(r => r.P.Name.Split('·').Last()).FirstOrDefault();
             if (g == null) return "—";
             var prim = g.OrderBy(r => r.P.Color).ToArray();
             if (prim.Length != 3) return "—";

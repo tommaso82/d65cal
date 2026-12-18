@@ -25,8 +25,10 @@ namespace D65Cal {
         }
 
         public void SetData(IEnumerable<Reading> readings, IEnumerable<Reading> preOverlay, Setup setup) {
-            Data = readings != null ? readings.Where(r => !double.IsNaN(r.Delta)).ToList() : new List<Reading>();
-            PreData = preOverlay != null ? preOverlay.Where(r => !double.IsNaN(r.Delta)).ToList() : null;
+            Func<Reading, bool> usable = r => this is GammaChart && r.P.IsHdr
+                ? r.IsPhotometricValid : r.IsChromaticValid && !double.IsNaN(r.Delta);
+            Data = readings != null ? readings.Where(usable).ToList() : new List<Reading>();
+            PreData = preOverlay != null ? preOverlay.Where(usable).ToList() : null;
             Cfg = setup ?? new Setup();
             InvalidateVisual();
         }

@@ -1905,6 +1905,40 @@ namespace D65Cal {
             Near(setup.EffectiveBlack, 0.015);
         }
 
+        static void AuditReadingTests() {
+            var c = new Setup { Floor = 0.1, Ceiling = 200 };
+            var p = Patterns.Gray(c, 50);
+            var ok = Science.D65 * 10;
+            foreach (var bad in new[] { new V(-1, 1, 1), new V(1, double.NaN, 1), new V(0, 0, double.PositiveInfinity), Science.D65 * 200 }) {
+                var r = new Reading(c, p, new[] { ok, bad });
+                Assert(r.Quality == ReadingQuality.OutOfRange && !r.IsPhotometricValid && double.IsNaN(r.Delta)
+                    && double.IsNaN(r.Gamma) && r.Raw.Length == 2, "Replica non valida esclusa prima dei calcoli");
+            }
+            Assert(new Reading(c, p, new V[0]).Quality == ReadingQuality.OutOfRange, "Serie vuota");
+            Assert(new Reading(c, p, new[] { ok, Science.D65 * 0.099 }).Quality == ReadingQuality.BelowMeterFloor, "Floor su ogni replica");
+            c.Floor = double.NaN;
+            Assert(!new Reading(c, p, new[] { ok, ok }).IsAutoCalValid, "Soglia invalida");
+            c.Hdr = true; c.Floor = 0.1; c.CLL = 100; c.HdrLinearPeak = 300;
+            var hdr = Patterns.Gray(c, 150);
+            Assert(new Reading(c, hdr, new[] { ok, ok }).IsAutoCalValid, "MaxCLL non determina la saturazione della sonda");
+        }
+
+        static void PartialAnchorTests() {
+            var cfg = new Setup { Floor = 0.1, Ceiling = 200, DarkRepeat = 4, RelativeSdr = true };
+            int n = 0;
+            var meter = new ScriptedMeter { Next = (p, i) => {
+                if (p.Codes.Max > 0) return Science.D65 * 100;
+                if (++n == 2) throw new TimeoutException();
+                return Science.D65 * 0.01;
+            } };
+            var engine = new Engine { C = cfg, Meter = meter };
+            Throws<InvalidDataException>(() => engine.AnchorSdr(true, true));
+            Assert(!cfg.HasSdrAnchor && double.IsNaN(cfg.MeasuredBlack), "Anchor parziale rimosso");
+            cfg.Hdr = true; cfg.CLL = 100; cfg.HdrLinearPeak = 120;
+            var r = new Reading(cfg, Patterns.Gray(cfg, 150), new[] { Science.D65 * 130 });
+            Assert(r.AboveMaxCLL && r.RollOff && r.IsPhotometricValid && !r.IsAutoCalValid && double.IsNaN(r.Delta), "Roll-off fotometrico distinto da MaxCLL");
+        }
+
         static void RealTvSafetyHardeningTests() {
             const string tok = "q90t_safety_token";
 
@@ -2704,7 +2738,9 @@ namespace D65Cal {
                 Hardening061Tests();
                 CustomSdrGammaTests();
                 RealTvSafetyHardeningTests();
-                Q90RegressionTests();
+                AuditReadingTests();
+            PartialAnchorTests();
+            Q90RegressionTests();
                 BlackReferenceTests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {

@@ -47,7 +47,7 @@ namespace D65Cal {
             table = Writer("risultati.csv");
             raw = Writer("campioni.csv");
             raw.WriteLine("id,replica,X,Y,Z");
-            table.WriteLine("id,fase,stimolo,R,G,B,area_pct,sfondo,master_nit,MaxCLL,MaxFALL,Xrif,Yrif,Zrif,X,Y,Z,x,y,sdX,sdY,sdZ,deltaE,rumoreDE,errore_nit,errore_pct,gamma,CCT_K,Duv,roll_off,gamut_clip,valido,R_pct,G_pct,B_pct,delta_raggio_uv,stato,consiglio,qualita,foto_valido,croma_valido,gamma_target");
+            table.WriteLine("id,fase,stimolo,R,G,B,area_pct,sfondo,master_nit,MaxCLL,MaxFALL,Xrif,Yrif,Zrif,X,Y,Z,x,y,sdX,sdY,sdZ,deltaE,rumoreDE,errore_nit,errore_pct,gamma,CCT_K,Duv,roll_off,gamut_clip,valido,R_pct,G_pct,B_pct,delta_raggio_uv,stato,consiglio,qualita,foto_valido,croma_valido,gamma_target,oltre_MaxCLL,origine_nero");
             Log(job + " | " + c.Context + (c.Hdr ? "" : " | " + c.GammaShortLabel) + " | " + Name);
         }
 
@@ -80,14 +80,14 @@ namespace D65Cal {
             }
             table.WriteLine(Csv(
                 id, phase, p.Name, p.Codes.X, p.Codes.Y, p.Codes.Z, p.Area, p.Back,
-                c.Hdr ? p.Master : 0, c.Hdr ? p.CLL : 0, c.Hdr ? c.Fall : 0,
+                c.Hdr ? p.Master : 0, c.Hdr ? p.CLL : 0, c.Hdr ? p.Fall : 0,
                 p.Target.X, p.Target.Y, p.Target.Z, r.XYZ.X, r.XYZ.Y, r.XYZ.Z, r.xyY.X, r.xyY.Y,
                 r.Deviation.X, r.Sigma, r.Deviation.Z, double.IsNaN(r.Delta) ? null : (object)r.Delta, r.Noise, r.XYZ.Y - p.Target.Y,
                 r.Relative, double.IsNaN(r.Gamma) ? null : (object)r.Gamma, r.Temperature, r.Duv, r.RollOff ? 1 : 0, r.GamutClipped ? 1 : 0, r.IsStatisticValid ? 1 : 0,
                 r.Balance.X, r.Balance.Y, r.Balance.Z,
                 r.RadialError, r.Flag, r.Advice,
                 r.Quality.ToString(), r.IsPhotometricValid ? 1 : 0, r.IsChromaticValid ? 1 : 0,
-                c.Hdr ? "PQ" : (c.IsBt1886 ? "BT.1886" : c.EffectiveGamma.ToString("F2", CultureInfo.InvariantCulture))));
+                c.Hdr ? "PQ" : (c.IsBt1886 ? "BT.1886" : c.EffectiveGamma.ToString("F2", CultureInfo.InvariantCulture)), r.AboveMaxCLL, c.BlackReferenceLabel));
 
             if (phase.StartsWith("Prova") || phase == "Base" || phase == "Conferma") return;
             if (!series.ContainsKey(phase)) series[phase] = new List<Reading>();
@@ -109,6 +109,7 @@ namespace D65Cal {
         }
 
         public void Complete(string status) {
+            Local.VerifiedOverwrite(FileName("condizioni.json"), new JavaScriptSerializer().Serialize(c));
             if (!string.IsNullOrWhiteSpace(LutSessionSummary)) Log(LutSessionSummary);
             Log(status);
             if (SignalCheck != null || !string.IsNullOrWhiteSpace(LutSessionSummary)) {
@@ -242,13 +243,16 @@ namespace D65Cal {
                 }
                 if (chartRows.Count(r => r.P.Grey && r.XYZ.Y > 0) >= 2) {
                     AppendRgbBalanceSvg(b, chartRows, inv);
-                    AppendLuminanceSvg(b, rows, inv);
+            }
+            var photoRows = rows.Where(r => r.IsPhotometricValid).ToList();
+            if (photoRows.Count(r => r.P.Grey && r.XYZ.Y > 0) >= 2) {
+                AppendLuminanceSvg(b, photoRows, inv);
                 }
                 b.Append("</div>");
 
                 foreach (var g in rows.Where(r => r.P.PrimarySweep).GroupBy(r => r.P.Name.Split('·').Last())) {
                     var prim = g.OrderBy(r => r.P.Color).ToArray();
-                    if (prim.Length == 3 && prim.All(r => r.Flag == "")) {
+                    if (prim.Length == 3 && prim.All(r => r.IsChromaticValid)) {
                         var xyz = prim.Select(r => r.XYZ);
                         b.AppendFormat(inv, "<p>Copertura gamut CIE 1931 xy ({0}) · Rec.709: <strong>{1:F1}%</strong> · P3-D65: <strong>{2:F1}%</strong> · BT.2020: <strong>{3:F1}%</strong></p>",
                             Html(g.Key.Trim()), Gamut.Coverage(xyz, Science.R709), Gamut.Coverage(xyz, Science.P3), Gamut.Coverage(xyz, Science.R2020));
@@ -261,7 +265,8 @@ namespace D65Cal {
                         ? string.Format(inv, "{0:F1}/{1:F1}/{2:F1}", r.Balance.X, r.Balance.Y, r.Balance.Z)
                         : "—";
                     b.AppendFormat(inv, "<tr><td>{0}</td><td>{1:F3}</td><td>{2:F3}</td><td>{3:F2}</td><td>{4:F4}</td><td>{5:F4}</td><td>{6:F4}</td><td>{7}</td><td>{8}</td><td>{9}</td><td>{10}</td><td style='text-align:left'>{11}</td></tr>",
-                        Html(r.P.Name), r.P.Target.Y, r.XYZ.Y, double.IsNaN(r.Delta) ? "—" : r.Delta.ToString("F2", inv), r.Sigma,
+                    Html(r.P.Name), r.P.Target.Y, double.IsNaN(r.XYZ.Y) ? "—" : r.XYZ.Y.ToString("F5", inv),
+                    double.IsNaN(r.Delta) ? "—" : r.Delta.ToString("F2", inv), double.IsNaN(r.Sigma) ? "—" : r.Sigma.ToString("F4", inv),
                         double.IsNaN(r.xyY.X) ? "—" : r.xyY.X.ToString("F4", inv), double.IsNaN(r.xyY.Y) ? "—" : r.xyY.Y.ToString("F4", inv), rgbCol,
                         double.IsNaN(r.Temperature) ? "—" : r.Temperature.ToString("F0", inv),
                         double.IsNaN(r.Duv) ? "—" : r.Duv.ToString("+0.0000;-0.0000", inv),
