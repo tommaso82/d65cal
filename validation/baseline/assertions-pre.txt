@@ -1,0 +1,9 @@
+﻿[1/3] Compilazione D65Cal.exe (WPF nativo x64)...
+[2/3] Compilazione Test.exe...
+[3/3] Esecuzione test automatici...
+Ottimizzazione a stadi (D65Cal):
+  SDR  normal  RMS 1.6119 -> 0.8551  (155 prove, 238 patch reads)
+  SDR  multi   RMS 1.6119 -> 0.6696  (180 prove, 276 patch reads)
+  HDR  normal  RMS 4.0155 -> 0.9029  (180 prove, 260 patch reads)
+  HDR  multi   RMS 4.0155 -> 1.5244  (180 prove, 267 patch reads)
+OK · 1220 controlli superati
