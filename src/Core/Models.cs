@@ -151,6 +151,21 @@ namespace D65Cal {
             WorkflowId = "sdr-rec709";
             Manual = V.Grey(128);
         }
+        public string SignalIdentity = "";
+
+        // Anchor values are deliberately separate. They may change while measuring the white.
+        public string AcquisitionKey() {
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            object[] fields = { Hdr, Limited, Limited && LimitedPassthrough, Hardware, PatternOnly, Panel,
+                Input, Mode, MeterPort, Meter, Correction, SignalIdentity, PersistentMeter, Strategy,
+                Repeat, DarkRepeat, DarkThreshold, Delay, PatchTimeoutSec, RetryOnInstability, Floor, Ceiling,
+                Area, Background, Constant, Constant ? Apl : 0, CmsStimulus75,
+                Hdr ? Master : 0, Hdr ? CLL : 0, Hdr ? Fall : 0,
+                Hdr ? HdrDiffuseWhite : White, Hdr ? HdrLinearPeak : EffectiveGamma,
+                !Hdr && TempLinearLutSdr, !Hdr && RelativeSdr, !Hdr && OverrideSdrBlack, Hdr ? 0 : Black };
+            return string.Join("|", fields.Select(v => v is double ? ((double)v).ToString("R", inv)
+                : Uri.EscapeDataString(Convert.ToString(v, inv) ?? "")));
+        }
 
         public Setup Clone() {
             return (Setup)MemberwiseClone();
@@ -310,7 +325,7 @@ namespace D65Cal {
         public int Fall;
         public int Color;
         public bool IsHdr;
-        public bool IsLimited;
+        public bool IsLimited, Passthrough;
         public double GammaSetting;
         public bool PrimarySweep;
         public bool Grey;
@@ -327,6 +342,7 @@ namespace D65Cal {
             Color = color;
             IsHdr = cfg.Hdr;
             IsLimited = cfg.Limited;
+            Passthrough = cfg.Limited && cfg.LimitedPassthrough;
             GammaSetting = cfg.Hdr ? -1.0 : cfg.EffectiveGamma;
             Area = area > 0 ? area : cfg.Area;
             Master = master > 0 ? master : cfg.Master;
@@ -376,6 +392,7 @@ namespace D65Cal {
         public bool RollOff;
         public bool GamutClipped;
         public ReadingQuality Quality;
+        public readonly string Conditions, Reference;
         public string Flag;
         public string Advice;
         public V[] Raw;
@@ -412,6 +429,10 @@ namespace D65Cal {
 
         public Reading(Setup c, Patch p, V[] raw, string phase = "") {
             P = p;
+            Conditions = c.AcquisitionKey();
+            Reference = c.Hdr ? "PQ" : c.EffectiveWhite.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
+                + "|" + c.EffectiveBlack.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
+                + "|" + c.BlackReferenceLabel + "|" + c.HasSdrAnchor;
             Raw = raw = raw ?? new V[0];
             Phase = phase;
             RadialError = double.NaN;
@@ -624,6 +645,7 @@ namespace D65Cal {
         public double PostMax;
         public double ImprovementPct;
         public bool ReferenceShifted;
+        public bool Comparable;
         public bool HasCommon { get { return CommonValidCount > 0; } }
     }
 
@@ -645,9 +667,10 @@ namespace D65Cal {
         public static string PatchKey(Patch p) {
             if (p == null) return "";
             return string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                "{0}|hdr={1}|lim={2}|tf={3:0.##}|{4:0},{5:0},{6:0}|a={7:0.##}|bg={8:0}|m={9}|cll={10}|fall={11}|g={12}",
+                "{0}|hdr={1}|lim={2}|tf={3:0.##}|{4:0},{5:0},{6:0}|a={7:R}|bg={8:0}|m={9}|cll={10}|fall={11}|g={12}|pass={13}",
                 p.Name ?? "", p.IsHdr ? 1 : 0, p.IsLimited ? 1 : 0, p.GammaSetting,
-                p.Codes.X, p.Codes.Y, p.Codes.Z, p.Area, p.Back, p.Master, p.CLL, p.Fall, p.Grey ? 1 : 0);
+                p.Codes.X, p.Codes.Y, p.Codes.Z, p.Area, p.Back, p.IsHdr ? p.Master : 0,
+                p.IsHdr ? p.CLL : 0, p.Fall, p.Grey ? 1 : 0, p.Passthrough);
         }
 
         // Strict Pre vs Post comparison on the exact intersection of physically identical patches valid in BOTH sessions.
@@ -695,12 +718,20 @@ namespace D65Cal {
             }
 
             res.CommonValidCount = commonPre.Count;
+            // Sequence order matters on displays with thermal memory and local dimming.
+            res.Comparable = res.HasCommon && pre.Count == post.Count && pre.Zip(post, (a, b) =>
+                PatchKey(a.P) == PatchKey(b.P) && a.Conditions == b.Conditions && a.Reference == b.Reference
+                && a.P.Target.X == b.P.Target.X && a.P.Target.Y == b.P.Target.Y && a.P.Target.Z == b.P.Target.Z
+                && a.Quality == b.Quality && (a.IsStatisticValid || a.RollOff && a.IsPhotometricValid
+                    || a.Quality == ReadingQuality.BelowMeterFloor || a.Quality == ReadingQuality.DarkChromaUncertain))
+                .All(match => match);
             if (commonPre.Count > 0) {
                 res.PreAvg = commonPre.Average(r => r.Delta);
                 res.PreMax = commonPre.Max(r => r.Delta);
                 res.PostAvg = commonPost.Average(r => r.Delta);
                 res.PostMax = commonPost.Max(r => r.Delta);
-                res.ImprovementPct = res.PreAvg > 0.0 ? 100.0 * (res.PreAvg - res.PostAvg) / res.PreAvg : 0.0;
+                // Kept for consumers of the exploratory intersection. Display only when Comparable.
+                if (res.PreAvg > 0) res.ImprovementPct = 100.0 * (res.PreAvg - res.PostAvg) / res.PreAvg;
             }
             return res;
         }

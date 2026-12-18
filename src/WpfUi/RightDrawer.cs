@@ -20,7 +20,7 @@ namespace D65Cal {
 
         // Callbacks into MainWindow
         public Action OnCloseRequested;
-        public Action OnSetupChanged;
+        public Action OnSetupChanged, OnAnchorReset;
         public Action<double, double> OnSdrGammaChanged;
         public Action OnProbeMeter;
         public Action OnBrowseCcss;
@@ -159,6 +159,12 @@ namespace D65Cal {
             CbMeter = new ComboBox();
             CbMeter.Items.Add("Auto (prima sonda)");
             CbMeter.SelectedIndex = 0;
+            CbMeter.SelectionChanged += (s, e) => {
+                var item = CbMeter.SelectedItem as ComboBoxItem;
+                if (suppressingEvents || !CbMeter.IsEnabled || item == null || !(item.Tag is int)) return;
+                cfg.MeterPort = (int)item.Tag;
+                if (OnSetupChanged != null) OnSetupChanged();
+            };
             row.Children.Add(CbMeter);
             sp.Children.Add(row);
 
@@ -219,7 +225,10 @@ namespace D65Cal {
             CbDisplay.SelectionChanged += (s, e) => {
                 if (suppressingEvents) return;
                 var it = CbDisplay.SelectedItem as ComboBoxItem;
-                if (it != null && it.Tag is string) cfg.Panel = (string)it.Tag;
+                if (it != null && it.Tag is string && cfg.Panel != (string)it.Tag) {
+                    cfg.Panel = (string)it.Tag;
+                    if (OnSetupChanged != null) OnSetupChanged();
+                }
             };
             dRow.Children.Add(CbDisplay);
             sp.Children.Add(dRow);
@@ -524,7 +533,7 @@ namespace D65Cal {
             var bAnchor = new Button { Content = "Misura W/B", Margin = new Thickness(0, 0, 6, 0), Padding = new Thickness(8, 3, 8, 3), FontSize = 11 };
             bAnchor.Click += (s, e) => { if (OnMeasureSdrAnchor != null) OnMeasureSdrAnchor(); };
             var bClrAnchor = new Button { Content = "Reset W/B", Padding = new Thickness(8, 3, 8, 3), FontSize = 11 };
-            bClrAnchor.Click += (s, e) => { cfg.ClearSdrAnchor(); UpdateAnchorLabel(); if (OnSetupChanged != null) OnSetupChanged(); };
+            bClrAnchor.Click += (s, e) => { cfg.ClearSdrAnchor(); UpdateAnchorLabel(); if (OnAnchorReset != null) OnAnchorReset(); };
             wbRow.Children.Add(bAnchor); wbRow.Children.Add(bClrAnchor);
             sp.Children.Add(wbRow);
 
@@ -763,6 +772,7 @@ namespace D65Cal {
 
         public void UpdateAnchorLabel() {
             if (TxtSdrAnchor == null) return;
+            ChkRelativeSdr.IsEnabled = !cfg.Hdr;
             ChkManualBlack.IsEnabled = !cfg.Hdr && cfg.RelativeSdr;
             if (cfg.Hdr) {
                 TxtSdrAnchor.Text = "HDR10 attivo · PQ ST.2084 sempre in Absolute Y.";

@@ -102,7 +102,35 @@ namespace D65Cal {
         double preRefWhite = double.NaN;
         double postRefWhite = double.NaN;
         double preRefBlack = double.NaN;
-        bool preBlackFallback, preBlackManual;
+        bool preBlackFallback, preBlackManual, preBelow;
+        string preConditions, setupConditions;
+        bool lastHdr, lastMultipoint;
+
+        void ClearPair() {
+            preConditions = null;
+            preRefWhite = postRefWhite = preRefBlack = postRefBlack = double.NaN;
+            preReadings.Clear(); postReadings.Clear();
+        }
+
+        void CheckConditions() {
+            string key = setup.AcquisitionKey();
+            if (setupConditions == key && lastMultipoint == setup.Multipoint) return;
+            setupConditions = key;
+            if (lastHdr != setup.Hdr || lastMultipoint != setup.Multipoint) {
+                lastHdr = setup.Hdr; lastMultipoint = setup.Multipoint;
+                sim = new VirtualTv(setup);
+                activePatch = null;
+                suppressingWorkflowEvent = true;
+                try { cbWorkflow.SelectedIndex = setup.Hdr ? 1 : 0; }
+                finally { suppressingWorkflowEvent = false; }
+            }
+            setup.ClearSdrAnchor();
+            drawer.UpdateAnchorLabel();
+            ClearPair();
+            liveReadings.Clear(); ccReadings.Clear();
+            allRows.Clear(); greyRows.Clear(); colorRows.Clear();
+            RebuildActivePatch();
+        }
         double postRefBlack = double.NaN;
         SignalAuditResult lastSignalAudit;
         string lastLutSessionSummary = "";
@@ -229,6 +257,7 @@ namespace D65Cal {
             WireDrawer();
             RefreshDisplays();
             RefreshCcssList();
+            CheckConditions();
             RefreshOemStatus();
             UpdateHardwareLeds();
             RunSignalAudit(false);
@@ -1070,12 +1099,8 @@ namespace D65Cal {
                     drawer.SyncFromSetup();
                     return;
                 }
-                if (sim.C.Hdr != setup.Hdr || sim.C.Multipoint != setup.Multipoint) {
-                    sim = new VirtualTv(setup);
-                    preReadings.Clear(); postReadings.Clear(); liveReadings.Clear(); ccReadings.Clear();
-                    allRows.Clear(); greyRows.Clear(); colorRows.Clear();
-                    RebuildActivePatch();
-                } else if (Math.Abs(lastEffectiveGamma - setup.EffectiveGamma) > 1e-6) {
+                CheckConditions();
+                if (Math.Abs(lastEffectiveGamma - setup.EffectiveGamma) > 1e-6) {
                     InvalidateGammaDependentState(true, drawer.LastCustomGamma);
                 } else {
                     RebuildActivePatch();
@@ -1088,6 +1113,7 @@ namespace D65Cal {
             drawer.OnProbeMeter = ProbeMetersAsync;
             drawer.OnBrowseCcss = BrowseSpectralFile;
             drawer.OnSelectSpectral = path => ActivateSpectralProfile(path, true);
+            drawer.OnAnchorReset = () => { ClearPair(); RebuildActivePatch(); RefreshAllCharts(); };
             drawer.OnRefreshDisplays = RefreshDisplays;
             drawer.OnManualRgb = rgb => RunSinglePatchAsync(new Patch(setup, "RGB " + rgb.X + "/" + rgb.Y + "/" + rgb.Z, rgb, rgb.Min == rgb.Max));
             drawer.OnResetSim = ResetSimulator;
@@ -1121,6 +1147,7 @@ namespace D65Cal {
             if (i == 0) { setup.Hdr = false; }
             else if (i == 1) { setup.Hdr = true; }
             else if (i == 2) { SelectPage(2); return; }
+            CheckConditions();
             sim = new VirtualTv(setup);
             preReadings.Clear(); postReadings.Clear(); liveReadings.Clear(); ccReadings.Clear();
             allRows.Clear(); greyRows.Clear(); colorRows.Clear();
@@ -1350,6 +1377,7 @@ namespace D65Cal {
             try {
                 if (string.IsNullOrWhiteSpace(path)) {
                     setup.Correction = "";
+                    CheckConditions();
                     if (persist) LocalPrefs.SaveCorrection("");
                     UpdateSpectralStatus();
                     AddLog("Correzione spettrale disattivata (matrice interna sonda).");
@@ -1358,6 +1386,7 @@ namespace D65Cal {
                 bool wasCsv = string.Equals(Path.GetExtension(path), ".csv", StringComparison.OrdinalIgnoreCase);
                 string activeCcss = Spectrum.EnsureCcss(path);
                 setup.Correction = activeCcss;
+                CheckConditions();
                 if (persist) LocalPrefs.SaveCorrection(activeCcss);
                 UpdateSpectralStatus();
                 if (wasCsv) {
@@ -1386,6 +1415,7 @@ namespace D65Cal {
         }
 
         void ResetSimulator() {
+            ClearPair(); setup.ClearSdrAnchor(); drawer.UpdateAnchorLabel(); RebuildActivePatch();
             sim = new VirtualTv(setup);
             preReadings.Clear(); postReadings.Clear(); liveReadings.Clear(); ccReadings.Clear();
             allRows.Clear(); greyRows.Clear(); colorRows.Clear();
@@ -1431,14 +1461,16 @@ namespace D65Cal {
             try {
                 var devices = await Task.Run(() => Argyll.ProbeDevices(ct));
                 drawer.CbMeter.Items.Clear();
-                drawer.CbMeter.Items.Add("Auto (prima sonda)");
-                foreach (var d in devices) drawer.CbMeter.Items.Add("Porta " + d.Port + " · " + d.Name);
+                drawer.CbMeter.Items.Add(new ComboBoxItem { Content = "Auto (prima sonda)", Tag = 0 });
+                foreach (var d in devices) drawer.CbMeter.Items.Add(new ComboBoxItem { Content = "Porta " + d.Port + " · " + d.Name, Tag = d.Port });
                 drawer.CbMeter.SelectedIndex = devices.Count > 0 ? 1 : 0;
+                setup.MeterPort = 0;
                 if (devices.Count > 0) {
                     setup.MeterPort = devices[0].Port;
                     setup.HdrDiffuseWhite = devices[0].IsSpyder5 ? 100.0 : 203.0;
                     drawer.SyncFromSetup();
                 }
+                CheckConditions();
                 RefreshOemStatus();
                 AddLog("Sonde Argyll rilevate: " + devices.Count + (devices.Count > 0 ? " · HDR diffuso = " + setup.HdrDiffuseWhite + " nit" : ""));
             } catch (OperationCanceledException) { }
@@ -1782,7 +1814,8 @@ namespace D65Cal {
                 return;
             }
             bool anchorSuccess = false;
-            var cfg = setup.Clone(); cfg.RelativeSdr = true;
+            if (!setup.RelativeSdr) { MessageBox.Show(this, "Attiva Relative Y per misurare il riferimento SDR."); return; }
+            var cfg = setup.Clone();
             if (!ConfirmHardware(cfg)) return;
             running = new CancellationTokenSource();
             var ct = running.Token;
@@ -1816,6 +1849,7 @@ namespace D65Cal {
                     }
                 });
                 setup.CopySdrAnchor(cfg);
+                RebuildActivePatch();
                 anchorSuccess = cfg.HasSdrAnchor;
                 drawer.UpdateAnchorLabel();
                 RefreshAllCharts();
@@ -2045,10 +2079,11 @@ namespace D65Cal {
             var ct = running.Token;
             bool seriesCompleted = false;
             if (phase == "Prima") {
-                preReadings.Clear();
-                preRefWhite = preRefBlack = double.NaN;
+                ClearPair();
+            } else if (phase == "Dopo") {
+                postRefWhite = postRefBlack = double.NaN;
+                postReadings.Clear();
             }
-            else if (phase == "Dopo") postReadings.Clear();
             else if (kind == 4) ccReadings.Clear();
             liveReadings.Clear(); allRows.Clear(); greyRows.Clear(); colorRows.Clear();
             SetBusy(true, phase + " · " + Patterns.Names[kind] + "…");
@@ -2060,6 +2095,8 @@ namespace D65Cal {
                     var sessionAudit = cfg.Hardware ? SignalAudit.Inspect(cfg.Panel, cfg.Hdr) : lastSignalAudit;
                     meter = AcquireMeter(cfg, ct, out owns);
                     OpenSurface(cfg, running);
+                    if (cfg.Hardware && sessionAudit != null)
+                        cfg.SignalIdentity = sessionAudit.SummaryLine + "|" + sessionAudit.IccProfile + "|" + sessionAudit.GammaRampMaxDeviation;
                     lutGuard = TryCreateLutGuard(cfg);
                     using (var report = new Report(cfg, phase + " · " + Patterns.Names[kind])) {
                         report.SignalCheck = sessionAudit;
@@ -2067,22 +2104,29 @@ namespace D65Cal {
                         engine.OnPersistentInstability = PromptOnInstability;
                         string finalStatus = "Completata";
                         try {
-                            bool lockToPre = phase == "Dopo" && !cfg.Hdr && cfg.RelativeSdr && !double.IsNaN(preRefWhite) && (bool)Dispatcher.Invoke(new Func<bool>(() => chkLockPreWhite.IsChecked == true));
+                            string conditions = cfg.AcquisitionKey() + "|" + kind;
+                            bool lockToPre = phase == "Dopo" && !cfg.Hdr && cfg.RelativeSdr && !cfg.PatternOnly
+                                && (bool)Dispatcher.Invoke(new Func<bool>(() => chkLockPreWhite.IsChecked == true));
+                            if (lockToPre && (preConditions != conditions || double.IsNaN(preRefWhite)))
+                                throw new InvalidOperationException("Blocco W/B richiesto. Ripetere Prima con la stessa serie e configurazione o disattivare il blocco.");
                             if (lockToPre) {
                                 cfg.MeasuredWhite = preRefWhite;
                                 cfg.BlackFallback = preBlackFallback;
+                                cfg.BlackBelowFloor = preBelow;
                                 cfg.OverrideSdrBlack = preBlackManual;
                                 if (preBlackManual) cfg.Black = preRefBlack;
                                 cfg.MeasuredBlack = preBlackManual || preBlackFallback ? double.NaN : preRefBlack;
-                            } else if (!cfg.Hdr && cfg.RelativeSdr && !cfg.PatternOnly && (kind == 1 || kind == 11 || !cfg.HasSdrAnchor)) {
+                            } else if (!cfg.Hdr && cfg.RelativeSdr && !cfg.PatternOnly && (phase == "Prima" || phase == "Dopo" || kind == 1 || kind == 11 || !cfg.HasSdrAnchor)) {
                                 engine.AnchorSdr(true);
                                 Dispatcher.Invoke(() => {
                                     setup.CopySdrAnchor(cfg);
+                                    RebuildActivePatch();
                                     drawer.UpdateAnchorLabel();
                                 });
                             }
                             if (phase == "Prima") {
                                 preRefWhite = cfg.EffectiveWhite; preRefBlack = cfg.EffectiveBlack;
+                                preBelow = cfg.BlackBelowFloor;
                                 preBlackFallback = cfg.BlackFallback; preBlackManual = cfg.OverrideSdrBlack || !cfg.RelativeSdr;
                             }
                             else if (phase == "Dopo") { postRefWhite = cfg.EffectiveWhite; postRefBlack = cfg.EffectiveBlack; }
@@ -2117,6 +2161,8 @@ namespace D65Cal {
                                 else engine.Sample(p, phase, false, true);
                                 if (cfg.Hardware && p.Hot(cfg)) engine.CoolDown();
                             }
+                            ct.ThrowIfCancellationRequested();
+                            if (phase == "Prima" && !cfg.PatternOnly) preConditions = conditions;
                         } catch (Exception ex) {
                             finalStatus = ct.IsCancellationRequested ? "Interrotta" : "Errore · " + ex.GetBaseException().Message;
                             throw;
@@ -2137,6 +2183,8 @@ namespace D65Cal {
                 seriesCompleted = true;
                 AddLog("Serie completata: " + phase + " (" + totalPatches + " patch) → " + lastReportPath);
             } catch (Exception ex) {
+                if (phase == "Prima") ClearPair();
+                if (phase == "Dopo") { postReadings.Clear(); postRefWhite = postRefBlack = double.NaN; }
                 CloseSurface();
                 if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Misura");
             } finally {
@@ -2168,7 +2216,7 @@ namespace D65Cal {
 
             running = new CancellationTokenSource();
             var ct = running.Token;
-            preReadings.Clear(); postReadings.Clear(); liveReadings.Clear(); allRows.Clear(); greyRows.Clear(); colorRows.Clear();
+            ClearPair(); liveReadings.Clear(); ccReadings.Clear(); allRows.Clear(); greyRows.Clear(); colorRows.Clear();
             pbAuto.Value = 0;
             SetBusy(true, (dryRun ? "Dry-Run Calibrazione" : "Calibrazione a Stadi") + "…");
             IMeter meter = null; bool owns = false; GpuLutGuard lutGuard = null;
@@ -2191,6 +2239,10 @@ namespace D65Cal {
                         report.Notify = (ph, r) => Dispatcher.Invoke(() => {
                             if (ph == "Prima") preReadings.Add(r);
                             else if (ph == "Finale") postReadings.Add(r);
+                            else if (ph == "Ripristino") {
+                                if (postReadings.Count > 0 && postReadings[0].Phase != ph) postReadings.Clear();
+                                postReadings.Add(r);
+                            }
                             liveReadings.Add(r);
                             var row = ReadingRow.From(r);
                             allRows.Add(row);
@@ -2224,6 +2276,7 @@ namespace D65Cal {
                             finalStatus = engine.Accepted ? "Completata · accettata" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato");
                             Dispatcher.Invoke(() => {
                                 setup.CopySdrAnchor(cfg);
+                                RebuildActivePatch();
                                 drawer.UpdateAnchorLabel();
                                 txtAutoStage.Text = engine.Accepted ? "Calibrazione completata e accettata" : (dryRun ? "Dry-run completato · ripristinato" : "Ripristinato · miglioramento insufficiente");
                                 txtAutoStats.Text = string.Format(CultureInfo.InvariantCulture, "RMS {0:F4} → {1:F4} · {2} prove ({3} patch)", engine.Before, engine.After, engine.Trials, engine.PatchReads);
@@ -2247,6 +2300,7 @@ namespace D65Cal {
                     }
                 });
             } catch (Exception ex) {
+                ClearPair();
                 CloseSurface();
                 if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Calibrazione");
             } finally {
@@ -2435,7 +2489,7 @@ namespace D65Cal {
 
             // Page 9: Post-Cal & Pre/Post Report
             var resData = postReadings.Count > 0 ? postReadings : active;
-            var overlay = chkPostOverlay.IsChecked == true && preReadings.Count > 0 && resData != preReadings ? preReadings : null;
+            var overlay = chkPostOverlay.IsChecked == true && preReadings.Count > 0 && resData != preReadings && Metrics.ComparePaired(preReadings, resData).Comparable ? preReadings : null;
             postCie.UseUv = chkPostUv.IsChecked == true;
             postCie.ZoomD65 = chkPostZoom.IsChecked == true;
             postCie.SetData(resData, overlay, setup);
@@ -2452,7 +2506,8 @@ namespace D65Cal {
                             ? string.Format(inv, " ({0} com.)", postCmp.CommonValidCount) : "";
                         kpiPostAvg.Text = string.Format(inv, "{0:F2} → {1:F2}{2}", postCmp.PreAvg, postCmp.PostAvg, suf);
                         kpiPostMax.Text = string.Format(inv, "{0:F2} → {1:F2}", postCmp.PreMax, postCmp.PostMax);
-                        kpiPostImp.Text = string.Format(inv, "{0:+0.0;-0.0}%", -postCmp.ImprovementPct);
+                        kpiPostImp.Text = postCmp.Comparable && !double.IsNaN(postCmp.ImprovementPct)
+                            ? string.Format(inv, "{0:+0.0;-0.0;0.0}%", postCmp.ImprovementPct) : "Solo descrittivo";
                         kpiPostImp.Foreground = postCmp.ImprovementPct > 0 ? StudioTheme.Good : StudioTheme.Warn;
                     } else {
                         kpiPostAvg.Text = "N/D (0 comuni)";

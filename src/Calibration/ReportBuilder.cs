@@ -180,7 +180,8 @@ namespace D65Cal {
 
             // Pre vs Post comparison summary (strictly on the exact intersection of patches valid in BOTH sessions!)
             List<Reading> pre = series.ContainsKey("Prima") ? series["Prima"] : null;
-            List<Reading> post = series.ContainsKey("Finale") ? series["Finale"] : (series.ContainsKey("Dopo") ? series["Dopo"] : null);
+            List<Reading> post = series.ContainsKey("Ripristino") ? series["Ripristino"] :
+                series.ContainsKey("Finale") ? series["Finale"] : (series.ContainsKey("Dopo") ? series["Dopo"] : null);
             if (pre != null && post != null && pre.Count > 0 && post.Count > 0) {
                 var cmp = Metrics.ComparePaired(pre, post);
                 b.Append("<div class='card'><h2>Confronto Pre vs Post Calibrazione (intersezione patch comuni valide)</h2>");
@@ -188,7 +189,9 @@ namespace D65Cal {
                     b.Append("<div class='kpis'>");
                     b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Medio Prima ({0} comuni)</div><div class='val'>{1:F2}</div></div>", cmp.CommonValidCount, cmp.PreAvg);
                     b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Medio Dopo ({0} comuni)</div><div class='val {2}'>{1:F2}</div></div>", cmp.CommonValidCount, cmp.PostAvg, cmp.PostAvg <= (c.Hdr ? 2.0 : 1.5) ? "good" : cmp.PostAvg <= (c.Hdr ? 4.0 : 3.0) ? "warn" : "bad");
-                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Riduzione Errore</div><div class='val {1}'>{0:+0.0;-0.0}%</div></div>", -cmp.ImprovementPct, cmp.ImprovementPct > 0 ? "good" : "warn");
+                    if (cmp.Comparable && !double.IsNaN(cmp.ImprovementPct))
+                        b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Riduzione Errore</div><div class='val {1}'>{0:+0.0;-0.0}%</div></div>", cmp.ImprovementPct, cmp.ImprovementPct > 0 ? "good" : "warn");
+                    else b.Append("<p class='warn'>Solo descrittivo · serie, condizioni, validità o riferimenti differenti, oppure errore iniziale nullo.</p>");
                     b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Massimo (comuni)</div><div class='val'>{0:F2} → {1:F2}</div></div>", cmp.PreMax, cmp.PostMax);
                     b.Append("</div>");
                     b.AppendFormat(inv, "<p style='color:#7d93aa;font-size:12px;margin:0'>Confronto accoppiato su <strong>{0}</strong> patch fisicamente identiche valide in entrambe le sessioni (Prima valide {1}/{2}, Dopo valide {3}/{4}).</p>",

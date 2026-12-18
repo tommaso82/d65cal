@@ -104,9 +104,7 @@ namespace D65Cal {
 
         string AnchorCacheKey(Patch p) {
             if (p == null) return "";
-            double g = C != null ? (C.Hdr ? -1.0 : C.EffectiveGamma) : -1.0;
-            return string.Format(CultureInfo.InvariantCulture, "{0}|g={1:0.##}|ctx={2}|m={3}|cc={4}|sig={5}",
-                Metrics.PatchKey(p), g, C.Context ?? "", C.Meter ?? "", C.Correction ?? "", SignalAuditFingerprint ?? "");
+            return Metrics.PatchKey(p) + "|" + C.AcquisitionKey() + "|" + SignalAuditFingerprint;
         }
 
         void EmitReplica(string phase, string patchName, int patchIdx, int patchTot, int repIdx, int repTot,
@@ -572,7 +570,7 @@ namespace D65Cal {
                 Stop.ThrowIfCancellationRequested();
                 int start = state[idx];
                 double baseline = best;
-                double baseFloor = floor;
+                double baseFloor = floor, bestFloor = floor;
                 int bestVal = start;
                 double bestTrialScore = baseline;
                 int[] signs = preferredSign < 0 ? new[] { -1, 1 } : new[] { 1, -1 };
@@ -586,6 +584,7 @@ namespace D65Cal {
                     double margin = Math.Max(baseFloor, floor);
                     if (sc + margin < baseline && sc < bestTrialScore) {
                         bestTrialScore = sc;
+                        bestFloor = floor;
                         bestVal = trial;
                     }
                     tx.Set(idx, start);
@@ -595,6 +594,7 @@ namespace D65Cal {
                     }
                 }
 
+                floor = bestFloor; // A rejected probe must not set the noise of the retained score.
                 int move = Math.Sign(bestVal - start);
                 if (move != 0) {
                     tx.Set(idx, bestVal);
@@ -662,6 +662,7 @@ namespace D65Cal {
             try {
                 EmitProgress("Pre-Calibrazione", "Misura serie indipendente iniziale", 0, totalStages, 0);
                 Before = Score(independent, "Prima");
+                double preFloor = floor;
                 if (Log != null) Log(string.Format(CultureInfo.InvariantCulture, "Calibrazione a stadi avviata · RMS iniziale = {0:F4}", Before));
 
                 // ── STAGE 1: EOTF / Gamma & Shadow Detail ──
@@ -734,7 +735,8 @@ namespace D65Cal {
                         if (Trials >= lim) break;
                         int node = item.Item1;
                         var single = new List<Patch> { item.Item2 };
-                        double sc = item.Item3.Delta;
+                    double sc = item.Item3.Delta;
+                    floor = Math.Max(C.Hdr ? 0.04 : 0.015, item.Item3.Noise * 0.55);
                         EmitProgress("Fase · WB 20 Punti", "Nodo " + ((node + 1) * 5) + "%", currentStage, totalStages, sc);
                         V bal = item.Item3.Balance;
                         int[] hints = { bal.X > 100 ? -1 : 1, bal.Y > 100 ? -1 : 1, bal.Z > 100 ? -1 : 1 };
@@ -773,7 +775,7 @@ namespace D65Cal {
                 After = Score(independent, "Candidata");
                 Stop.ThrowIfCancellationRequested();
 
-                bool keep = !opts.DryRun && After + floor < Before;
+                bool keep = !opts.DryRun && After + Math.Max(preFloor, floor) < Before;
                 if (!keep) tx.Restore(tx.Original);
                 if (Log != null) {
                     Log(string.Format(CultureInfo.InvariantCulture,
@@ -785,12 +787,13 @@ namespace D65Cal {
 
                 double finalScore = Score(independent, "Finale");
                 Stop.ThrowIfCancellationRequested();
-                if (keep && finalScore + floor >= Before) {
+                if (keep && finalScore + Math.Max(preFloor, floor) >= Before) {
                     tx.Restore(tx.Original);
                     keep = false;
                     if (Log != null) Log("Conferma finale insufficiente · ripristino eseguito");
-                    Score(independent, "Ripristino");
+                    finalScore = Score(independent, "Ripristino");
                 }
+                After = finalScore;
                 Accepted = keep;
                 EmitProgress("Completata", keep ? "Calibrazione accettata" : "Stato originale ripristinato", totalStages, totalStages, keep ? finalScore : Before);
             } catch {

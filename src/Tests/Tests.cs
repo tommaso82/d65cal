@@ -1939,6 +1939,35 @@ namespace D65Cal {
             Assert(r.AboveMaxCLL && r.RollOff && r.IsPhotometricValid && !r.IsAutoCalValid && double.IsNaN(r.Delta), "Roll-off fotometrico distinto da MaxCLL");
         }
 
+        static void AuditPairTests() {
+            var c = new Setup { Limited = true, MeasuredWhite = 100, MeasuredBlack = 0.02 };
+            Func<Reading> read = () => new Reading(c, Patterns.Gray(c, 50), new[] { Science.D65 * 25 });
+            var r = read();
+            Func<bool> paired = () => Metrics.ComparePaired(new[] { r }, new[] { read() }).Comparable;
+            Assert(paired(), "Serie identica");
+            c.MeasuredWhite += 0.01;
+            Assert(!paired(), "Cambio riferimento sotto il 2%");
+            c.MeasuredWhite = 100;
+            c.Floor += 0.001;
+            Assert(!paired(), "Soglie diverse");
+            c.Floor = 0.1; c.Strategy = AcquisitionStrategy.Fast1x;
+            Assert(!paired(), "Strategia diversa");
+            c.LimitedPassthrough = false;
+            Assert(Metrics.ComparePaired(new[] { r }, new[] { read() }).CommonValidCount == 0, "DXGI Studio e passthrough distinti");
+            Assert(!Metrics.ComparePaired(new[] { r, r }, new[] { r }).Comparable, "Duplicati mancanti");
+            c.Hdr = true;
+            var pq = read();
+            c.MeasuredWhite = 300; c.BlackFallback = true; c.RelativeSdr = false;
+            Assert(Metrics.ComparePaired(new[] { pq }, new[] { read() }).Comparable, "PQ ignora riferimenti SDR");
+            c.Hdr = false; c.RelativeSdr = true; c.Limited = false;
+            var meter = new ScriptedMeter { Next = (p, i) => Science.D65 * (p.Codes.Max == 0 ? 0.01 : 100) };
+            var eng = new Engine { C = c, Meter = meter };
+            eng.AnchorSdr(true);
+            c.Delay++;
+            eng.Sample(Patterns.Gray(c, 100), "Prima", false, true);
+            Assert(eng.AnchorCacheHits == 0, "Cache invalidata da variazione di assestamento");
+        }
+
         static void RealTvSafetyHardeningTests() {
             const string tok = "q90t_safety_token";
 
@@ -2740,6 +2769,7 @@ namespace D65Cal {
                 RealTvSafetyHardeningTests();
                 AuditReadingTests();
             PartialAnchorTests();
+            AuditPairTests();
             Q90RegressionTests();
                 BlackReferenceTests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
