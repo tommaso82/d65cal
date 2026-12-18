@@ -13,20 +13,78 @@ using System.Web.Script.Serialization;
 using Fields = System.Collections.Generic.Dictionary<string, object>;
 
 namespace D65Cal {
+    public enum IdentitySource {
+        Unknown = 0,
+        None = 1,
+        Tls = 2,
+        Http8001 = 3
+    }
+
     public class TvDeviceIdentity {
         public string DeviceId = "";
         public string DeviceModel = "";
         public string FirmwareVersion = "";
         public string CertFingerprint = "";
+        public IdentitySource DeviceIdSource = IdentitySource.None;
+        public IdentitySource ModelSource = IdentitySource.None;
+        public IdentitySource FirmwareSource = IdentitySource.None;
+
+        public bool HasTlsCert { get { return !string.IsNullOrEmpty(CertFingerprint); } }
+        public bool HasAnyTlsIdentity {
+            get {
+                return HasTlsCert
+                    || (DeviceIdSource == IdentitySource.Tls && !string.IsNullOrEmpty(DeviceId))
+                    || (ModelSource == IdentitySource.Tls && !string.IsNullOrEmpty(DeviceModel))
+                    || (FirmwareSource == IdentitySource.Tls && !string.IsNullOrEmpty(FirmwareVersion));
+            }
+        }
+        public bool FullyTlsVerified {
+            get {
+                return HasTlsCert
+                    && DeviceIdSource == IdentitySource.Tls && !string.IsNullOrEmpty(DeviceId)
+                    && ModelSource == IdentitySource.Tls && !string.IsNullOrEmpty(DeviceModel)
+                    && FirmwareSource == IdentitySource.Tls && !string.IsNullOrEmpty(FirmwareVersion);
+            }
+        }
+
+        static string SourceLabel(IdentitySource src) {
+            if (src == IdentitySource.Tls) return "TLS";
+            if (src == IdentitySource.Http8001) return "HTTP:8001 unverified";
+            if (src == IdentitySource.Unknown) return "sconosciuta";
+            return "assente";
+        }
 
         public string Summary {
             get {
                 var parts = new List<string>();
-                if (!string.IsNullOrEmpty(DeviceModel)) parts.Add(DeviceModel);
-                if (!string.IsNullOrEmpty(FirmwareVersion)) parts.Add("FW:" + FirmwareVersion);
+                if (!string.IsNullOrEmpty(DeviceModel)) {
+                    parts.Add(DeviceModel + (ModelSource == IdentitySource.Http8001 ? " [8001 unverified]" : ""));
+                }
+                if (!string.IsNullOrEmpty(FirmwareVersion)) {
+                    parts.Add("FW:" + FirmwareVersion + (FirmwareSource == IdentitySource.Http8001 ? " [8001 unverified]" : ""));
+                }
                 return parts.Count > 0 ? string.Join(" · ", parts) : "TV Samsung";
             }
         }
+
+        public string ProvenanceSummary {
+            get {
+                return "Cert:" + (HasTlsCert ? "TLS" : "assente")
+                    + " · DeviceId:" + SourceLabel(DeviceIdSource)
+                    + " · Model:" + SourceLabel(ModelSource)
+                    + " · FW:" + SourceLabel(FirmwareSource);
+            }
+        }
+    }
+
+    public enum JournalStage {
+        PreGridProbe = 0,
+        BackupComplete = 1,
+        Wb20Activating = 2,
+        Wb20Active = 3,
+        CmsActivating = 4,
+        CmsActive = 5,
+        Restoring = 6
     }
 
     public enum RestoreCertificationLevel {
@@ -76,14 +134,18 @@ namespace D65Cal {
     }
 
     public class TvBackupRecord {
-        public const int CurrentSchemaVersion = 2;
+        public const int CurrentSchemaVersion = 3;
+        static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
 
         public int SchemaVersion;
         public string Timestamp;
         public string Ip;
         public string DeviceId;
+        public string DeviceIdSource;
         public string DeviceModel;
+        public string DeviceModelSource;
         public string FirmwareVersion;
+        public string FirmwareSource;
         public string CertFingerprint;
         public string SignalMode;
         public string InputSource;
@@ -91,6 +153,7 @@ namespace D65Cal {
         public string GammaMode;
         public string Context;
         public string BackupStage;
+        public string JournalState;
         public bool IsComplete;
         public Dictionary<string, string> Values;
         public Dictionary<string, int[]> Wb20Grid;
@@ -98,6 +161,29 @@ namespace D65Cal {
         public Dictionary<string, string> Unreadable;
         public Dictionary<string, string> NonRestorable;
         public string Digest;
+
+        public static bool IsSupportedSchemaVersion(int version) {
+            return version >= 0 && version <= CurrentSchemaVersion;
+        }
+
+        public static string FormatIdentitySource(IdentitySource src) {
+            switch (src) {
+                case IdentitySource.Tls: return "Tls";
+                case IdentitySource.Http8001: return "Http8001";
+                case IdentitySource.None: return "None";
+                default: return "Unknown";
+            }
+        }
+
+        public static IdentitySource ParseIdentitySource(string raw, int schemaVersion) {
+            // Legacy V1/V2 backups do not record field provenance; never classify missing legacy provenance as TLS-verified.
+            if (string.IsNullOrWhiteSpace(raw)) return IdentitySource.Unknown;
+            string s = raw.Trim();
+            if (string.Equals(s, "Tls", StringComparison.OrdinalIgnoreCase)) return IdentitySource.Tls;
+            if (string.Equals(s, "Http8001", StringComparison.OrdinalIgnoreCase)) return IdentitySource.Http8001;
+            if (string.Equals(s, "None", StringComparison.OrdinalIgnoreCase)) return IdentitySource.None;
+            return IdentitySource.Unknown;
+        }
 
         // Legacy V1 SHA-256 digest (SchemaVersion 0/1) kept intact for 100% backward compatibility.
         public static string ComputeDigest(string context, Dictionary<string, string> values,
@@ -154,9 +240,115 @@ namespace D65Cal {
             return Local.Hash(Encoding.UTF8.GetBytes("SCHEMA2|" + string.Join(";", parts)));
         }
 
+        // SchemaVersion 3 injective byte-length-prefixed canonical serialization.
+        // Note: SHA-256 digest detects accidental corruption/truncation only; it is NOT a cryptographic
+        // authentication / anti-tamper mechanism (no secret key / HMAC).
+        static void WriteAscii(MemoryStream ms, string ascii) {
+            byte[] bytes = Encoding.ASCII.GetBytes(ascii);
+            ms.Write(bytes, 0, bytes.Length);
+        }
+
+        static void WriteNullableUtf8(MemoryStream ms, string value) {
+            if (value == null) {
+                WriteAscii(ms, "N\n");
+                return;
+            }
+            byte[] utf8 = StrictUtf8.GetBytes(value);
+            WriteAscii(ms, "S" + utf8.Length.ToString(CultureInfo.InvariantCulture) + ":");
+            ms.Write(utf8, 0, utf8.Length);
+            ms.WriteByte((byte)'\n');
+        }
+
+        static void WriteMetaField(MemoryStream ms, string name, string value) {
+            WriteAscii(ms, "M|" + name + "|");
+            WriteNullableUtf8(ms, value);
+        }
+
+        static void WriteStringMap(MemoryStream ms, string section, Dictionary<string, string> map) {
+            if (map == null) {
+                WriteAscii(ms, section + "|NULL\n");
+                return;
+            }
+            WriteAscii(ms, section + "|COUNT:" + map.Count.ToString(CultureInfo.InvariantCulture) + "\n");
+            foreach (var kv in map.OrderBy(k => k.Key, StringComparer.Ordinal)) {
+                WriteNullableUtf8(ms, kv.Key);
+                WriteNullableUtf8(ms, kv.Value);
+            }
+        }
+
+        static void WriteGridMap(MemoryStream ms, string section, Dictionary<string, int[]> map) {
+            if (map == null) {
+                WriteAscii(ms, section + "|NULL\n");
+                return;
+            }
+            WriteAscii(ms, section + "|COUNT:" + map.Count.ToString(CultureInfo.InvariantCulture) + "\n");
+            foreach (var kv in map.OrderBy(k => k.Key, StringComparer.Ordinal)) {
+                WriteNullableUtf8(ms, kv.Key);
+                if (kv.Value == null) {
+                    WriteAscii(ms, "ARR|NULL\n");
+                } else {
+                    WriteAscii(ms, "ARR|" + kv.Value.Length.ToString(CultureInfo.InvariantCulture) + ":");
+                    for (int i = 0; i < kv.Value.Length; i++) {
+                        if (i > 0) ms.WriteByte((byte)',');
+                        WriteAscii(ms, kv.Value[i].ToString(CultureInfo.InvariantCulture));
+                    }
+                    ms.WriteByte((byte)'\n');
+                }
+            }
+        }
+
+        // Prefix-free byte-level canonical representation for SchemaVersion 3.
+        // Every string is framed by its exact UTF-8 byte length (strict UTF-8 rejecting unpaired surrogates),
+        // and null vs empty string vs null map vs empty map vs null array vs empty array use disjoint tags.
+        internal static byte[] CanonicalPayloadV3(TvBackupRecord b) {
+            if (b == null) throw new ArgumentNullException("b");
+            using (var ms = new MemoryStream(2048)) {
+                WriteAscii(ms, "D65CAL-BACKUP-V3\n");
+                WriteMetaField(ms, "schema", b.SchemaVersion.ToString(CultureInfo.InvariantCulture));
+                WriteMetaField(ms, "devId", b.DeviceId);
+                WriteMetaField(ms, "devIdSrc", b.DeviceIdSource);
+                WriteMetaField(ms, "model", b.DeviceModel);
+                WriteMetaField(ms, "modelSrc", b.DeviceModelSource);
+                WriteMetaField(ms, "fw", b.FirmwareVersion);
+                WriteMetaField(ms, "fwSrc", b.FirmwareSource);
+                WriteMetaField(ms, "cert", b.CertFingerprint);
+                WriteMetaField(ms, "sig", b.SignalMode);
+                WriteMetaField(ms, "in", b.InputSource);
+                WriteMetaField(ms, "mode", b.PictureMode);
+                WriteMetaField(ms, "gm", b.GammaMode);
+                WriteMetaField(ms, "ctx", b.Context);
+                WriteMetaField(ms, "stage", b.BackupStage);
+                WriteMetaField(ms, "jstate", b.JournalState);
+                WriteMetaField(ms, "complete", b.IsComplete ? "1" : "0");
+
+                WriteStringMap(ms, "VALUES", b.Values);
+                WriteGridMap(ms, "WB20", b.Wb20Grid);
+                WriteGridMap(ms, "CMS", b.CmsGrid);
+                WriteStringMap(ms, "UNREADABLE", b.Unreadable);
+                WriteStringMap(ms, "NONRESTORABLE", b.NonRestorable);
+                WriteAscii(ms, "END-V3\n");
+                return ms.ToArray();
+            }
+        }
+
+        public static string ComputeDigestV3(TvBackupRecord b) {
+            if (b == null) return "";
+            return Local.Hash(CanonicalPayloadV3(b));
+        }
+
         public static string ComputeDigest(TvBackupRecord b) {
             if (b == null) return "";
-            return b.SchemaVersion >= 2 ? ComputeDigestV2(b) : ComputeDigest(b.Context, b.Values, b.Wb20Grid, b.CmsGrid);
+            if (b.SchemaVersion == 0 || b.SchemaVersion == 1) {
+                return ComputeDigest(b.Context, b.Values, b.Wb20Grid, b.CmsGrid);
+            }
+            if (b.SchemaVersion == 2) {
+                return ComputeDigestV2(b);
+            }
+            if (b.SchemaVersion == 3) {
+                return ComputeDigestV3(b);
+            }
+            throw new InvalidDataException("Versione schema backup non supportata: v" + b.SchemaVersion +
+                " (supportate: v0–v" + CurrentSchemaVersion + ").");
         }
     }
 
@@ -164,6 +356,7 @@ namespace D65Cal {
         readonly Uri address;
         readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 131072, RecursionLimit = 16 };
         readonly Func<string, Fields, Fields> customTransport; // For unit tests
+        internal Func<CancellationToken, string> CustomHttp8001Provider { get; set; } // For unit tests simulating HTTP :8001 responses
         string pin;
         string grant;
         int serial;
@@ -642,21 +835,46 @@ namespace D65Cal {
             return "";
         }
 
+        void ApplyHttp8001Fallback(TvDeviceIdentity id, string body) {
+            if (string.IsNullOrWhiteSpace(body)) return;
+            var root = json.Deserialize<Fields>(body);
+            object devObj;
+            var dev = root != null && root.TryGetValue("device", out devObj) ? devObj as Fields : null;
+            if (dev == null) return;
+            if (string.IsNullOrEmpty(id.DeviceId)) {
+                string v = ExtractIdentityValue(dev, "id", "duid", "udn");
+                if (!string.IsNullOrEmpty(v)) { id.DeviceId = v; id.DeviceIdSource = IdentitySource.Http8001; }
+            }
+            if (string.IsNullOrEmpty(id.DeviceModel)) {
+                string v = ExtractIdentityValue(dev, "modelName", "model");
+                if (!string.IsNullOrEmpty(v)) { id.DeviceModel = v; id.ModelSource = IdentitySource.Http8001; }
+            }
+            if (string.IsNullOrEmpty(id.FirmwareVersion)) {
+                string v = ExtractIdentityValue(dev, "OS", "version", "firmwareVersion");
+                if (!string.IsNullOrEmpty(v)) { id.FirmwareVersion = v; id.FirmwareSource = IdentitySource.Http8001; }
+            }
+        }
+
         public TvDeviceIdentity ReadDeviceIdentity(CancellationToken cancel) {
             var id = new TvDeviceIdentity { CertFingerprint = pin ?? "" };
             if (IsPaired) {
                 try {
                     var info = ReadMethod("getDeviceInformation", cancel);
-                    id.DeviceId = ExtractIdentityValue(info, "deviceId", "DUID", "duid", "id", "udn", "deviceID");
-                    id.DeviceModel = ExtractIdentityValue(info, "modelName", "ModelName", "model", "Model");
-                    id.FirmwareVersion = ExtractIdentityValue(info, "firmwareVersion", "FirmwareVersion", "swVersion", "version", "Version", "OS", "os");
+                    string devId = ExtractIdentityValue(info, "deviceId", "DUID", "duid", "id", "udn", "deviceID");
+                    if (!string.IsNullOrEmpty(devId)) { id.DeviceId = devId; id.DeviceIdSource = IdentitySource.Tls; }
+                    string model = ExtractIdentityValue(info, "modelName", "ModelName", "model", "Model");
+                    if (!string.IsNullOrEmpty(model)) { id.DeviceModel = model; id.ModelSource = IdentitySource.Tls; }
+                    string fw = ExtractIdentityValue(info, "firmwareVersion", "FirmwareVersion", "swVersion", "version", "Version", "OS", "os");
+                    if (!string.IsNullOrEmpty(fw)) { id.FirmwareVersion = fw; id.FirmwareSource = IdentitySource.Tls; }
                 } catch (UnsupportedRead) {
                 } catch (Exception ex) {
                     if (IsTransientNetworkError(ex) || ex is OperationCanceledException || ex is UnauthorizedAccessException) throw;
                 }
             }
-            if (customTransport == null && address != null &&
-                (string.IsNullOrEmpty(id.DeviceId) || string.IsNullOrEmpty(id.DeviceModel) || string.IsNullOrEmpty(id.FirmwareVersion))) {
+            bool missingAny = string.IsNullOrEmpty(id.DeviceId) || string.IsNullOrEmpty(id.DeviceModel) || string.IsNullOrEmpty(id.FirmwareVersion);
+            if (missingAny && CustomHttp8001Provider != null) {
+                try { ApplyHttp8001Fallback(id, CustomHttp8001Provider(cancel)); } catch { }
+            } else if (missingAny && customTransport == null && address != null) {
                 try {
                     var request = (HttpWebRequest)WebRequest.Create("http://" + address.Host + ":8001/api/v2/");
                     request.Proxy = null;
@@ -670,14 +888,7 @@ namespace D65Cal {
                             var buf = new char[65537];
                             int n = input.ReadBlock(buf, 0, buf.Length);
                             if (n > 0 && n < buf.Length) {
-                                var root = json.Deserialize<Fields>(new string(buf, 0, n));
-                                object devObj;
-                                var dev = root != null && root.TryGetValue("device", out devObj) ? devObj as Fields : null;
-                                if (dev != null) {
-                                    if (string.IsNullOrEmpty(id.DeviceId)) id.DeviceId = ExtractIdentityValue(dev, "id", "duid", "udn");
-                                    if (string.IsNullOrEmpty(id.DeviceModel)) id.DeviceModel = ExtractIdentityValue(dev, "modelName", "model");
-                                    if (string.IsNullOrEmpty(id.FirmwareVersion)) id.FirmwareVersion = ExtractIdentityValue(dev, "OS", "version", "firmwareVersion");
-                                }
+                                ApplyHttp8001Fallback(id, new string(buf, 0, n));
                             }
                         }
                     }
@@ -972,6 +1183,7 @@ namespace D65Cal {
             snap.Device = ReadDeviceIdentity(cancel);
             sb.AppendLine("\n— Identità TV —");
             sb.AppendLine("  " + snap.Device.Summary + (string.IsNullOrEmpty(snap.Device.CertFingerprint) ? "" : " · TLS:" + snap.Device.CertFingerprint.Substring(0, Math.Min(12, snap.Device.CertFingerprint.Length))));
+            sb.AppendLine("  Provenienza: " + snap.Device.ProvenanceSummary);
 
             sb.AppendLine("\n— Contesto —");
             var before = ask("getTVStates");
@@ -1204,20 +1416,30 @@ namespace D65Cal {
 
         public TvBackupRecord BuildBackupRecord(SamsungSnapshot snap, string stage, bool isComplete) {
             var dev = snap.Device ?? new TvDeviceIdentity();
+            string normalizedStage = stage;
+            if (isComplete) {
+                normalizedStage = "complete";
+            } else if (string.IsNullOrWhiteSpace(normalizedStage) || string.Equals(normalizedStage, "complete", StringComparison.OrdinalIgnoreCase)) {
+                normalizedStage = "incomplete";
+            }
             var rec = new TvBackupRecord {
                 SchemaVersion = TvBackupRecord.CurrentSchemaVersion,
                 Timestamp = DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture),
                 Ip = Ip,
                 DeviceId = dev.DeviceId ?? "",
+                DeviceIdSource = TvBackupRecord.FormatIdentitySource(string.IsNullOrEmpty(dev.DeviceId) ? IdentitySource.None : dev.DeviceIdSource),
                 DeviceModel = dev.DeviceModel ?? "",
+                DeviceModelSource = TvBackupRecord.FormatIdentitySource(string.IsNullOrEmpty(dev.DeviceModel) ? IdentitySource.None : dev.ModelSource),
                 FirmwareVersion = dev.FirmwareVersion ?? "",
+                FirmwareSource = TvBackupRecord.FormatIdentitySource(string.IsNullOrEmpty(dev.FirmwareVersion) ? IdentitySource.None : dev.FirmwareSource),
                 CertFingerprint = !string.IsNullOrEmpty(dev.CertFingerprint) ? dev.CertFingerprint : (pin ?? ""),
                 SignalMode = !string.IsNullOrEmpty(snap.SignalMode) ? snap.SignalMode : ClassifySignalMode(snap.GammaMode),
                 InputSource = snap.InputSource ?? "",
                 PictureMode = snap.PictureMode ?? "",
                 GammaMode = snap.GammaMode ?? "",
                 Context = snap.Context ?? "",
-                BackupStage = stage ?? "complete",
+                BackupStage = normalizedStage,
+                JournalState = isComplete ? "backup-complete" : normalizedStage,
                 IsComplete = isComplete,
                 Values = new Dictionary<string, string>(snap.Values, StringComparer.Ordinal),
                 Wb20Grid = snap.Wb20Grid.ToDictionary(kv => kv.Key, kv => (int[])kv.Value.Clone(), StringComparer.Ordinal),
@@ -1238,6 +1460,16 @@ namespace D65Cal {
             if (rec == null) throw new ArgumentNullException("rec");
             if (string.IsNullOrEmpty(filePath)) throw new ArgumentException("Percorso backup non valido");
             CheckCompleteness(rec);
+            if (rec.SchemaVersion >= 2) {
+                bool stageComplete = string.Equals(rec.BackupStage, "complete", StringComparison.OrdinalIgnoreCase);
+                if (rec.IsComplete != stageComplete) {
+                    throw new InvalidOperationException("Journal/backup incoerente: BackupStage='" + (rec.BackupStage ?? "") +
+                        "', IsComplete=" + rec.IsComplete + ".");
+                }
+                if (rec.IsComplete && ComputeMissingExpectedControls(rec).Count > 0) {
+                    throw new InvalidOperationException("Journal/backup incoerente: IsComplete=true con controlli obbligatori mancanti.");
+                }
+            }
             if (!rec.IsComplete && File.Exists(filePath) && LoadBackup(filePath).IsComplete)
                 throw new IOException("Backup completo conservato. Scegliere un altro file per il backup parziale.");
             rec.Digest = TvBackupRecord.ComputeDigest(rec);
@@ -1575,8 +1807,13 @@ namespace D65Cal {
         }
 
         TvBackupRecord LoadBackupCore(string filePath) {
+            // Strictly read-only: never mutates or migrates backup files on disk during load.
             var b = json.Deserialize<TvBackupRecord>(File.ReadAllText(filePath));
             if (b == null || b.Values == null) throw new InvalidDataException("Backup TV vuoto o corrotto.");
+            if (!TvBackupRecord.IsSupportedSchemaVersion(b.SchemaVersion)) {
+                throw new InvalidDataException("Versione schema backup non supportata: v" + b.SchemaVersion +
+                    " (supportate: v0–v" + TvBackupRecord.CurrentSchemaVersion + ").");
+            }
             string expected = TvBackupRecord.ComputeDigest(b);
             if (b.Digest != expected) {
                 throw new InvalidDataException("Impronta SHA-256 del backup TV non valida.");
@@ -1591,15 +1828,56 @@ namespace D65Cal {
         void ValidateBackupIdentityAndContextCore(TvBackupRecord b, CancellationToken cancel) {
             if (b == null) throw new ArgumentNullException("b");
             var liveId = ReadDeviceIdentity(cancel);
-            if (!string.IsNullOrEmpty(b.DeviceId) && !IsEq(b.DeviceId, liveId.DeviceId)) {
-                throw new InvalidOperationException("Identità del TV assente o diversa. Ripristino bloccato.");
-            }
-            if (!string.IsNullOrEmpty(b.DeviceModel) && !IsEq(b.DeviceModel, liveId.DeviceModel)) {
-                throw new InvalidOperationException("Backup appartenente a un altro modello TV ('" + b.DeviceModel + "' vs '" + liveId.DeviceModel + "'). Ripristino bloccato.");
-            }
+            var bIdSrc = TvBackupRecord.ParseIdentitySource(b.DeviceIdSource, b.SchemaVersion);
+            var bModelSrc = TvBackupRecord.ParseIdentitySource(b.DeviceModelSource, b.SchemaVersion);
+
+            // 1) Authenticated TLS certificate fingerprint is always blocking when recorded in backup.
             if (!string.IsNullOrEmpty(b.CertFingerprint) && !IsEq(b.CertFingerprint, liveId.CertFingerprint)) {
-                throw new InvalidOperationException("Backup appartenente a un TV con certificato TLS diverso. Ripristino bloccato.");
+                throw new InvalidOperationException("Backup appartenente a un TV con certificato TLS diverso o assente. Ripristino bloccato.");
             }
+
+            // 2) No silent downgrade for SchemaVersion >= 2 when valid TLS identity is absent (HTTP :8001 is informational only).
+            if (b.SchemaVersion >= 2) {
+                if (!liveId.HasAnyTlsIdentity) {
+                    throw new InvalidOperationException("Identità TLS del TV non disponibile (certificato TLS e dati 1516 assenti). Nessun downgrade silenzioso consentito.");
+                }
+                bool backupHasTlsAnchor = !string.IsNullOrEmpty(b.CertFingerprint)
+                    || (bIdSrc == IdentitySource.Tls && !string.IsNullOrEmpty(b.DeviceId))
+                    || (bModelSrc == IdentitySource.Tls && !string.IsNullOrEmpty(b.DeviceModel));
+                if (b.SchemaVersion >= 3 && !backupHasTlsAnchor) {
+                    throw new InvalidOperationException("Backup privo di identità verificata tramite TLS (solo dati informativi HTTP :8001 o assenti). Ripristino bloccato.");
+                }
+            }
+
+            // 3) DeviceId gate: strictly TLS-provenance aware on both backup and live TV; HTTP :8001 is informational only.
+            if (!string.IsNullOrEmpty(b.DeviceId)) {
+                if (bIdSrc == IdentitySource.Tls) {
+                    if (liveId.DeviceIdSource != IdentitySource.Tls || !IsEq(b.DeviceId, liveId.DeviceId)) {
+                        throw new InvalidOperationException("Identità TLS (DeviceId) del TV assente, non autenticata o diversa dal backup. Ripristino bloccato.");
+                    }
+                } else if (bIdSrc == IdentitySource.Unknown) {
+                    // Legacy V2 backup with unknown historical provenance: never auto-classify as TLS,
+                    // ignore unverified :8001, but still block if live TLS reports a contradicting DeviceId.
+                    if (liveId.DeviceIdSource == IdentitySource.Tls && !string.IsNullOrEmpty(liveId.DeviceId) && !IsEq(b.DeviceId, liveId.DeviceId)) {
+                        throw new InvalidOperationException("Identità TLS (DeviceId) del TV diversa dal backup legacy. Ripristino bloccato.");
+                    }
+                }
+            }
+
+            // 4) DeviceModel gate: strictly TLS-provenance aware; HTTP :8001 is informational only.
+            if (!string.IsNullOrEmpty(b.DeviceModel)) {
+                if (bModelSrc == IdentitySource.Tls) {
+                    if (liveId.ModelSource != IdentitySource.Tls || !IsEq(b.DeviceModel, liveId.DeviceModel)) {
+                        throw new InvalidOperationException("Modello TLS del TV assente, non autenticato o diverso dal backup ('" + b.DeviceModel + "' vs '" + liveId.DeviceModel + "'). Ripristino bloccato.");
+                    }
+                } else if (bModelSrc == IdentitySource.Unknown) {
+                    if (liveId.ModelSource == IdentitySource.Tls && !string.IsNullOrEmpty(liveId.DeviceModel) && !IsEq(b.DeviceModel, liveId.DeviceModel)) {
+                        throw new InvalidOperationException("Modello TLS del TV diverso dal backup legacy ('" + b.DeviceModel + "' vs '" + liveId.DeviceModel + "'). Ripristino bloccato.");
+                    }
+                }
+            }
+
+            // 5) Active context and signal mode are always blocking.
             string liveCtx = ReadActiveContext(cancel);
             if (!string.Equals(liveCtx, b.Context, StringComparison.OrdinalIgnoreCase)) {
                 throw new IOException("Contesto TV diverso dal backup (" + liveCtx + " vs " + b.Context + "). Selezionare ingresso, segnale e modo originali.");
@@ -1671,6 +1949,9 @@ namespace D65Cal {
             if (missing.Count == 0) return;
             b.IsComplete = false;
             b.BackupStage = "incomplete";
+            if (string.Equals(b.JournalState, "backup-complete", StringComparison.OrdinalIgnoreCase)) {
+                b.JournalState = "incomplete";
+            }
             if (b.Unreadable == null) b.Unreadable = new Dictionary<string, string>();
             foreach (var key in missing) if (!b.Unreadable.ContainsKey(key)) b.Unreadable[key] = "assente o non valido";
         }
@@ -2351,8 +2632,21 @@ namespace D65Cal {
             if (b == null || b.Values == null) {
                 throw new InvalidOperationException("AutoCal BLOCCATA · backup originale assente o vuoto.");
             }
+            if (!TvBackupRecord.IsSupportedSchemaVersion(b.SchemaVersion)) {
+                throw new InvalidDataException("AutoCal BLOCCATA · versione schema backup non supportata: v" + b.SchemaVersion + ".");
+            }
             if (b.SchemaVersion < 2 || !b.IsComplete || SamsungClient.ComputeMissingExpectedControls(b).Count > 0) {
                 throw new InvalidOperationException("AutoCal BLOCCATA · backup formalmente integro (SHA-256 valido) ma INCOMPLETO (fase '" + (b.BackupStage ?? "?") + "').");
+            }
+            if (b.SchemaVersion >= 3) {
+                var idSrc = TvBackupRecord.ParseIdentitySource(b.DeviceIdSource, b.SchemaVersion);
+                var modSrc = TvBackupRecord.ParseIdentitySource(b.DeviceModelSource, b.SchemaVersion);
+                bool hasTlsAnchor = !string.IsNullOrEmpty(b.CertFingerprint)
+                    || (idSrc == IdentitySource.Tls && !string.IsNullOrEmpty(b.DeviceId))
+                    || (modSrc == IdentitySource.Tls && !string.IsNullOrEmpty(b.DeviceModel));
+                if (!hasTlsAnchor) {
+                    throw new InvalidOperationException("AutoCal BLOCCATA · backup privo di identità verificata tramite TLS (solo dati HTTP :8001 non autenticati o assenti).");
+                }
             }
             string gm = !string.IsNullOrEmpty(b.GammaMode) ? b.GammaMode : (b.Values.ContainsKey("gammaMode") ? b.Values["gammaMode"] : "");
             SamsungClient.ValidateSignalForCalibration(gm, isHdr);
@@ -2448,7 +2742,7 @@ namespace D65Cal {
 
         public void SetJournalPath(string path) {
             journalPath = path ?? "";
-            PersistJournal(backupIsComplete ? "complete" : "pre-grid-probe", backupIsComplete);
+            PersistJournal(backupIsComplete ? JournalStage.BackupComplete : JournalStage.PreGridProbe);
         }
 
         // Executes the full crash-safe 6-step pre-calibration sequence BEFORE authorizing any AutoCal write:
@@ -2554,8 +2848,24 @@ namespace D65Cal {
             }
         }
 
-        // Fail-closed write-ahead persistent SHA-256 journal (SchemaVersion=2, 100% compatible with SamsungClient.LoadBackup / RestoreBackup).
-        void PersistJournal(string stage = "complete", bool isComplete = true) {
+        static string FormatJournalStage(JournalStage stage, string detail) {
+            string name;
+            switch (stage) {
+                case JournalStage.PreGridProbe: name = "pre-grid-probe"; break;
+                case JournalStage.BackupComplete: name = "backup-complete"; break;
+                case JournalStage.Wb20Activating: name = "wb20-activating"; break;
+                case JournalStage.Wb20Active: name = "wb20-active"; break;
+                case JournalStage.CmsActivating: name = "cms-activating"; break;
+                case JournalStage.CmsActive: name = "cms-active"; break;
+                case JournalStage.Restoring: name = "restoring"; break;
+                default: name = "incomplete"; break;
+            }
+            return string.IsNullOrEmpty(detail) ? name : (name + ":" + detail);
+        }
+
+        // Fail-closed write-ahead persistent SHA-256 journal (SchemaVersion=3, backward compatible with SamsungClient.LoadBackup / RestoreBackup).
+        // Operational journal state (JournalState) is tracked distinctly from backup inventory completeness (IsComplete / BackupStage).
+        void PersistJournal(JournalStage opStage, string detail = null) {
             if (string.IsNullOrEmpty(journalPath)) return;
             if (!string.IsNullOrEmpty(initialColorSpace)) journalValues["colorSpace"] = initialColorSpace;
             if (!string.IsNullOrEmpty(initialCmsAxis)) journalValues["colorSpace.Color"] = initialCmsAxis;
@@ -2567,22 +2877,33 @@ namespace D65Cal {
                 Timestamp = DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture),
                 Ip = tv.Ip,
                 DeviceId = deviceIdentity.DeviceId ?? "",
+                DeviceIdSource = TvBackupRecord.FormatIdentitySource(string.IsNullOrEmpty(deviceIdentity.DeviceId) ? IdentitySource.None : deviceIdentity.DeviceIdSource),
                 DeviceModel = deviceIdentity.DeviceModel ?? "",
+                DeviceModelSource = TvBackupRecord.FormatIdentitySource(string.IsNullOrEmpty(deviceIdentity.DeviceModel) ? IdentitySource.None : deviceIdentity.ModelSource),
                 FirmwareVersion = deviceIdentity.FirmwareVersion ?? "",
+                FirmwareSource = TvBackupRecord.FormatIdentitySource(string.IsNullOrEmpty(deviceIdentity.FirmwareVersion) ? IdentitySource.None : deviceIdentity.FirmwareSource),
                 CertFingerprint = !string.IsNullOrEmpty(deviceIdentity.CertFingerprint) ? deviceIdentity.CertFingerprint : tv.CertFingerprint,
                 SignalMode = tvSignalMode,
                 InputSource = inputSource,
                 PictureMode = pictureMode,
                 GammaMode = gammaMode,
                 Context = tvContext,
-                BackupStage = stage ?? "journal",
-                IsComplete = isComplete,
+                JournalState = FormatJournalStage(opStage, detail),
                 Values = new Dictionary<string, string>(journalValues, StringComparer.Ordinal),
                 Wb20Grid = journalWb20.ToDictionary(kv => kv.Key, kv => (int[])kv.Value.Clone(), StringComparer.Ordinal),
                 CmsGrid = journalCms.ToDictionary(kv => kv.Key, kv => (int[])kv.Value.Clone(), StringComparer.Ordinal),
                 Unreadable = new Dictionary<string, string>(journalUnreadable, StringComparer.Ordinal),
                 NonRestorable = new Dictionary<string, string>(journalNonRestorable, StringComparer.Ordinal)
             };
+            // Completeness is NEVER deduced from the stage name alone: always validate full control/grid inventory.
+            bool inventoryComplete = opStage != JournalStage.PreGridProbe
+                && backupIsComplete
+                && verifiedPreCalBackup != null
+                && SamsungClient.ComputeMissingExpectedControls(rec).Count == 0;
+            rec.IsComplete = inventoryComplete;
+            rec.BackupStage = inventoryComplete
+                ? "complete"
+                : (opStage == JournalStage.PreGridProbe ? "pre-grid-probe" : "incomplete");
             tv.PersistVerifiedBackup(rec, journalPath);
         }
 
@@ -2598,7 +2919,7 @@ namespace D65Cal {
                     throw new InvalidOperationException("Attivazione WB20 bloccata: stato originale non verificato nel backup.");
                 }
                 wb20ModeActivated = true; // Write-intent BEFORE mode mutation!
-                PersistJournal("complete", backupIsComplete);
+                PersistJournal(JournalStage.Wb20Activating);
                 tv.WriteVerified("WB20PointMode", "On", tvContext, ct);
                 if (string.IsNullOrEmpty(initialWb20Interval)) {
                     initialWb20Interval = tv.ReadSingleValue("WB20P.Interval", ct) ?? "";
@@ -2621,7 +2942,7 @@ namespace D65Cal {
                     }
                     if (!journalWb20.ContainsKey(interval)) journalWb20[interval] = rgb;
                 }
-                PersistJournal("complete", backupIsComplete);
+                PersistJournal(JournalStage.Wb20Active);
                 if (log != null) log("TV · WB20 attivato per lo stadio (valori originali già sigillati nel backup SHA-256).");
             }
             if (enableCms && !cmsModeActivated && !string.Equals(initialColorSpace, "Custom", StringComparison.OrdinalIgnoreCase)) {
@@ -2629,7 +2950,7 @@ namespace D65Cal {
                     throw new InvalidOperationException("Attivazione CMS bloccata: stato originale non verificato nel backup.");
                 }
                 cmsModeActivated = true; // Write-intent BEFORE mode mutation!
-                PersistJournal("complete", backupIsComplete);
+                PersistJournal(JournalStage.CmsActivating);
                 tv.WriteVerified("colorSpace", "Custom", tvContext, ct);
                 if (string.IsNullOrEmpty(initialCmsAxis)) {
                     initialCmsAxis = tv.ReadSingleValue("colorSpace.Color", ct) ?? "";
@@ -2651,7 +2972,7 @@ namespace D65Cal {
                     }
                     if (!journalCms.ContainsKey(CmsAxes[ax])) journalCms[CmsAxes[ax]] = rgb;
                 }
-                PersistJournal("complete", backupIsComplete);
+                PersistJournal(JournalStage.CmsActive);
                 if (log != null) log("TV · CMS Custom attivato per lo stadio (valori originali già sigillati nel backup SHA-256).");
             }
         }
@@ -2691,7 +3012,7 @@ namespace D65Cal {
             if (activeCmsAxis != axis || tv.ReadSingleValue("colorSpace.Color", token) != axis) {
                 if (!string.Equals(initialColorSpace, "Custom", StringComparison.OrdinalIgnoreCase)) {
                     cmsModeActivated = true; // Write-intent BEFORE mode write!
-                    PersistJournal("complete", backupIsComplete);
+                    PersistJournal(JournalStage.CmsActivating, axis);
                 }
                 tv.WriteVerified("colorSpace", "Custom", tvContext, token);
                 if (string.IsNullOrEmpty(initialCmsAxis)) {
@@ -2713,7 +3034,7 @@ namespace D65Cal {
             if (activeWbInterval != interval || tv.ReadSingleValue("WB20P.Interval", token) != interval) {
                 if (!string.Equals(initialWb20Mode, "On", StringComparison.OrdinalIgnoreCase)) {
                     wb20ModeActivated = true; // Write-intent BEFORE mode write!
-                    PersistJournal("complete", backupIsComplete);
+                    PersistJournal(JournalStage.Wb20Activating, interval);
                 }
                 tv.WriteVerified("WB20PointMode", "On", tvContext, token);
                 if (string.IsNullOrEmpty(initialWb20Interval)) {
