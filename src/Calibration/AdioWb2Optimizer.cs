@@ -7,7 +7,8 @@ using System.Threading;
 
 namespace D65Cal {
     public interface IAdioWb2Evaluator {
-        void ApplyState(AdioWb2State state);
+        // Applies target 6-register WB2 state and returns exact number of individual register writes sent.
+        int ApplyState(AdioWb2State state);
         // Returns null when a single candidate probe is persistently unstable and discarded.
         AdioObservation MeasureGray(AdioWb2State currentState, double ire, string phase, double baselineYPre, bool isCandidateProbe);
         double MeasureWhite100(AdioWb2State currentState, string phase);
@@ -39,14 +40,18 @@ namespace D65Cal {
         int seqCounter;
         int physicalMoves;
         int patchReads;
+        int candidateProbes;
+        int baselineAndCrossReads;
+        int white100Reads;
+        int actualRegisterWrites;
         AdioWb2State currentState;
         double initialWhiteNit;
         double highIre;
         double lowIre;
         double baseHighYPre;
         double baseLowYPre;
-        double initHighAbsErrYRef;
-        double initLowAbsErrYRef;
+        double initHighErrYRefPct;
+        double initLowErrYRefPct;
 
         public AdioWb2Optimizer(IAdioWb2Evaluator evaluator, AdioGuards guardContract = null) {
             if (evaluator == null) throw new ArgumentNullException("evaluator");
@@ -63,6 +68,10 @@ namespace D65Cal {
             seqCounter = 0;
             physicalMoves = 0;
             patchReads = 0;
+            candidateProbes = 0;
+            baselineAndCrossReads = 0;
+            white100Reads = 0;
+            actualRegisterWrites = 0;
             currentState = initialState;
             highIre = highIrePct > 0.0 ? highIrePct : 80.0;
             lowIre = lowIrePct > 0.0 ? lowIrePct : 30.0;
@@ -80,18 +89,22 @@ namespace D65Cal {
                 // Initial baseline measurements at High (80% IRE) and Low (30% IRE)
                 var baseHigh = MeasureAndRecord(highModel, highIre, "ADIO Base High", double.NaN, false);
                 baseHighYPre = baseHigh.MeanXyz.Y;
-                initHighAbsErrYRef = double.IsNaN(baseHigh.ErrYRefPct) ? 0.0 : Math.Abs(baseHigh.ErrYRefPct);
+                initHighErrYRefPct = baseHigh.ErrYRefPct;
                 telemetry.InitialUv80Milli = baseHigh.ResUvNorm_Milli;
+                telemetry.InitialErrYRef80Pct = baseHigh.ErrYRefPct;
+                telemetry.HighLocalGuardMode = AdioGuards.DetermineLocalGuardMode(initHighErrYRefPct, guards.MaxLocalY80DriftPct);
 
                 var baseLow = MeasureAndRecord(lowModel, lowIre, "ADIO Base Low", double.NaN, false);
                 baseLowYPre = baseLow.MeanXyz.Y;
-                initLowAbsErrYRef = double.IsNaN(baseLow.ErrYRefPct) ? 0.0 : Math.Abs(baseLow.ErrYRefPct);
+                initLowErrYRefPct = baseLow.ErrYRefPct;
                 telemetry.InitialUv30Milli = baseLow.ResUvNorm_Milli;
+                telemetry.InitialErrYRef30Pct = baseLow.ErrYRefPct;
+                telemetry.LowLocalGuardMode = AdioGuards.DetermineLocalGuardMode(initLowErrYRefPct, guards.MaxLocalY30DriftPct);
 
                 eval.Log(string.Format(CultureInfo.InvariantCulture,
-                    "ADIO v1 WB2 SDR avviato · {0:0}%={1:F2} m-u'v' (Y={2:F2} nit, eY={3:+0.00;-0.00;0.00}%) · {4:0}%={5:F2} m-u'v' (Y={6:F2} nit, eY={7:+0.00;-0.00;0.00}%)",
-                    highIre, baseHigh.ResUvNorm_Milli, baseHigh.MeanXyz.Y, baseHigh.ErrYRefPct,
-                    lowIre, baseLow.ResUvNorm_Milli, baseLow.MeanXyz.Y, baseLow.ErrYRefPct));
+                    "ADIO v1.1 WB2 SDR avviato · {0:0}%={1:F2} m-u'v' (Y={2:F2} nit, eY_ref={3:+0.00;-0.00;0.00}%, {4}) · {5:0}%={6:F2} m-u'v' (Y={7:F2} nit, eY_ref={8:+0.00;-0.00;0.00}%, {9})",
+                    highIre, baseHigh.ResUvNorm_Milli, baseHigh.MeanXyz.Y, baseHigh.ErrYRefPct, telemetry.HighLocalGuardMode,
+                    lowIre, baseLow.ResUvNorm_Milli, baseLow.MeanXyz.Y, baseLow.ErrYRefPct, telemetry.LowLocalGuardMode));
 
                 // ── Phase 1: High-level Gain optimization (80% IRE) ──
                 int highMoveCap = Math.Max(4, (int)Math.Round(guards.MaxPhysicalMoves * 0.55));
@@ -101,7 +114,7 @@ namespace D65Cal {
                 telemetry.HighStopReason = OptimizeLevel(
                     "Gain", highModel, 0, 1, 2, highIre, true,
                     guards.MaxLocalY80DriftPct, guards.TargetUv80Milli,
-                    baseHighYPre, initHighAbsErrYRef, highMoveCap,
+                    baseHighYPre, initHighErrYRefPct, highMoveCap,
                     ref highObs, out highGreen, out highTrigger, ct);
                 telemetry.HighGreenActivated = highGreen;
                 telemetry.HighGreenTrigger = highTrigger;
@@ -120,7 +133,7 @@ namespace D65Cal {
                 telemetry.LowStopReason = OptimizeLevel(
                     "Offset", lowModel, 3, 4, 5, lowIre, false,
                     guards.MaxLocalY30DriftPct, guards.TargetUv30Milli,
-                    baseLowYPre, initLowAbsErrYRef, lowMoveCap,
+                    baseLowYPre, initLowErrYRefPct, lowMoveCap,
                     ref lowObs, out lowGreen, out lowTrigger, ct);
                 telemetry.LowGreenActivated = lowGreen;
                 telemetry.LowGreenTrigger = lowTrigger;
@@ -139,7 +152,7 @@ namespace D65Cal {
                         var refStop = OptimizeLevel(
                             "Gain-Refine", highModel, 0, 1, 2, highIre, true,
                             guards.MaxLocalY80DriftPct, guards.TargetUv80Milli,
-                            baseHighYPre, initHighAbsErrYRef, guards.MaxPhysicalMoves,
+                            baseHighYPre, initHighErrYRefPct, guards.MaxPhysicalMoves,
                             ref highObs, out refGreen, out refTrig, ct);
                         if (refGreen && !telemetry.HighGreenActivated) {
                             telemetry.HighGreenActivated = true;
@@ -158,13 +171,14 @@ namespace D65Cal {
                 if (initialWhiteNit > 5.0 && !double.IsNaN(initialWhiteNit)) {
                     ct.ThrowIfCancellationRequested();
                     double finalW = eval.MeasureWhite100(currentState, "ADIO Check W100");
+                    white100Reads++;
                     patchReads++;
                     telemetry.FinalWhiteNit = finalW;
                     if (!double.IsNaN(finalW) && finalW > 0.0) {
                         telemetry.DeltaWhitePct = 100.0 * (finalW / initialWhiteNit - 1.0);
                         if (telemetry.DeltaWhitePct < -guards.MaxWhiteLossPct - 1e-9) {
                             eval.Log(string.Format(CultureInfo.InvariantCulture,
-                                "ADIO v1 · guardia δ_W superata a fine WB2 (ΔW = {0:+0.00;-0.00;0.00}% < -{1:0.0}%): segnalato PhotometricGuardLimit.",
+                                "ADIO v1.1 · guardia δ_W superata a fine WB2 (ΔW = {0:+0.00;-0.00;0.00}% < -{1:0.0}%): segnalato PhotometricGuardLimit.",
                                 telemetry.DeltaWhitePct, guards.MaxWhiteLossPct));
                             telemetry.OverallStopReason = AdioStopReason.PhotometricGuardLimit;
                         }
@@ -174,8 +188,14 @@ namespace D65Cal {
                 telemetry.FinalState = currentState.ToArray();
                 telemetry.PhysicalMoves = physicalMoves;
                 telemetry.PatchReads = patchReads;
+                telemetry.CandidateProbes = candidateProbes;
+                telemetry.BaselineAndCrossReads = baselineAndCrossReads;
+                telemetry.White100Reads = white100Reads;
+                telemetry.ActualRegisterWrites = actualRegisterWrites;
                 telemetry.FinalUv80Milli = highObs != null ? highObs.ResUvNorm_Milli : double.NaN;
                 telemetry.FinalUv30Milli = lowObs != null ? lowObs.ResUvNorm_Milli : double.NaN;
+                telemetry.FinalErrYRef80Pct = highObs != null ? highObs.ErrYRefPct : double.NaN;
+                telemetry.FinalErrYRef30Pct = lowObs != null ? lowObs.ErrYRefPct : double.NaN;
                 telemetry.FinalDriftY80Pct = highObs != null ? highObs.DriftYPrePct : double.NaN;
                 telemetry.FinalDriftY30Pct = lowObs != null ? lowObs.DriftYPrePct : double.NaN;
 
@@ -195,15 +215,20 @@ namespace D65Cal {
                 }
 
                 eval.Log(string.Format(CultureInfo.InvariantCulture,
-                    "ADIO v1 completato · stop={0} · {1} mosse ({2} acc., {3} rif.), {4} patch · {5:0}% {6:F2}→{7:F2} m-u'v' (ΔY {8:+0.00;-0.00;0.00}%) · {9:0}% {10:F2}→{11:F2} m-u'v' (ΔY {12:+0.00;-0.00;0.00}%)",
-                    telemetry.OverallStopReason, telemetry.PhysicalMoves, telemetry.AcceptedMoves, telemetry.RejectedMoves, telemetry.PatchReads,
-                    highIre, telemetry.InitialUv80Milli, telemetry.FinalUv80Milli, telemetry.FinalDriftY80Pct,
-                    lowIre, telemetry.InitialUv30Milli, telemetry.FinalUv30Milli, telemetry.FinalDriftY30Pct));
+                    "ADIO v1.1 completato · stop={0} · {1} prove ({2} acc., {3} rif.), {4} W100, {5} scritture, {6} patch · {7:0}% {8:F2}→{9:F2} m-u'v' (ΔY_pre {10:+0.00;-0.00;0.00}%, eY_ref {11:+0.00;-0.00;0.00}%) · {12:0}% {13:F2}→{14:F2} m-u'v' (ΔY_pre {15:+0.00;-0.00;0.00}%, eY_ref {16:+0.00;-0.00;0.00}%)",
+                    telemetry.OverallStopReason, telemetry.CandidateProbes, telemetry.AcceptedMoves, telemetry.RejectedMoves,
+                    telemetry.White100Reads, telemetry.ActualRegisterWrites, telemetry.PatchReads,
+                    highIre, telemetry.InitialUv80Milli, telemetry.FinalUv80Milli, telemetry.FinalDriftY80Pct, telemetry.FinalErrYRef80Pct,
+                    lowIre, telemetry.InitialUv30Milli, telemetry.FinalUv30Milli, telemetry.FinalDriftY30Pct, telemetry.FinalErrYRef30Pct));
             } catch (OperationCanceledException) {
                 telemetry.OverallStopReason = AdioStopReason.Cancelled;
                 telemetry.FinalState = currentState.ToArray();
                 telemetry.PhysicalMoves = physicalMoves;
                 telemetry.PatchReads = patchReads;
+                telemetry.CandidateProbes = candidateProbes;
+                telemetry.BaselineAndCrossReads = baselineAndCrossReads;
+                telemetry.White100Reads = white100Reads;
+                telemetry.ActualRegisterWrites = actualRegisterWrites;
                 throw;
             }
 
@@ -215,26 +240,36 @@ namespace D65Cal {
             return Math.Max(targetUvMilli, guards.NoiseStopMultiplier * obs.SigmaUvMilli);
         }
 
-        double StrictTotalYDeltaLimit(bool isHigh, double localYGuardPct) {
-            return isHigh
-                ? guards.ProactiveGTriggerTotalYDeltaPp
-                : Math.Min(localYGuardPct, 2.5 * guards.ProactiveGTriggerTotalYDeltaPp);
+        void ApplyStateTracked(AdioWb2State target) {
+            int writes = eval.ApplyState(target);
+            if (writes > 0) actualRegisterWrites += writes;
+            currentState = target;
+        }
+
+        AdioLocalGuardEval EvaluateMeasuredPhotometry(
+            AdioObservation obs, double initErrYRefPct, double localYGuardPct, bool isHigh, bool enforceStrictTotalY) {
+            if (obs == null) {
+                return new AdioLocalGuardEval {
+                    Mode = AdioGuards.DetermineLocalGuardMode(initErrYRefPct, localYGuardPct),
+                    HardAcceptable = false,
+                    StrictAcceptable = false
+                };
+            }
+            double noisePad = Math.Max(0.08, 0.5 * obs.SigmaYPct);
+            return guards.EvaluateLocalPhotometry(
+                obs.ErrYRefPct, obs.DriftYPrePct, initErrYRefPct, localYGuardPct, isHigh, enforceStrictTotalY, noisePad);
         }
 
         bool IsMeasuredPhotometricallyAcceptable(
-            AdioObservation obs, double initAbsErrYRef, double localYGuardPct, bool isHigh, bool enforceStrictTotalY) {
-            if (obs == null) return false;
-            if (Math.Abs(obs.DriftYPrePct) > localYGuardPct + 1e-9) return false;
-            if (!enforceStrictTotalY || double.IsNaN(obs.ErrYRefPct)) return true;
-            double strictLim = StrictTotalYDeltaLimit(isHigh, localYGuardPct);
-            double noisePad = Math.Max(0.08, 0.5 * obs.SigmaYPct);
-            double deltaAbsY = Math.Abs(obs.ErrYRefPct) - initAbsErrYRef;
-            return deltaAbsY <= strictLim + noisePad;
+            AdioObservation obs, double initErrYRefPct, double localYGuardPct, bool isHigh, bool enforceStrictTotalY) {
+            return EvaluateMeasuredPhotometry(obs, initErrYRefPct, localYGuardPct, isHigh, enforceStrictTotalY).StrictAcceptable;
         }
 
         AdioObservation MeasureAndRecord(AdioLocalModel model, double ire, string phase, double baselineYPre, bool isCandidate) {
             var obs = eval.MeasureGray(currentState, ire, phase, baselineYPre, isCandidate);
             patchReads++;
+            if (isCandidate) candidateProbes++;
+            else baselineAndCrossReads++;
             if (obs == null) {
                 telemetry.UnstableDrops++;
                 return null;
@@ -247,13 +282,12 @@ namespace D65Cal {
         AdioStopReason OptimizeLevel(
             string phaseTag, AdioLocalModel model, int rIdx, int gIdx, int bIdx,
             double ire, bool isHigh, double localYGuardPct, double targetUvMilli,
-            double baselineYPre, double initAbsErrYRef, int moveCap,
+            double baselineYPre, double initErrYRefPct, int moveCap,
             ref AdioObservation curObs, out bool greenActive, out AdioGreenTrigger greenTrigger,
             CancellationToken ct) {
 
             greenActive = false;
             greenTrigger = AdioGreenTrigger.None;
-            double strictLim = StrictTotalYDeltaLimit(isHigh, localYGuardPct);
 
             double initTol = StopTolerance(curObs, targetUvMilli);
             if (curObs.ResUvNorm_Milli <= initTol) {
@@ -290,8 +324,8 @@ namespace D65Cal {
 
                 AdioObservation obsCand = ExecuteCandidateProbe(
                     phaseTag, "Bootstrap", model, ire, baselineYPre, cand, curObs,
-                    double.NaN, double.NaN, 0, double.PositiveInfinity, 0,
-                    false, AdioGreenTrigger.None, localYGuardPct, initAbsErrYRef, isHigh, true, visited);
+                    double.NaN, double.NaN, double.NaN, 0, double.PositiveInfinity, 0,
+                    false, AdioGreenTrigger.None, localYGuardPct, initErrYRefPct, isHigh, true, visited);
 
                 if (obsCand != null && currentState.SameAs(cand)) {
                     curObs = obsCand;
@@ -320,21 +354,21 @@ namespace D65Cal {
                     if (!greenActive && (currentState.IsAtBound(rIdx) || currentState.IsAtBound(bIdx))) {
                         greenActive = true;
                         greenTrigger = AdioGreenTrigger.RegisterBoundSaturation;
-                        ProbeGreenControl(phaseTag, model, gIdx, ire, baselineYPre, initAbsErrYRef,
+                        ProbeGreenControl(phaseTag, model, gIdx, ire, baselineYPre, initErrYRefPct,
                             localYGuardPct, isHigh, +1, ref curObs, visited, ct);
                         continue;
                     }
                     // Otherwise delegate to regularized 1D secant fallback
                     telemetry.UsedSecantFallback = true;
                     return RunSecantFallback(phaseTag, model, rIdx, gIdx, bIdx, greenActive, ire, isHigh,
-                        localYGuardPct, targetUvMilli, baselineYPre, initAbsErrYRef, moveCap, ref curObs, visited, ct);
+                        localYGuardPct, targetUvMilli, baselineYPre, initErrYRefPct, moveCap, ref curObs, visited, ct);
                 }
 
                 // Exhaustive integer lattice enumeration inside trust region Delta
                 int enumRadius = greenActive ? Math.Min(trustRadius, 5) : trustRadius;
                 LatticeCandidate bestStrict, bestUnconstrained;
                 bool bestHitBound;
-                EnumerateLattice(fit, activeCols, enumRadius, visited, localYGuardPct, strictLim, initAbsErrYRef,
+                EnumerateLattice(fit, activeCols, enumRadius, visited, localYGuardPct, isHigh, initErrYRefPct,
                     curObs.SigmaUvMilli, out bestStrict, out bestUnconstrained, out bestHitBound);
 
                 // Check conditional G activation on the 3 objective triggers
@@ -358,9 +392,9 @@ namespace D65Cal {
                         if (bestUnconstrained != null && bestUnconstrained.PredDriftYPct > curObs.DriftYPrePct + 0.15) gSign = -1;
                         else if (bestUnconstrained == null && curObs.DriftYPrePct > 0.25) gSign = -1;
                         eval.Log(string.Format(CultureInfo.InvariantCulture,
-                            "ADIO v1 ({0}) · attivazione condizionale Verde (trigger={1}, dir={2:+0;-0})",
+                            "ADIO v1.1 ({0}) · attivazione condizionale Verde (trigger={1}, dir={2:+0;-0})",
                             phaseTag, trig, gSign));
-                        ProbeGreenControl(phaseTag, model, gIdx, ire, baselineYPre, initAbsErrYRef,
+                        ProbeGreenControl(phaseTag, model, gIdx, ire, baselineYPre, initErrYRefPct,
                             localYGuardPct, isHigh, gSign, ref curObs, visited, ct);
                         continue;
                     }
@@ -383,9 +417,9 @@ namespace D65Cal {
 
                 AdioObservation obsCand = ExecuteCandidateProbe(
                     phaseTag, "AdioLattice", model, ire, baselineYPre, bestStrict.State, curObs,
-                    bestStrict.PredUvMilli, bestStrict.PredDriftYPct, trustRadius,
+                    bestStrict.PredUvMilli, bestStrict.PredDriftYPct, bestStrict.PredErrYRefPct, trustRadius,
                     fit.ChromaticCond, fit.ChromaticRank, greenActive, greenTrigger,
-                    localYGuardPct, initAbsErrYRef, isHigh, true, visited);
+                    localYGuardPct, initErrYRefPct, isHigh, true, visited);
 
                 if (obsCand == null) {
                     // Single unstable probe discarded without aborting
@@ -413,15 +447,15 @@ namespace D65Cal {
                 } else {
                     trustRadius = Math.Max(1, trustRadius / 2);
                     model.DownweightOlderThan(obsCand.SequenceIndex - 2, 0.4);
-                    bool photoFailed = !IsMeasuredPhotometricallyAcceptable(obsCand, initAbsErrYRef, localYGuardPct, isHigh, true);
+                    bool photoFailed = !IsMeasuredPhotometricallyAcceptable(obsCand, initErrYRefPct, localYGuardPct, isHigh, true);
                     if (photoFailed && !greenActive) {
                         greenActive = true;
                         greenTrigger = AdioGreenTrigger.PhotometricGuardPressure;
                         int gSign = obsCand.DriftYPrePct < curObs.DriftYPrePct ? 1 : -1;
                         eval.Log(string.Format(CultureInfo.InvariantCulture,
-                            "ADIO v1 ({0}) · mossa rifiutata per guardia fotometrica (ΔY={1:+0.00;-0.00;0.00}%) → attivazione Verde (dir={2:+0;-0})",
-                            phaseTag, obsCand.DriftYPrePct, gSign));
-                        ProbeGreenControl(phaseTag, model, gIdx, ire, baselineYPre, initAbsErrYRef,
+                            "ADIO v1.1 ({0}) · mossa rifiutata per guardia fotometrica (ΔY_pre={1:+0.00;-0.00;0.00}%, eY_ref={2:+0.00;-0.00;0.00}%) → attivazione Verde (dir={3:+0;-0})",
+                            phaseTag, obsCand.DriftYPrePct, obsCand.ErrYRefPct, gSign));
+                        ProbeGreenControl(phaseTag, model, gIdx, ire, baselineYPre, initErrYRefPct,
                             localYGuardPct, isHigh, gSign, ref curObs, visited, ct);
                         continue;
                     }
@@ -429,7 +463,7 @@ namespace D65Cal {
                     if (consecutiveBadModel >= 2) {
                         telemetry.UsedSecantFallback = true;
                         return RunSecantFallback(phaseTag, model, rIdx, gIdx, bIdx, greenActive, ire, isHigh,
-                            localYGuardPct, targetUvMilli, baselineYPre, initAbsErrYRef, moveCap, ref curObs, visited, ct);
+                            localYGuardPct, targetUvMilli, baselineYPre, initErrYRefPct, moveCap, ref curObs, visited, ct);
                     }
                 }
             }
@@ -439,7 +473,7 @@ namespace D65Cal {
 
         void ProbeGreenControl(
             string phaseTag, AdioLocalModel model, int gIdx, double ire,
-            double baselineYPre, double initAbsErrYRef, double localYGuardPct, bool isHigh,
+            double baselineYPre, double initErrYRefPct, double localYGuardPct, bool isHigh,
             int preferredSign, ref AdioObservation curObs, HashSet<string> visited, CancellationToken ct) {
             ct.ThrowIfCancellationRequested();
             if (physicalMoves >= guards.MaxPhysicalMoves || patchReads >= guards.MaxPatchReads) return;
@@ -453,9 +487,9 @@ namespace D65Cal {
 
             AdioObservation obsG = ExecuteCandidateProbe(
                 phaseTag, "GreenProbe", model, ire, baselineYPre, cand, curObs,
-                double.NaN, double.NaN, 1, double.PositiveInfinity, 0,
+                double.NaN, double.NaN, double.NaN, 1, double.PositiveInfinity, 0,
                 true, AdioGreenTrigger.PhotometricGuardPressure,
-                localYGuardPct, initAbsErrYRef, isHigh, true, visited);
+                localYGuardPct, initErrYRefPct, isHigh, true, visited);
 
             if (obsG != null && currentState.SameAs(cand)) {
                 curObs = obsG;
@@ -465,21 +499,20 @@ namespace D65Cal {
         AdioObservation ExecuteCandidateProbe(
             string phaseTag, string kind, AdioLocalModel model, double ire, double baselineYPre,
             AdioWb2State candidate, AdioObservation curObs,
-            double predUvMilli, double predDriftYPct, int trustRadius, double condNum, int modelRank,
+            double predUvMilli, double predDriftYPct, double predErrYRefPct, int trustRadius, double condNum, int modelRank,
             bool greenActive, AdioGreenTrigger greenTrigger,
-            double localYGuardPct, double initAbsErrYRef, bool isHigh, bool enforceStrictTotalY,
+            double localYGuardPct, double initErrYRefPct, bool isHigh, bool enforceStrictTotalY,
             HashSet<string> visited) {
 
             AdioWb2State beforeState = currentState;
             visited.Add(StateKey(candidate));
             physicalMoves++;
-            eval.ApplyState(candidate);
-            currentState = candidate;
+            ApplyStateTracked(candidate);
+            var guardModeStr = AdioGuards.DetermineLocalGuardMode(initErrYRefPct, localYGuardPct).ToString();
 
             var obsCand = MeasureAndRecord(model, ire, "Prova " + physicalMoves, baselineYPre, true);
             if (obsCand == null) {
-                eval.ApplyState(beforeState);
-                currentState = beforeState;
+                ApplyStateTracked(beforeState);
                 telemetry.RejectedMoves++;
                 telemetry.Moves.Add(new AdioMoveRecord {
                     MoveIndex = physicalMoves,
@@ -496,6 +529,11 @@ namespace D65Cal {
                     BeforeDriftYPct = curObs.DriftYPrePct,
                     PredictedDriftYPct = predDriftYPct,
                     ObservedDriftYPct = double.NaN,
+                    BeforeErrYRefPct = curObs.ErrYRefPct,
+                    PredictedErrYRefPct = predErrYRefPct,
+                    ObservedErrYRefPct = double.NaN,
+                    ObservedDeltaAbsErrYRefPp = double.NaN,
+                    LocalGuardMode = guardModeStr,
                     TrustRatioRho = double.NaN,
                     TrustRadiusDelta = trustRadius,
                     ConditionNumber = condNum,
@@ -506,7 +544,8 @@ namespace D65Cal {
                 return null;
             }
 
-            bool photoOk = IsMeasuredPhotometricallyAcceptable(obsCand, initAbsErrYRef, localYGuardPct, isHigh, enforceStrictTotalY);
+            var photoEval = EvaluateMeasuredPhotometry(obsCand, initErrYRefPct, localYGuardPct, isHigh, enforceStrictTotalY);
+            bool photoOk = photoEval.StrictAcceptable;
             double noiseMargin = 0.25 * Math.Max(curObs.SigmaUvMilli, obsCand.SigmaUvMilli);
             bool chromaImproved = obsCand.ResUvNorm_Milli + noiseMargin < curObs.ResUvNorm_Milli;
             bool accepted = photoOk && chromaImproved;
@@ -516,13 +555,12 @@ namespace D65Cal {
             if (accepted) {
                 telemetry.AcceptedMoves++;
                 eval.ReportProgress(
-                    string.Format(CultureInfo.InvariantCulture, "ADIO {0} · {1} · {2:F2} m-u'v' (ΔY {3:+0.00;-0.00;0.00}%)",
-                        phaseTag, candidate.ToString(), obsCand.ResUvNorm_Milli, obsCand.DriftYPrePct),
+                    string.Format(CultureInfo.InvariantCulture, "ADIO {0} · {1} · {2:F2} m-u'v' (ΔY_pre {3:+0.00;-0.00;0.00}%, eY_ref {4:+0.00;-0.00;0.00}%)",
+                        phaseTag, candidate.ToString(), obsCand.ResUvNorm_Milli, obsCand.DriftYPrePct, obsCand.ErrYRefPct),
                     obsCand.ResUvNorm_Milli, physicalMoves, patchReads);
             } else {
                 telemetry.RejectedMoves++;
-                eval.ApplyState(beforeState);
-                currentState = beforeState;
+                ApplyStateTracked(beforeState);
             }
 
             telemetry.Moves.Add(new AdioMoveRecord {
@@ -540,6 +578,11 @@ namespace D65Cal {
                 BeforeDriftYPct = curObs.DriftYPrePct,
                 PredictedDriftYPct = predDriftYPct,
                 ObservedDriftYPct = obsCand.DriftYPrePct,
+                BeforeErrYRefPct = curObs.ErrYRefPct,
+                PredictedErrYRefPct = predErrYRefPct,
+                ObservedErrYRefPct = obsCand.ErrYRefPct,
+                ObservedDeltaAbsErrYRefPp = photoEval.DeltaAbsErrYRefPp,
+                LocalGuardMode = photoEval.Mode.ToString(),
                 TrustRatioRho = double.NaN,
                 TrustRadiusDelta = trustRadius,
                 ConditionNumber = condNum,
@@ -552,8 +595,11 @@ namespace D65Cal {
 
         sealed class LatticeCandidate {
             public AdioWb2State State;
+            public double PredU;
+            public double PredV;
             public double PredUvMilli;
             public double PredDriftYPct;
+            public double PredErrYRefPct;
             public double PredDeltaAbsYRef;
             public int L1Steps;
             public int RegistersChanged;
@@ -561,7 +607,7 @@ namespace D65Cal {
 
         void EnumerateLattice(
             AdioJacobianFit fit, int[] activeCols, int radius, HashSet<string> visited,
-            double localYGuardPct, double strictTotalYLimit, double initAbsErrYRef, double sigmaUvMilli,
+            double localYGuardPct, bool isHigh, double initErrYRefPct, double sigmaUvMilli,
             out LatticeCandidate bestStrict, out LatticeCandidate bestUnconstrained, out bool bestHitBound) {
 
             LatticeCandidate localBestStrict = null;
@@ -591,12 +637,16 @@ namespace D65Cal {
                     double pu, pv, pdy, pref;
                     fit.Predict(candState, out pu, out pv, out pdy, out pref);
                     double pUv = Math.Sqrt(pu * pu + pv * pv);
-                    double pDeltaAbsY = !double.IsNaN(pref) ? Math.Abs(pref) - initAbsErrYRef : 0.0;
+                    var photoEval = guards.EvaluateLocalPhotometry(pref, pdy, initErrYRefPct, localYGuardPct, isHigh, true, 0.0);
+                    double pDeltaAbsY = double.IsNaN(photoEval.DeltaAbsErrYRefPp) ? 0.0 : photoEval.DeltaAbsErrYRefPp;
 
                     var lc = new LatticeCandidate {
                         State = candState,
+                        PredU = pu,
+                        PredV = pv,
                         PredUvMilli = pUv,
                         PredDriftYPct = pdy,
+                        PredErrYRefPct = pref,
                         PredDeltaAbsYRef = pDeltaAbsY,
                         L1Steps = l1,
                         RegistersChanged = changed
@@ -606,9 +656,7 @@ namespace D65Cal {
                         localBestUnconstrained = lc;
                     }
 
-                    bool hardPhotoOk = Math.Abs(pdy) <= localYGuardPct + 1e-9;
-                    bool strictPhotoOk = hardPhotoOk && pDeltaAbsY <= strictTotalYLimit + 1e-9;
-                    if (strictPhotoOk && IsBetterCandidate(lc, localBestStrict, tieTolUv)) {
+                    if (photoEval.StrictAcceptable && IsBetterCandidate(lc, localBestStrict, tieTolUv)) {
                         localBestStrict = lc;
                     }
                     return;
@@ -666,7 +714,7 @@ namespace D65Cal {
         AdioStopReason RunSecantFallback(
             string phaseTag, AdioLocalModel model, int rIdx, int gIdx, int bIdx, bool allowGreen,
             double ire, bool isHigh, double localYGuardPct, double targetUvMilli,
-            double baselineYPre, double initAbsErrYRef, int moveCap,
+            double baselineYPre, double initErrYRefPct, int moveCap,
             ref AdioObservation curObs, HashSet<string> visited, CancellationToken ct) {
 
             int[] channels = allowGreen ? new[] { rIdx, bIdx, gIdx } : new[] { rIdx, bIdx };
@@ -698,13 +746,11 @@ namespace D65Cal {
                         if (clamped == 0) continue;
                         // Back off step if predicted luminance violates strict photometric guard
                         step = clamped;
-                        double strictLim = StrictTotalYDeltaLimit(isHigh, localYGuardPct);
                         while (step != 0) {
                             var test = currentState.WithSingle(ctrl, currentState[ctrl] + step);
                             double pu, pv, pdy, pref;
                             fit1D.Predict(test, out pu, out pv, out pdy, out pref);
-                            double pDeltaAbsY = !double.IsNaN(pref) ? Math.Abs(pref) - initAbsErrYRef : 0.0;
-                            if (Math.Abs(pdy) <= localYGuardPct && pDeltaAbsY <= strictLim) break;
+                            if (guards.EvaluateLocalPhotometry(pref, pdy, initErrYRefPct, localYGuardPct, isHigh, true, 0.0).StrictAcceptable) break;
                             hitPhotometricLimit = true;
                             step = step > 0 ? step - 1 : step + 1;
                         }
@@ -718,8 +764,8 @@ namespace D65Cal {
 
                     var obsCand = ExecuteCandidateProbe(
                         phaseTag, "SecantFallback", model, ire, baselineYPre, cand, curObs,
-                        double.NaN, double.NaN, Math.Abs(step), 1.0, 1,
-                        allowGreen, AdioGreenTrigger.None, localYGuardPct, initAbsErrYRef, isHigh, true, visited);
+                        double.NaN, double.NaN, double.NaN, Math.Abs(step), 1.0, 1,
+                        allowGreen, AdioGreenTrigger.None, localYGuardPct, initErrYRefPct, isHigh, true, visited);
 
                     if (obsCand != null && currentState.SameAs(cand)) {
                         curObs = obsCand;
@@ -785,39 +831,54 @@ namespace D65Cal {
 
             var baseHi = eval.MeasureGray(state, highIrePct, "Secant Base High", double.NaN, false); reads++;
             double baseHiY = baseHi.MeanXyz.Y;
-            double initHiAbsY = double.IsNaN(baseHi.ErrYRefPct) ? 0.0 : Math.Abs(baseHi.ErrYRefPct);
+            double initHiErrY = baseHi.ErrYRefPct;
             tel.InitialUv80Milli = baseHi.ResUvNorm_Milli;
+            tel.InitialErrYRef80Pct = baseHi.ErrYRefPct;
+            tel.HighLocalGuardMode = AdioGuards.DetermineLocalGuardMode(initHiErrY, guards.MaxLocalY80DriftPct);
 
             var baseLo = eval.MeasureGray(state, lowIrePct, "Secant Base Low", double.NaN, false); reads++;
             double baseLoY = baseLo.MeanXyz.Y;
-            double initLoAbsY = double.IsNaN(baseLo.ErrYRefPct) ? 0.0 : Math.Abs(baseLo.ErrYRefPct);
+            double initLoErrY = baseLo.ErrYRefPct;
             tel.InitialUv30Milli = baseLo.ResUvNorm_Milli;
+            tel.InitialErrYRef30Pct = baseLo.ErrYRefPct;
+            tel.LowLocalGuardMode = AdioGuards.DetermineLocalGuardMode(initLoErrY, guards.MaxLocalY30DriftPct);
+
+            int regWrites = 0;
+            int candProbes = 0;
+            int w100Reads = 0;
+            int baseCrossReads = 2;
 
             var hiObs = baseHi;
             int hiCap = Math.Max(4, (int)Math.Round(guards.MaxPhysicalMoves * 0.55));
             tel.HighStopReason = SolveAxisSecant(ref state, ref hiObs, new[] { 0, 2, 1 }, highIrePct, true,
-                guards.MaxLocalY80DriftPct, guards.TargetUv80Milli, baseHiY, initHiAbsY, hiCap,
-                ref moves, ref reads, ref accepted, ref rejected, ct);
+                guards.MaxLocalY80DriftPct, guards.TargetUv80Milli, baseHiY, initHiErrY, hiCap,
+                ref moves, ref reads, ref candProbes, ref regWrites, ref accepted, ref rejected, ct);
 
-            var loObs = eval.MeasureGray(state, lowIrePct, "Secant Cross Low", baseLoY, false); reads++;
+            var loObs = eval.MeasureGray(state, lowIrePct, "Secant Cross Low", baseLoY, false); reads++; baseCrossReads++;
             tel.LowStopReason = SolveAxisSecant(ref state, ref loObs, new[] { 3, 5, 4 }, lowIrePct, false,
-                guards.MaxLocalY30DriftPct, guards.TargetUv30Milli, baseLoY, initLoAbsY, guards.MaxPhysicalMoves,
-                ref moves, ref reads, ref accepted, ref rejected, ct);
+                guards.MaxLocalY30DriftPct, guards.TargetUv30Milli, baseLoY, initLoErrY, guards.MaxPhysicalMoves,
+                ref moves, ref reads, ref candProbes, ref regWrites, ref accepted, ref rejected, ct);
 
             if (initWhiteNit > 5.0 && !double.IsNaN(initWhiteNit)) {
-                double fw = eval.MeasureWhite100(state, "Secant W100"); reads++;
+                double fw = eval.MeasureWhite100(state, "Secant W100"); reads++; w100Reads++;
                 tel.FinalWhiteNit = fw;
                 tel.DeltaWhitePct = 100.0 * (fw / initWhiteNit - 1.0);
             }
-            hiObs = eval.MeasureGray(state, highIrePct, "Secant Final High", baseHiY, false); reads++;
+            hiObs = eval.MeasureGray(state, highIrePct, "Secant Final High", baseHiY, false); reads++; baseCrossReads++;
 
             tel.FinalState = state.ToArray();
             tel.PhysicalMoves = moves;
             tel.PatchReads = reads;
+            tel.CandidateProbes = candProbes;
+            tel.BaselineAndCrossReads = baseCrossReads;
+            tel.White100Reads = w100Reads;
+            tel.ActualRegisterWrites = regWrites;
             tel.AcceptedMoves = accepted;
             tel.RejectedMoves = rejected;
             tel.FinalUv80Milli = hiObs.ResUvNorm_Milli;
             tel.FinalUv30Milli = loObs.ResUvNorm_Milli;
+            tel.FinalErrYRef80Pct = hiObs.ErrYRefPct;
+            tel.FinalErrYRef30Pct = loObs.ErrYRefPct;
             tel.FinalDriftY80Pct = hiObs.DriftYPrePct;
             tel.FinalDriftY30Pct = loObs.DriftYPrePct;
             tel.OverallStopReason = (tel.HighStopReason == AdioStopReason.PhotometricGuardLimit || tel.LowStopReason == AdioStopReason.PhotometricGuardLimit)
@@ -827,10 +888,9 @@ namespace D65Cal {
 
         AdioStopReason SolveAxisSecant(
             ref AdioWb2State state, ref AdioObservation curObs, int[] channels, double ire, bool isHigh,
-            double localYGuardPct, double targetUvMilli, double baseYPre, double initAbsY, int moveCap,
-            ref int moves, ref int reads, ref int accepted, ref int rejected, CancellationToken ct) {
+            double localYGuardPct, double targetUvMilli, double baseYPre, double initErrYRefPct, int moveCap,
+            ref int moves, ref int reads, ref int candProbes, ref int regWrites, ref int accepted, ref int rejected, CancellationToken ct) {
 
-            double strictLim = isHigh ? guards.ProactiveGTriggerTotalYDeltaPp : Math.Min(localYGuardPct, 2.5 * guards.ProactiveGTriggerTotalYDeltaPp);
             var slopesU = new double[6];
             var slopesV = new double[6];
             var hasSlope = new bool[6];
@@ -870,24 +930,24 @@ namespace D65Cal {
 
                     var prevState = state;
                     moves++;
-                    eval.ApplyState(cand);
+                    regWrites += eval.ApplyState(cand);
                     state = cand;
-                    var obs = eval.MeasureGray(state, ire, "Secant " + moves, baseYPre, true); reads++;
+                    var obs = eval.MeasureGray(state, ire, "Secant " + moves, baseYPre, true); reads++; candProbes++;
                     if (obs == null) {
-                        eval.ApplyState(prevState); state = prevState; rejected++; continue;
+                        regWrites += eval.ApplyState(prevState); state = prevState; rejected++; continue;
                     }
                     slopesU[ctrl] = (obs.ResU_Milli - curObs.ResU_Milli) / actualDp;
                     slopesV[ctrl] = (obs.ResV_Milli - curObs.ResV_Milli) / actualDp;
                     hasSlope[ctrl] = true;
 
-                    double dAbsY = double.IsNaN(obs.ErrYRefPct) ? 0.0 : Math.Abs(obs.ErrYRefPct) - initAbsY;
-                    bool photoOk = Math.Abs(obs.DriftYPrePct) <= localYGuardPct + 1e-9 && dAbsY <= strictLim + Math.Max(0.08, 0.5 * obs.SigmaYPct);
+                    double pad = Math.Max(0.08, 0.5 * obs.SigmaYPct);
+                    bool photoOk = guards.EvaluateLocalPhotometry(obs.ErrYRefPct, obs.DriftYPrePct, initErrYRefPct, localYGuardPct, isHigh, true, pad).StrictAcceptable;
                     if (!photoOk) hitPhoto = true;
                     bool chromaOk = obs.ResUvNorm_Milli + 0.25 * Math.Max(curObs.SigmaUvMilli, obs.SigmaUvMilli) < curObs.ResUvNorm_Milli;
                     if (photoOk && chromaOk) {
                         curObs = obs; accepted++; progress = true;
                     } else {
-                        eval.ApplyState(prevState); state = prevState; rejected++;
+                        regWrites += eval.ApplyState(prevState); state = prevState; rejected++;
                     }
                 }
                 if (!progress) break;

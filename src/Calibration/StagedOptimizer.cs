@@ -847,13 +847,16 @@ namespace D65Cal {
                 this.stageCount = stageCount;
             }
 
-            public void ApplyState(AdioWb2State target) {
+            public int ApplyState(AdioWb2State target) {
+                int writes = 0;
                 for (int i = 0; i < 6; i++) {
                     if (state[i] != target[i]) {
                         tx.Set(i, target[i]);
                         state[i] = target[i];
+                        writes++;
                     }
                 }
+                return writes;
             }
 
             public AdioObservation MeasureGray(AdioWb2State curState, double ire, string phase, double baselineYPre, bool isCandidateProbe) {

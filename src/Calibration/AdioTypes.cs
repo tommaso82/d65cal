@@ -25,6 +25,27 @@ namespace D65Cal {
         LatticeStallAboveTarget = 3
     }
 
+    public enum AdioLocalGuardMode {
+        CompliantBand = 0,
+        ProgressiveRecovery = 1
+    }
+
+    // Explicit separation of the three distinct local photometric quantities:
+    //   1. ErrYRefPct        = 100 * (Y / Y_ref,0 - 1)          (error vs frozen target W0,B0)
+    //   2. DriftYPrePct      = 100 * (Y / Y_pre   - 1)          (shift vs initial WB2 baseline Y_pre)
+    //   3. DeltaAbsErrYRefPp = |ErrYRefPct| - |ErrYRefPct_pre|  (regression of absolute target error)
+    public sealed class AdioLocalGuardEval {
+        public AdioLocalGuardMode Mode;
+        public double ErrYRefPct;
+        public double DriftYPrePct;
+        public double DeltaAbsErrYRefPp;
+        public bool DriftOk;
+        public bool TargetOrRecoveryOk;
+        public bool StrictRegressionOk;
+        public bool HardAcceptable;
+        public bool StrictAcceptable;
+    }
+
     // Immutable pre-registered experimental contract for ADIO v1 SDR WB2.
     // Must NEVER be altered retroactively to make a benchmark pass.
     public sealed class AdioGuards {
@@ -54,6 +75,70 @@ namespace D65Cal {
 
         public static AdioGuards PreRegisteredSdrV1() {
             return new AdioGuards();
+        }
+
+        public static AdioLocalGuardMode DetermineLocalGuardMode(double initErrYRefPct, double localYGuardPct) {
+            if (double.IsNaN(initErrYRefPct)) return AdioLocalGuardMode.CompliantBand;
+            return Math.Abs(initErrYRefPct) > localYGuardPct + 1e-9
+                ? AdioLocalGuardMode.ProgressiveRecovery
+                : AdioLocalGuardMode.CompliantBand;
+        }
+
+        public double StrictTotalYDeltaLimit(bool isHigh, double localYGuardPct) {
+            return isHigh
+                ? ProactiveGTriggerTotalYDeltaPp
+                : Math.Min(localYGuardPct, 2.5 * ProactiveGTriggerTotalYDeltaPp);
+        }
+
+        public AdioLocalGuardEval EvaluateLocalPhotometry(
+            double errYRefPct, double driftYPrePct, double initErrYRefPct,
+            double localYGuardPct, bool isHigh, bool enforceStrictTotalY, double noisePadPct) {
+
+            double pad = Math.Max(0.0, noisePadPct);
+            double initAbs = double.IsNaN(initErrYRefPct) ? double.NaN : Math.Abs(initErrYRefPct);
+            var mode = DetermineLocalGuardMode(initErrYRefPct, localYGuardPct);
+            double deltaAbs = (!double.IsNaN(errYRefPct) && !double.IsNaN(initAbs))
+                ? (Math.Abs(errYRefPct) - initAbs)
+                : double.NaN;
+
+            bool driftOk = Math.Abs(driftYPrePct) <= localYGuardPct + pad + 1e-9;
+            double strictLim = StrictTotalYDeltaLimit(isHigh, localYGuardPct);
+
+            bool targetOrRecoveryOk;
+            bool strictRegOk;
+            if (double.IsNaN(errYRefPct) || double.IsNaN(initAbs)) {
+                targetOrRecoveryOk = true;
+                strictRegOk = true;
+            } else if (mode == AdioLocalGuardMode.CompliantBand) {
+                // Initially compliant vs frozen target (|e_Y,ref,pre| <= delta_Y):
+                // must remain inside ±delta_Y vs frozen target AND within ±delta_Y vs Y_pre,
+                // and under strict mode must not regress |e_Y,ref| beyond strictLim.
+                targetOrRecoveryOk = Math.Abs(errYRefPct) <= localYGuardPct + pad + 1e-9;
+                strictRegOk = !enforceStrictTotalY || (deltaAbs <= strictLim + pad + 1e-9);
+            } else {
+                // Initially non-compliant vs frozen target (e.g., 30% IRE at +10.92% vs ±3.5%):
+                // explicit progressive-recovery policy — allow moves that reach target compliance
+                // or do not regress |e_Y,ref| (DeltaAbsErrYRefPp <= 0 + pad), while still bounding
+                // local excursion |DriftYPrePct| <= delta_Y.
+                bool nowCompliant = Math.Abs(errYRefPct) <= localYGuardPct + pad + 1e-9;
+                bool nonRegressing = deltaAbs <= pad + 1e-9;
+                targetOrRecoveryOk = nowCompliant || nonRegressing;
+                strictRegOk = targetOrRecoveryOk;
+            }
+
+            bool hardOk = driftOk && targetOrRecoveryOk;
+            bool strictOk = hardOk && strictRegOk;
+            return new AdioLocalGuardEval {
+                Mode = mode,
+                ErrYRefPct = errYRefPct,
+                DriftYPrePct = driftYPrePct,
+                DeltaAbsErrYRefPp = deltaAbs,
+                DriftOk = driftOk,
+                TargetOrRecoveryOk = targetOrRecoveryOk,
+                StrictRegressionOk = strictRegOk,
+                HardAcceptable = hardOk,
+                StrictAcceptable = strictOk
+            };
         }
 
         public DomainGateCriteria ToDomainGateCriteria() {
@@ -328,7 +413,15 @@ namespace D65Cal {
         public double BeforeDriftYPct;
         public double PredictedDriftYPct;
         public double ObservedDriftYPct;
+        public double BeforeErrYRefPct = double.NaN;
+        public double PredictedErrYRefPct = double.NaN;
+        public double ObservedErrYRefPct = double.NaN;
+        public double ObservedDeltaAbsErrYRefPp = double.NaN;
+        public double ObservedDeltaWhitePct = double.NaN;
+        public string LocalGuardMode = "";
         public double TrustRatioRho;
+        public double VectorCoherenceError = double.NaN;
+        public double CosineAlignment = double.NaN;
         public int TrustRadiusDelta;
         public double ConditionNumber;
         public int ModelRank;
@@ -355,7 +448,15 @@ namespace D65Cal {
                 { "beforeDriftYPct", Clean(BeforeDriftYPct) },
                 { "predictedDriftYPct", Clean(PredictedDriftYPct) },
                 { "observedDriftYPct", Clean(ObservedDriftYPct) },
+                { "beforeErrYRefPct", Clean(BeforeErrYRefPct) },
+                { "predictedErrYRefPct", Clean(PredictedErrYRefPct) },
+                { "observedErrYRefPct", Clean(ObservedErrYRefPct) },
+                { "observedDeltaAbsErrYRefPp", Clean(ObservedDeltaAbsErrYRefPp) },
+                { "observedDeltaWhitePct", Clean(ObservedDeltaWhitePct) },
+                { "localGuardMode", LocalGuardMode },
                 { "rho", Clean(TrustRatioRho) },
+                { "vectorCoherenceError", Clean(VectorCoherenceError) },
+                { "cosineAlignment", Clean(CosineAlignment) },
                 { "trustRadius", TrustRadiusDelta },
                 { "cond", Clean(ConditionNumber) },
                 { "rank", ModelRank },
@@ -366,7 +467,7 @@ namespace D65Cal {
     }
 
     public sealed class AdioTelemetry {
-        public string Algorithm = "ADIO-v1-WB2-SDR";
+        public string Algorithm = "ADIO-v1.1-WB2-SDR";
         public double HighIre;
         public double LowIre;
         public AdioGuards Guards;
@@ -375,6 +476,8 @@ namespace D65Cal {
         public AdioStopReason HighStopReason;
         public AdioStopReason LowStopReason;
         public AdioStopReason OverallStopReason;
+        public AdioLocalGuardMode HighLocalGuardMode;
+        public AdioLocalGuardMode LowLocalGuardMode;
         public bool HighGreenActivated;
         public AdioGreenTrigger HighGreenTrigger;
         public bool LowGreenActivated;
@@ -385,10 +488,18 @@ namespace D65Cal {
         public int RejectedMoves;
         public int UnstableDrops;
         public int PatchReads;
+        public int CandidateProbes;
+        public int BaselineAndCrossReads;
+        public int White100Reads;
+        public int ActualRegisterWrites;
         public double InitialUv80Milli = double.NaN;
         public double FinalUv80Milli = double.NaN;
         public double InitialUv30Milli = double.NaN;
         public double FinalUv30Milli = double.NaN;
+        public double InitialErrYRef80Pct = double.NaN;
+        public double FinalErrYRef80Pct = double.NaN;
+        public double InitialErrYRef30Pct = double.NaN;
+        public double FinalErrYRef30Pct = double.NaN;
         public double FinalDriftY80Pct = double.NaN;
         public double FinalDriftY30Pct = double.NaN;
         public double InitialWhiteNit = double.NaN;
@@ -411,6 +522,8 @@ namespace D65Cal {
                 { "highStopReason", HighStopReason.ToString() },
                 { "lowStopReason", LowStopReason.ToString() },
                 { "overallStopReason", OverallStopReason.ToString() },
+                { "highLocalGuardMode", HighLocalGuardMode.ToString() },
+                { "lowLocalGuardMode", LowLocalGuardMode.ToString() },
                 { "highGreenActivated", HighGreenActivated },
                 { "highGreenTrigger", HighGreenTrigger.ToString() },
                 { "lowGreenActivated", LowGreenActivated },
@@ -421,10 +534,18 @@ namespace D65Cal {
                 { "rejectedMoves", RejectedMoves },
                 { "unstableDrops", UnstableDrops },
                 { "patchReads", PatchReads },
+                { "candidateProbes", CandidateProbes },
+                { "baselineAndCrossReads", BaselineAndCrossReads },
+                { "white100Reads", White100Reads },
+                { "actualRegisterWrites", ActualRegisterWrites },
                 { "initialUv80Milli", Clean(InitialUv80Milli) },
                 { "finalUv80Milli", Clean(FinalUv80Milli) },
                 { "initialUv30Milli", Clean(InitialUv30Milli) },
                 { "finalUv30Milli", Clean(FinalUv30Milli) },
+                { "initialErrYRef80Pct", Clean(InitialErrYRef80Pct) },
+                { "finalErrYRef80Pct", Clean(FinalErrYRef80Pct) },
+                { "initialErrYRef30Pct", Clean(InitialErrYRef30Pct) },
+                { "finalErrYRef30Pct", Clean(FinalErrYRef30Pct) },
                 { "finalDriftY80Pct", Clean(FinalDriftY80Pct) },
                 { "finalDriftY30Pct", Clean(FinalDriftY30Pct) },
                 { "initialWhiteNit", Clean(InitialWhiteNit) },

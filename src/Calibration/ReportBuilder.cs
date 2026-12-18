@@ -289,29 +289,32 @@ namespace D65Cal {
                 var at = AdioTelemetry;
                 b.Append("<div class='card'><h2>Telemetria " + Html(at.Algorithm) + " · Stop: <span class='badge'>" + Html(at.OverallStopReason.ToString()) + "</span></h2>");
                 b.Append("<div class='kpis'>");
-                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Mosse Fisiche (Acc/Rif/Drop)</div><div class='val'>{0} ({1}/{2}/{3})</div></div>",
-                    at.PhysicalMoves, at.AcceptedMoves, at.RejectedMoves, at.UnstableDrops);
-                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Letture Patch ADIO</div><div class='val'>{0}</div></div>", at.PatchReads);
-                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>{0:0}% IRE · Δu'v' (m-u'v') / ΔY</div><div class='val'>{1:F2} → {2:F2} ({3:+0.00;-0.00;0.00}%)</div></div>",
-                    at.HighIre, at.InitialUv80Milli, at.FinalUv80Milli, at.FinalDriftY80Pct);
-                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>{0:0}% IRE · Δu'v' (m-u'v') / ΔY</div><div class='val'>{1:F2} → {2:F2} ({3:+0.00;-0.00;0.00}%)</div></div>",
-                    at.LowIre, at.InitialUv30Milli, at.FinalUv30Milli, at.FinalDriftY30Pct);
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Prove Candidate (Acc/Rif/Drop)</div><div class='val'>{0} ({1}/{2}/{3})</div></div>",
+                    at.CandidateProbes, at.AcceptedMoves, at.RejectedMoves, at.UnstableDrops);
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Letture Patch (Base/W100) · Scritture</div><div class='val'>{0} ({1}/{2}) · {3} reg</div></div>",
+                    at.PatchReads, at.BaselineAndCrossReads, at.White100Reads, at.ActualRegisterWrites);
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>{0:0}% IRE ({4}) · Δu'v' / ΔY_pre / eY_ref</div><div class='val'>{1:F2} → {2:F2} · {3:+0.00;-0.00;0.00}% / {5:+0.00;-0.00;0.00}%</div></div>",
+                    at.HighIre, at.InitialUv80Milli, at.FinalUv80Milli, at.FinalDriftY80Pct, Html(at.HighLocalGuardMode.ToString()), at.FinalErrYRef80Pct);
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>{0:0}% IRE ({4}) · Δu'v' / ΔY_pre / eY_ref</div><div class='val'>{1:F2} → {2:F2} · {3:+0.00;-0.00;0.00}% / {5:+0.00;-0.00;0.00}%</div></div>",
+                    at.LowIre, at.InitialUv30Milli, at.FinalUv30Milli, at.FinalDriftY30Pct, Html(at.LowLocalGuardMode.ToString()), at.FinalErrYRef30Pct);
                 b.Append("</div>");
                 b.AppendFormat(inv, "<p style='color:#95aac0;font-size:12px;margin:4px 0 8px'>Verde condizionale High: <strong>{0}</strong> ({1}) · Low: <strong>{2}</strong> ({3}) · Secante fallback: <strong>{4}</strong></p>",
                     at.HighGreenActivated ? "ATTIVO" : "no", Html(at.HighGreenTrigger.ToString()),
                     at.LowGreenActivated ? "ATTIVO" : "no", Html(at.LowGreenTrigger.ToString()),
                     at.UsedSecantFallback ? "sì" : "no");
                 if (at.Moves != null && at.Moves.Count > 0) {
-                    b.Append("<table><tr><th>#</th><th>Fase</th><th>Tipo</th><th>Candidato</th><th>u'v' Prima</th><th>Predetto</th><th>Osservato</th><th>ΔY Oss.</th><th>ρ</th><th>Δ</th><th>Esito</th></tr>");
+                    b.Append("<table><tr><th>#</th><th>Fase</th><th>Tipo</th><th>Candidato</th><th>u'v' Prima</th><th>Predetto</th><th>Osservato</th><th>ΔY_pre</th><th>eY_ref</th><th>ΔW100</th><th>ρ</th><th>Δ</th><th>Esito</th></tr>");
                     foreach (var m in at.Moves) {
                         string st = m.StateCandidate != null && m.StateCandidate.Length == 6
                             ? string.Format(inv, "G({0},{1},{2}) O({3},{4},{5})", m.StateCandidate[0], m.StateCandidate[1], m.StateCandidate[2], m.StateCandidate[3], m.StateCandidate[4], m.StateCandidate[5])
                             : "—";
-                        b.AppendFormat(inv, "<tr><td>{0}</td><td>{1}</td><td>{2}</td><td style='text-align:left'>{3}</td><td>{4:F2}</td><td>{5}</td><td>{6}</td><td>{7}</td><td>{8}</td><td>{9}</td><td style='text-align:left' class='{10}'>{11}</td></tr>",
+                        b.AppendFormat(inv, "<tr><td>{0}</td><td>{1}</td><td>{2}</td><td style='text-align:left'>{3}</td><td>{4:F2}</td><td>{5}</td><td>{6}</td><td>{7}</td><td>{8}</td><td>{9}</td><td>{10}</td><td>{11}</td><td style='text-align:left' class='{12}'>{13}</td></tr>",
                             m.MoveIndex, Html(m.Phase), Html(m.Kind), Html(st), m.BeforeUvMilli,
                             double.IsNaN(m.PredictedUvMilli) ? "—" : m.PredictedUvMilli.ToString("F2", inv),
                             double.IsNaN(m.ObservedUvMilli) ? "—" : m.ObservedUvMilli.ToString("F2", inv),
                             double.IsNaN(m.ObservedDriftYPct) ? "—" : m.ObservedDriftYPct.ToString("+0.00;-0.00;0.00", inv) + "%",
+                            double.IsNaN(m.ObservedErrYRefPct) ? "—" : m.ObservedErrYRefPct.ToString("+0.00;-0.00;0.00", inv) + "%",
+                            double.IsNaN(m.ObservedDeltaWhitePct) ? "—" : m.ObservedDeltaWhitePct.ToString("+0.00;-0.00;0.00", inv) + "%",
                             double.IsNaN(m.TrustRatioRho) ? "—" : m.TrustRatioRho.ToString("F2", inv),
                             m.TrustRadiusDelta,
                             m.Accepted ? "good" : "warn", Html(m.Reason));

@@ -4129,12 +4129,15 @@ namespace D65Cal {
             public int CandidateCallCount;
             public Action<int> OnMeasureHook;
 
-            public void ApplyState(AdioWb2State state) {
+            public int ApplyState(AdioWb2State state) {
+                int writes = 0;
                 for (int i = 0; i < 6; i++) {
                     if (state[i] < state.MinBound(i) || state[i] > state.MaxBound(i))
                         throw new ArgumentOutOfRangeException("state");
+                    if (Current == null || Current[i] != state[i]) writes++;
                 }
                 Current = state;
+                return writes;
             }
 
             public AdioObservation MeasureGray(AdioWb2State curState, double ire, string phase, double baselineYPre, bool isCandidateProbe) {
