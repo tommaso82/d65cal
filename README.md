@@ -1,10 +1,19 @@
 # D65Cal
 
-**D65Cal** is an open-source, native Windows x64 desktop application for **SDR and HDR10 display metrology and calibration**, built with pure WPF (.NET Framework 4.8), DirectX 11 / DXGI 10-bit pattern generation, ArgyllCMS meter integration, and direct LAN TV control (starting with Samsung IP Remote on port 1516, verified on QE65Q90T).
+**D65Cal** is an open-source, native Windows x64 desktop application for **SDR and HDR10 display metrology and calibration**, built with pure WPF (.NET Framework 4.8), DirectX 11 / DXGI 10-bit pattern generation, ArgyllCMS meter integration, and direct LAN TV control (starting with Samsung IP Remote on port 1516, targeting QE65Q90T, hardware validation pending for this revision).
 
 No browser wrapper, no local web server, no external installer dependencies — compiles directly to a single portable executable (`D65Cal.exe`) using the stock Windows `.NET Framework 4.8` compiler (`csc.exe`).
 
 ---
+
+## Baseline review · 18 December 2026
+
+Read the [audit and Q90T test procedure](docs/AUDIT-2026-12-18.md) and [updated operator manual](docs/manuale.html). The 0.6.1 PDF is historical. This review used simulations and software tests only.
+
+- The meter interval is inclusive at the floor and exclusive at the ceiling. HDR10 PQ stays absolute. MaxCLL is metadata. Invalid XYZ batches and roll-off data cannot drive calibration.
+- A percentage reduction requires matching evaluation sequences, conditions, references and validity. AutoCal uses a separate evaluation suite with strict acquisition and fixed references.
+- The HDR software deadline runs independently of the main UI. Neither the compositor nor the physical display has been timed. Supervise real tests.
+- Recovery attempts use a separate cancellation budget. Keep the journal and check the reported verification level before making further changes.
 
 ## Key Features
 
@@ -12,7 +21,7 @@ No browser wrapper, no local web server, no external installer dependencies — 
 - **Color Spaces & Matrices (SMPTE RP-177 / D65):** Rec.709, Display P3-D65, ITU-R BT.2020 with exact D65 white point (`0.3127, 0.3290`).
 - **Transfer Functions (EOTF):**
   - **SDR:** ITU-R **BT.1886** (default, adapting gamma 2.4 to real measured black/white), plus pure power-law `2.4` and `2.2`.
-  - **SDR Relative Y (default) & Absolute Y:** Anchors BT.1886 and `ΔE2000` to real measured 100% white and 0% black (matching HCFR's default workflow), with an optional `Absolute Y` toggle for strict fixed-luminance validation.
+  - **SDR Relative Y** uses measured white by default. BT.1886 also uses measured or explicitly configured black. A failed black measurement requires a decision before using 0.012 nit. A valid zero remains zero. SDR Absolute Y uses fixed references.
   - **HDR10:** **SMPTE ST.2084 (PQ)** always evaluated in strict Absolute Y, with selectable HDR diffuse white: **`100 nit` (50.8% PQ, Spyder5-conservative)** or **`203 nit` (58.0% PQ, ITU-R BT.2408)**.
 - **Perceptual Metrics:**
   - **CIEDE2000** (validated in unit tests against Sharma, Wu & Dalal 2005 reference pairs within `≤ 0.00006`).
@@ -34,12 +43,12 @@ No browser wrapper, no local web server, no external installer dependencies — 
 
 ### Hardware Integration (`src/Hardware/`)
 - **DirectX 11 / DXGI Pattern Generator (`VideoDx11.cs` & `SignalAudit.cs`):** True 8-bit SDR and 10-bit HDR10 (`R10G10B10A2_UNORM`) output with SMPTE ST.2086 metadata, RGB Full / Limited Passthrough / Limited Studio range modes, multi-monitor targeting, DPI-locked physical bounds, TopMost dialog safety (`SuspendForDialog`/`ResumeAfterDialog`), built-in **Windows Signal Integrity Check** (RGB 4:4:4 vs YCbCr, bpc, HDR/ACM Win11 V2, Windows Night Light, GPU LUT/VCGT linearity via `GetDeviceGammaRamp`, Windows WCS Calibration Management state, binary ICC `vcgt`/`MHC2`/`MS00`/`cicp` tag parser, and suspect background LUT-tool detection cleanly separated from confirmed runtime interference), crash-safe SDR **per-replica GPU LUT protection** (fail-closed temporary 1:1 enforcement OR baseline stability monitoring of non-linear system LUTs before/after every single probe replica, invalidating corrupted readings, triggering safe TV rollback on mid-AutoCal interference, and finalizing reports only after verified LUT readback restoration), and bit-exact 1-pixel **Chroma 4:4:4** & **Clipping (0–255)** DX11 visual patterns.
-- **ArgyllCMS Meter Driver (`ArgyllMeter.cs`):** Native `ARGYLL_NOT_INTERACTIVE=1` persistent `spotread.exe` session with raw byte-stream IPC, atomic triggers, stale-result protection, guaranteed clean USB shutdown (`Q\r\n`), automatic multi-meter detection (Spyder5, i1Display Pro, ColorMunki, etc.), transparent `.ccss`/401-band `.csv` spectral correction handling, and Spyder4/5 OEM `spyd4cal.bin` verification.
+- **ArgyllCMS Meter Driver (`ArgyllMeter.cs`):** Native `ARGYLL_NOT_INTERACTIVE=1` persistent `spotread.exe` session with raw byte-stream IPC, atomic triggers, stale-result protection, USB shutdown sequence (`Q\r\n`), automatic multi-meter detection (Spyder5, i1Display Pro, ColorMunki, etc.), transparent `.ccss`/401-band `.csv` spectral correction handling, and Spyder4/5 OEM `spyd4cal.bin` verification.
 - **Acquisition Strategies & Low-Light Metrology (`StagedOptimizer.cs` & `Models.cs`):** Selectable **Adaptive HCFR+** (default, 1–5 reads driven by real measured `Y`), **Fast 1:1**, and **Strict / Lab** strategies, separated photometric vs chromatic validity (`StableAverage`, `SingleValid`, `DarkChromaUncertain`), experimental 3-tier low-light thresholds, safe physical-`PatchKey` SDR anchor reuse, live per-replica telemetry, overall per-patch timeout, and strictly enforced multi-sample AutoCal verification.
 - **Samsung IP Remote (`SamsungClient.cs` & `SamsungProtocol.cs`):**
   - Direct TLS pairing on LAN port `1516` with explicit SHA-256 certificate verification.
   - Read/write picture-only whitelists, Q90T picture-processing audit, and live context verification.
-  - **Full Integral SHA-256 Backup & Verified Restore:** Reads all base settings + all **20-point WB intervals (60 values)** + all **6 CMS axes (18 values)** by stepping only the menu cursor and restoring the original cursor in `finally`, never modifying calibration values during backup.
+  - **Samsung backup and restore** validates base controls, 20 WB20 triplets and six CMS triplets. Grid inspection may temporarily change modes and cursors even when calibration writes are locked. Check the recovery result and keep the original file. Only a complete, verified backup authorizes AutoCal.
   - **Staged Automatic Calibration (`StagedOptimizer.cs`):** Runs in reference stage order (`EOTF/Shadows → 2pt WB → 20pt WB → 6-axis CMS`) with reserved per-stage trial budgets, independent verification, and automatic rollback if error does not improve beyond probe noise.
 
 ---
@@ -62,7 +71,7 @@ No Visual Studio or NuGet packages required. Run:
 build.cmd
 ```
 
-This compiles `D65Cal.exe` and `Test.exe` with zero warnings and executes the full automated metrology, hardware protocol, backup/restore, LUT integrity, and staged calibration test suite (`774` assertions).
+This compiles D65Cal.exe and Test.exe and runs the offline assertions, including Q90RegressionTests and BlackReferenceTests. For the independent numerical checks see [validation](validation/METROLOGY-REPORT.md).
 
 ### Independent Numerical Validation (`colour-science 0.4.7`)
 
