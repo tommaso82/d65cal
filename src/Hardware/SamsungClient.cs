@@ -860,26 +860,100 @@ namespace D65Cal {
             public void Dispose() { Monitor.Exit(gate); }
         }
 
+        static string SafeJsonTypeName(object v) {
+            if (v == null) return "null";
+            if (v is string) return "string";
+            if (v is int || v is long) return "integer";
+            if (v is bool) return "bool";
+            if (v is double || v is float || v is decimal) return "number";
+            if (v is Fields) return "object";
+            if (v is Array || v is System.Collections.IList) return "array";
+            return v.GetType().Name;
+        }
+
+        // Accepts integer JSON values (int/long in Int32 range) OR canonical base-10 integer strings
+        // (e.g. "1", "17", or "-32601" when allowNegative=true), restoring Samsung Q90T compatibility
+        // without accepting non-canonical formats ("017", " 17 ", "+17", "17.0") or non-numeric types.
+        static bool TryParseCanonicalRpcInt(object raw, bool allowNegative, out int parsed, out bool isNonCanonicalString) {
+            parsed = 0;
+            isNonCanonicalString = false;
+            if (raw is int) {
+                int iv = (int)raw;
+                if (!allowNegative && iv < 0) return false;
+                parsed = iv;
+                return true;
+            }
+            if (raw is long) {
+                long lv = (long)raw;
+                if (lv < int.MinValue || lv > int.MaxValue) return false;
+                if (!allowNegative && lv < 0) return false;
+                parsed = (int)lv;
+                return true;
+            }
+            var s = raw as string;
+            if (s != null) {
+                isNonCanonicalString = true;
+                if (s.Length == 0 || s.Length > 11) return false;
+                var styles = allowNegative ? NumberStyles.AllowLeadingSign : NumberStyles.None;
+                int sv;
+                if (!int.TryParse(s, styles, CultureInfo.InvariantCulture, out sv)) return false;
+                if (!allowNegative && sv < 0) return false;
+                if (!string.Equals(sv.ToString(CultureInfo.InvariantCulture), s, StringComparison.Ordinal)) return false;
+                parsed = sv;
+                isNonCanonicalString = false;
+                return true;
+            }
+            return false;
+        }
+
         internal static Fields ParseReply(string method, int id, string body) {
             string tag = method + " · RPC #" + id + " · ";
             Fields data;
             try {
                 data = new JavaScriptSerializer { MaxJsonLength = 131072, RecursionLimit = 16 }.Deserialize<Fields>(body);
             } catch (Exception) { throw new IOException(tag + "JSON non valido"); }
-            object value;
-            if (data == null || !data.TryGetValue("id", out value) || !object.Equals(value, id)
-                || !data.TryGetValue("jsonrpc", out value) || !object.Equals(value, "2.0"))
-                throw new IOException(tag + "ID o versione non corrispondente");
+            if (data == null)
+                throw new IOException(tag + "risposta JSON vuota o non oggetto");
+
+            // Never include AccessToken, result, error.message, or arbitrary raw TV strings in diagnostics.
+            object verValue;
+            if (!data.TryGetValue("jsonrpc", out verValue))
+                throw new IOException(tag + "versione JSON-RPC mancante");
+            var verStr = verValue as string;
+            if (verStr == null)
+                throw new IOException(tag + "versione JSON-RPC tipo incompatibile (" + SafeJsonTypeName(verValue) + ")");
+            if (!string.Equals(verStr, "2.0", StringComparison.Ordinal))
+                throw new IOException(tag + "versione JSON-RPC incompatibile (attesa 2.0)");
+
+            object idValue;
+            if (!data.TryGetValue("id", out idValue))
+                throw new IOException(tag + "ID mancante");
+            if (idValue == null)
+                throw new IOException(tag + "ID nullo");
+            int receivedId;
+            bool badIdString;
+            if (!TryParseCanonicalRpcInt(idValue, false, out receivedId, out badIdString)) {
+                throw new IOException(tag + (badIdString
+                    ? "ID tipo o formato incompatibile (string non numerico)"
+                    : "ID tipo incompatibile (" + SafeJsonTypeName(idValue) + ")"));
+            }
+            if (receivedId != id) {
+                throw new IOException(tag + "ID non corrispondente (atteso #" + id + ", ricevuto #" + receivedId + ", tipo " + SafeJsonTypeName(idValue) + ")");
+            }
+
             if (data.ContainsKey("result") == data.ContainsKey("error"))
                 throw new IOException(tag + "risultato ambiguo o mancante");
+            object value;
             if (data.TryGetValue("error", out value)) {
                 var err = value as Fields;
                 object codeValue, message;
-                if (err == null || !err.TryGetValue("code", out codeValue) || !(codeValue is int)
+                int code;
+                bool badCodeStr;
+                if (err == null || !err.TryGetValue("code", out codeValue)
+                    || !TryParseCanonicalRpcInt(codeValue, true, out code, out badCodeStr)
                     || !err.TryGetValue("message", out message) || !(message is string))
                     throw new IOException(tag + "errore malformato");
                 // Never include message, data, params or the actual response in diagnostics.
-                int code = (int)codeValue;
                 if (code == -32601) throw new UnsupportedRead(method + " #" + id, code);
                 if (code == -32010) throw new UnauthorizedAccessException(tag + "autorizzazione TV rifiutata (-32010)");
                 throw new IOException(tag + code + (code == -32700 ? " · errore parsing richiesta" :

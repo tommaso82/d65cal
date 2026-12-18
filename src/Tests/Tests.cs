@@ -2875,14 +2875,57 @@ namespace D65Cal {
         static void AuditRpcTests() {
             Func<string, Fields> parse = body => SamsungClient.ParseReply("getTVStates", 17, body.Replace('~', (char)34));
             const string head = "{~jsonrpc~:~2.0~,~id~:17,";
-            Assert(parse(head + "~result~:{~ok~:1}}").Count == 1, "Risposta correlata");
+            const string secret = "TOP_SECRET_TOKEN_98765";
+
+            // Correlated integer ID and canonical numeric string ID (Samsung Q90T compatibility) for pairing and post-pairing RPCs
+            Assert(parse(head + "~result~:{~ok~:1}}").Count == 1, "Risposta correlata (id int)");
+            Assert(parse(head.Replace("17", "~17~") + "~result~:{~ok~:1}}").Count == 1, "Risposta correlata (id stringa numerica canonica)");
+            var pairStrId = SamsungClient.ParseReply("createAccessToken", 1, "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"AccessToken\":\"" + secret + "\"}}");
+            Assert(object.Equals(pairStrId["AccessToken"], secret), "Pairing createAccessToken accetta id stringa numerica \"1\"");
+            var pairIntId = SamsungClient.ParseReply("createAccessToken", 1, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"AccessToken\":\"" + secret + "\"}}");
+            Assert(object.Equals(pairIntId["AccessToken"], secret), "Pairing createAccessToken accetta id intero 1");
+            var postPairWb2 = SamsungClient.ParseReply("WB2PointControl", 42, "{\"jsonrpc\":\"2.0\",\"id\":\"42\",\"result\":{\"R-Gain\":0,\"G-Gain\":0,\"B-Gain\":0}}");
+            Assert(postPairWb2.Count == 3, "RPC post-pairing WB2PointControl accetta id stringa numerica");
+
+            // Invalid JSON / structure
             foreach (string body in new[] { "{", "null", head + "~result~:null}", head + "~result~:{},~error~:{}}",
-                head + "~error~:{~code~:1}}", head.Replace("17", "18") + "~result~:{}}",
-                head.Replace("17", "~17~") + "~result~:{}}", head.Replace("2.0", "1.0") + "~result~:{}}" })
+                head + "~error~:{~code~:1}}", head + "~error~:{~code~:~abc~,~message~:~err~}}" })
                 Throws<IOException>(() => parse(body));
+
+            // Distinct, safe, secret-free diagnostics for version and ID failures
+            Action<string, string, string> expectIoDiag = (body, mustContain, label) => {
+                try {
+                    SamsungClient.ParseReply("createAccessToken", 17, body.Replace('~', (char)34));
+                    Assert(false, "IOException attesa: " + label);
+                } catch (IOException ex) {
+                    Assert(ex.Message.Contains(mustContain), label + " (atteso '" + mustContain + "', trovato '" + ex.Message + "')");
+                    Assert(!ex.Message.Contains(secret), label + " non espone dati riservati");
+                }
+            };
+            expectIoDiag("{~id~:17,~result~:{~AccessToken~:~" + secret + "~}}", "versione JSON-RPC mancante", "Versione mancante");
+            expectIoDiag("{~jsonrpc~:2.0,~id~:17,~result~:{~AccessToken~:~" + secret + "~}}", "versione JSON-RPC tipo incompatibile", "Versione tipo non stringa");
+            expectIoDiag("{~jsonrpc~:~1.0~,~id~:17,~result~:{~AccessToken~:~" + secret + "~}}", "versione JSON-RPC incompatibile", "Versione 1.0 incompatibile");
+            expectIoDiag("{~jsonrpc~:~" + secret + "~,~id~:17,~result~:{}}", "versione JSON-RPC incompatibile", "Versione arbitraria non esposta");
+            expectIoDiag("{~jsonrpc~:~2.0~,~result~:{~AccessToken~:~" + secret + "~}}", "ID mancante", "ID mancante");
+            expectIoDiag("{~jsonrpc~:~2.0~,~id~:null,~result~:{~AccessToken~:~" + secret + "~}}", "ID nullo", "ID nullo");
+            expectIoDiag("{~jsonrpc~:~2.0~,~id~:18,~result~:{~AccessToken~:~" + secret + "~}}", "ricevuto #18", "ID intero diverso");
+            expectIoDiag("{~jsonrpc~:~2.0~,~id~:~18~,~result~:{~AccessToken~:~" + secret + "~}}", "ricevuto #18", "ID stringa numerica diversa");
+            expectIoDiag("{~jsonrpc~:~2.0~,~id~:~017~,~result~:{}}", "string non numerico", "ID stringa con zero iniziale rifiutato");
+            expectIoDiag("{~jsonrpc~:~2.0~,~id~:~ 17 ~,~result~:{}}", "string non numerico", "ID stringa con spazi rifiutato");
+            expectIoDiag("{~jsonrpc~:~2.0~,~id~:~+17~,~result~:{}}", "string non numerico", "ID stringa con segno + rifiutato");
+            expectIoDiag("{~jsonrpc~:~2.0~,~id~:~17.0~,~result~:{}}", "string non numerico", "ID stringa decimale rifiutato");
+            expectIoDiag("{~jsonrpc~:~2.0~,~id~:~" + secret + "~,~result~:{}}", "string non numerico", "ID stringa non numerica non esposta");
+            expectIoDiag("{~jsonrpc~:~2.0~,~id~:true,~result~:{}}", "ID tipo incompatibile (bool)", "ID booleano rifiutato");
+            expectIoDiag("{~jsonrpc~:~2.0~,~id~:17.5,~result~:{}}", "ID tipo incompatibile (number)", "ID decimale rifiutato");
+            expectIoDiag("{~jsonrpc~:~2.0~,~id~:{},~result~:{}}", "ID tipo incompatibile (object)", "ID oggetto rifiutato");
+            expectIoDiag("{~jsonrpc~:~2.0~,~id~:[17],~result~:{}}", "ID tipo incompatibile (array)", "ID array rifiutato");
+
+            // Error classification for both integer and canonical numeric-string error codes, without leaking error.message
             Func<int, Fields> fail = code => parse(head + "~error~:{~code~:" + code + ",~message~:~privateGrant~}}");
             Throws<UnsupportedRead>(() => fail(-32601));
             Throws<UnauthorizedAccessException>(() => fail(-32010));
+            Throws<UnsupportedRead>(() => parse(head.Replace("17", "~17~") + "~error~:{~code~:~-32601~,~message~:~privateGrant~}}"));
+            Throws<UnauthorizedAccessException>(() => parse(head.Replace("17", "~17~") + "~error~:{~code~:~-32010~,~message~:~privateGrant~}}"));
             foreach (int code in new[] { -32700, -32602, -32000 }) {
                 try { fail(code); Assert(false, "Errore RPC atteso"); }
                 catch (IOException ex) {
