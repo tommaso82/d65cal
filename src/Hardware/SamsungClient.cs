@@ -25,13 +25,54 @@ namespace D65Cal {
         public string DeviceModel = "";
         public string FirmwareVersion = "";
         public string CertFingerprint = "";
+        public IdentitySource DeviceIdSource = IdentitySource.None;
+        public IdentitySource ModelSource = IdentitySource.None;
+        public IdentitySource FirmwareSource = IdentitySource.None;
+
+        public bool HasTlsCert { get { return !string.IsNullOrEmpty(CertFingerprint); } }
+        public bool HasAnyTlsIdentity {
+            get {
+                return HasTlsCert
+                    || (DeviceIdSource == IdentitySource.Tls && !string.IsNullOrEmpty(DeviceId))
+                    || (ModelSource == IdentitySource.Tls && !string.IsNullOrEmpty(DeviceModel))
+                    || (FirmwareSource == IdentitySource.Tls && !string.IsNullOrEmpty(FirmwareVersion));
+            }
+        }
+        public bool FullyTlsVerified {
+            get {
+                return HasTlsCert
+                    && DeviceIdSource == IdentitySource.Tls && !string.IsNullOrEmpty(DeviceId)
+                    && ModelSource == IdentitySource.Tls && !string.IsNullOrEmpty(DeviceModel)
+                    && FirmwareSource == IdentitySource.Tls && !string.IsNullOrEmpty(FirmwareVersion);
+            }
+        }
+
+        static string SourceLabel(IdentitySource src) {
+            if (src == IdentitySource.Tls) return "TLS";
+            if (src == IdentitySource.Http8001) return "HTTP:8001 unverified";
+            if (src == IdentitySource.Unknown) return "sconosciuta";
+            return "assente";
+        }
 
         public string Summary {
             get {
                 var parts = new List<string>();
-                if (!string.IsNullOrEmpty(DeviceModel)) parts.Add(DeviceModel);
-                if (!string.IsNullOrEmpty(FirmwareVersion)) parts.Add("FW:" + FirmwareVersion);
+                if (!string.IsNullOrEmpty(DeviceModel)) {
+                    parts.Add(DeviceModel + (ModelSource == IdentitySource.Http8001 ? " [8001 unverified]" : ""));
+                }
+                if (!string.IsNullOrEmpty(FirmwareVersion)) {
+                    parts.Add("FW:" + FirmwareVersion + (FirmwareSource == IdentitySource.Http8001 ? " [8001 unverified]" : ""));
+                }
                 return parts.Count > 0 ? string.Join(" · ", parts) : "TV Samsung";
+            }
+        }
+
+        public string ProvenanceSummary {
+            get {
+                return "Cert:" + (HasTlsCert ? "TLS" : "assente")
+                    + " · DeviceId:" + SourceLabel(DeviceIdSource)
+                    + " · Model:" + SourceLabel(ModelSource)
+                    + " · FW:" + SourceLabel(FirmwareSource);
             }
         }
     }
@@ -315,6 +356,7 @@ namespace D65Cal {
         readonly Uri address;
         readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 131072, RecursionLimit = 16 };
         readonly Func<string, Fields, Fields> customTransport; // For unit tests
+        internal Func<CancellationToken, string> CustomHttp8001Provider { get; set; } // For unit tests simulating HTTP :8001 responses
         string pin;
         string grant;
         int serial;
@@ -793,21 +835,46 @@ namespace D65Cal {
             return "";
         }
 
+        void ApplyHttp8001Fallback(TvDeviceIdentity id, string body) {
+            if (string.IsNullOrWhiteSpace(body)) return;
+            var root = json.Deserialize<Fields>(body);
+            object devObj;
+            var dev = root != null && root.TryGetValue("device", out devObj) ? devObj as Fields : null;
+            if (dev == null) return;
+            if (string.IsNullOrEmpty(id.DeviceId)) {
+                string v = ExtractIdentityValue(dev, "id", "duid", "udn");
+                if (!string.IsNullOrEmpty(v)) { id.DeviceId = v; id.DeviceIdSource = IdentitySource.Http8001; }
+            }
+            if (string.IsNullOrEmpty(id.DeviceModel)) {
+                string v = ExtractIdentityValue(dev, "modelName", "model");
+                if (!string.IsNullOrEmpty(v)) { id.DeviceModel = v; id.ModelSource = IdentitySource.Http8001; }
+            }
+            if (string.IsNullOrEmpty(id.FirmwareVersion)) {
+                string v = ExtractIdentityValue(dev, "OS", "version", "firmwareVersion");
+                if (!string.IsNullOrEmpty(v)) { id.FirmwareVersion = v; id.FirmwareSource = IdentitySource.Http8001; }
+            }
+        }
+
         public TvDeviceIdentity ReadDeviceIdentity(CancellationToken cancel) {
             var id = new TvDeviceIdentity { CertFingerprint = pin ?? "" };
             if (IsPaired) {
                 try {
                     var info = ReadMethod("getDeviceInformation", cancel);
-                    id.DeviceId = ExtractIdentityValue(info, "deviceId", "DUID", "duid", "id", "udn", "deviceID");
-                    id.DeviceModel = ExtractIdentityValue(info, "modelName", "ModelName", "model", "Model");
-                    id.FirmwareVersion = ExtractIdentityValue(info, "firmwareVersion", "FirmwareVersion", "swVersion", "version", "Version", "OS", "os");
+                    string devId = ExtractIdentityValue(info, "deviceId", "DUID", "duid", "id", "udn", "deviceID");
+                    if (!string.IsNullOrEmpty(devId)) { id.DeviceId = devId; id.DeviceIdSource = IdentitySource.Tls; }
+                    string model = ExtractIdentityValue(info, "modelName", "ModelName", "model", "Model");
+                    if (!string.IsNullOrEmpty(model)) { id.DeviceModel = model; id.ModelSource = IdentitySource.Tls; }
+                    string fw = ExtractIdentityValue(info, "firmwareVersion", "FirmwareVersion", "swVersion", "version", "Version", "OS", "os");
+                    if (!string.IsNullOrEmpty(fw)) { id.FirmwareVersion = fw; id.FirmwareSource = IdentitySource.Tls; }
                 } catch (UnsupportedRead) {
                 } catch (Exception ex) {
                     if (IsTransientNetworkError(ex) || ex is OperationCanceledException || ex is UnauthorizedAccessException) throw;
                 }
             }
-            if (customTransport == null && address != null &&
-                (string.IsNullOrEmpty(id.DeviceId) || string.IsNullOrEmpty(id.DeviceModel) || string.IsNullOrEmpty(id.FirmwareVersion))) {
+            bool missingAny = string.IsNullOrEmpty(id.DeviceId) || string.IsNullOrEmpty(id.DeviceModel) || string.IsNullOrEmpty(id.FirmwareVersion);
+            if (missingAny && CustomHttp8001Provider != null) {
+                try { ApplyHttp8001Fallback(id, CustomHttp8001Provider(cancel)); } catch { }
+            } else if (missingAny && customTransport == null && address != null) {
                 try {
                     var request = (HttpWebRequest)WebRequest.Create("http://" + address.Host + ":8001/api/v2/");
                     request.Proxy = null;
@@ -821,14 +888,7 @@ namespace D65Cal {
                             var buf = new char[65537];
                             int n = input.ReadBlock(buf, 0, buf.Length);
                             if (n > 0 && n < buf.Length) {
-                                var root = json.Deserialize<Fields>(new string(buf, 0, n));
-                                object devObj;
-                                var dev = root != null && root.TryGetValue("device", out devObj) ? devObj as Fields : null;
-                                if (dev != null) {
-                                    if (string.IsNullOrEmpty(id.DeviceId)) id.DeviceId = ExtractIdentityValue(dev, "id", "duid", "udn");
-                                    if (string.IsNullOrEmpty(id.DeviceModel)) id.DeviceModel = ExtractIdentityValue(dev, "modelName", "model");
-                                    if (string.IsNullOrEmpty(id.FirmwareVersion)) id.FirmwareVersion = ExtractIdentityValue(dev, "OS", "version", "firmwareVersion");
-                                }
+                                ApplyHttp8001Fallback(id, new string(buf, 0, n));
                             }
                         }
                     }
@@ -1123,6 +1183,7 @@ namespace D65Cal {
             snap.Device = ReadDeviceIdentity(cancel);
             sb.AppendLine("\n— Identità TV —");
             sb.AppendLine("  " + snap.Device.Summary + (string.IsNullOrEmpty(snap.Device.CertFingerprint) ? "" : " · TLS:" + snap.Device.CertFingerprint.Substring(0, Math.Min(12, snap.Device.CertFingerprint.Length))));
+            sb.AppendLine("  Provenienza: " + snap.Device.ProvenanceSummary);
 
             sb.AppendLine("\n— Contesto —");
             var before = ask("getTVStates");
@@ -1366,8 +1427,11 @@ namespace D65Cal {
                 Timestamp = DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture),
                 Ip = Ip,
                 DeviceId = dev.DeviceId ?? "",
+                DeviceIdSource = TvBackupRecord.FormatIdentitySource(string.IsNullOrEmpty(dev.DeviceId) ? IdentitySource.None : dev.DeviceIdSource),
                 DeviceModel = dev.DeviceModel ?? "",
+                DeviceModelSource = TvBackupRecord.FormatIdentitySource(string.IsNullOrEmpty(dev.DeviceModel) ? IdentitySource.None : dev.ModelSource),
                 FirmwareVersion = dev.FirmwareVersion ?? "",
+                FirmwareSource = TvBackupRecord.FormatIdentitySource(string.IsNullOrEmpty(dev.FirmwareVersion) ? IdentitySource.None : dev.FirmwareSource),
                 CertFingerprint = !string.IsNullOrEmpty(dev.CertFingerprint) ? dev.CertFingerprint : (pin ?? ""),
                 SignalMode = !string.IsNullOrEmpty(snap.SignalMode) ? snap.SignalMode : ClassifySignalMode(snap.GammaMode),
                 InputSource = snap.InputSource ?? "",
@@ -1764,15 +1828,56 @@ namespace D65Cal {
         void ValidateBackupIdentityAndContextCore(TvBackupRecord b, CancellationToken cancel) {
             if (b == null) throw new ArgumentNullException("b");
             var liveId = ReadDeviceIdentity(cancel);
-            if (!string.IsNullOrEmpty(b.DeviceId) && !IsEq(b.DeviceId, liveId.DeviceId)) {
-                throw new InvalidOperationException("Identità del TV assente o diversa. Ripristino bloccato.");
-            }
-            if (!string.IsNullOrEmpty(b.DeviceModel) && !IsEq(b.DeviceModel, liveId.DeviceModel)) {
-                throw new InvalidOperationException("Backup appartenente a un altro modello TV ('" + b.DeviceModel + "' vs '" + liveId.DeviceModel + "'). Ripristino bloccato.");
-            }
+            var bIdSrc = TvBackupRecord.ParseIdentitySource(b.DeviceIdSource, b.SchemaVersion);
+            var bModelSrc = TvBackupRecord.ParseIdentitySource(b.DeviceModelSource, b.SchemaVersion);
+
+            // 1) Authenticated TLS certificate fingerprint is always blocking when recorded in backup.
             if (!string.IsNullOrEmpty(b.CertFingerprint) && !IsEq(b.CertFingerprint, liveId.CertFingerprint)) {
-                throw new InvalidOperationException("Backup appartenente a un TV con certificato TLS diverso. Ripristino bloccato.");
+                throw new InvalidOperationException("Backup appartenente a un TV con certificato TLS diverso o assente. Ripristino bloccato.");
             }
+
+            // 2) No silent downgrade for SchemaVersion >= 2 when valid TLS identity is absent (HTTP :8001 is informational only).
+            if (b.SchemaVersion >= 2) {
+                if (!liveId.HasAnyTlsIdentity) {
+                    throw new InvalidOperationException("Identità TLS del TV non disponibile (certificato TLS e dati 1516 assenti). Nessun downgrade silenzioso consentito.");
+                }
+                bool backupHasTlsAnchor = !string.IsNullOrEmpty(b.CertFingerprint)
+                    || (bIdSrc == IdentitySource.Tls && !string.IsNullOrEmpty(b.DeviceId))
+                    || (bModelSrc == IdentitySource.Tls && !string.IsNullOrEmpty(b.DeviceModel));
+                if (b.SchemaVersion >= 3 && !backupHasTlsAnchor) {
+                    throw new InvalidOperationException("Backup privo di identità verificata tramite TLS (solo dati informativi HTTP :8001 o assenti). Ripristino bloccato.");
+                }
+            }
+
+            // 3) DeviceId gate: strictly TLS-provenance aware on both backup and live TV; HTTP :8001 is informational only.
+            if (!string.IsNullOrEmpty(b.DeviceId)) {
+                if (bIdSrc == IdentitySource.Tls) {
+                    if (liveId.DeviceIdSource != IdentitySource.Tls || !IsEq(b.DeviceId, liveId.DeviceId)) {
+                        throw new InvalidOperationException("Identità TLS (DeviceId) del TV assente, non autenticata o diversa dal backup. Ripristino bloccato.");
+                    }
+                } else if (bIdSrc == IdentitySource.Unknown) {
+                    // Legacy V2 backup with unknown historical provenance: never auto-classify as TLS,
+                    // ignore unverified :8001, but still block if live TLS reports a contradicting DeviceId.
+                    if (liveId.DeviceIdSource == IdentitySource.Tls && !string.IsNullOrEmpty(liveId.DeviceId) && !IsEq(b.DeviceId, liveId.DeviceId)) {
+                        throw new InvalidOperationException("Identità TLS (DeviceId) del TV diversa dal backup legacy. Ripristino bloccato.");
+                    }
+                }
+            }
+
+            // 4) DeviceModel gate: strictly TLS-provenance aware; HTTP :8001 is informational only.
+            if (!string.IsNullOrEmpty(b.DeviceModel)) {
+                if (bModelSrc == IdentitySource.Tls) {
+                    if (liveId.ModelSource != IdentitySource.Tls || !IsEq(b.DeviceModel, liveId.DeviceModel)) {
+                        throw new InvalidOperationException("Modello TLS del TV assente, non autenticato o diverso dal backup ('" + b.DeviceModel + "' vs '" + liveId.DeviceModel + "'). Ripristino bloccato.");
+                    }
+                } else if (bModelSrc == IdentitySource.Unknown) {
+                    if (liveId.ModelSource == IdentitySource.Tls && !string.IsNullOrEmpty(liveId.DeviceModel) && !IsEq(b.DeviceModel, liveId.DeviceModel)) {
+                        throw new InvalidOperationException("Modello TLS del TV diverso dal backup legacy ('" + b.DeviceModel + "' vs '" + liveId.DeviceModel + "'). Ripristino bloccato.");
+                    }
+                }
+            }
+
+            // 5) Active context and signal mode are always blocking.
             string liveCtx = ReadActiveContext(cancel);
             if (!string.Equals(liveCtx, b.Context, StringComparison.OrdinalIgnoreCase)) {
                 throw new IOException("Contesto TV diverso dal backup (" + liveCtx + " vs " + b.Context + "). Selezionare ingresso, segnale e modo originali.");
@@ -2533,6 +2638,16 @@ namespace D65Cal {
             if (b.SchemaVersion < 2 || !b.IsComplete || SamsungClient.ComputeMissingExpectedControls(b).Count > 0) {
                 throw new InvalidOperationException("AutoCal BLOCCATA · backup formalmente integro (SHA-256 valido) ma INCOMPLETO (fase '" + (b.BackupStage ?? "?") + "').");
             }
+            if (b.SchemaVersion >= 3) {
+                var idSrc = TvBackupRecord.ParseIdentitySource(b.DeviceIdSource, b.SchemaVersion);
+                var modSrc = TvBackupRecord.ParseIdentitySource(b.DeviceModelSource, b.SchemaVersion);
+                bool hasTlsAnchor = !string.IsNullOrEmpty(b.CertFingerprint)
+                    || (idSrc == IdentitySource.Tls && !string.IsNullOrEmpty(b.DeviceId))
+                    || (modSrc == IdentitySource.Tls && !string.IsNullOrEmpty(b.DeviceModel));
+                if (!hasTlsAnchor) {
+                    throw new InvalidOperationException("AutoCal BLOCCATA · backup privo di identità verificata tramite TLS (solo dati HTTP :8001 non autenticati o assenti).");
+                }
+            }
             string gm = !string.IsNullOrEmpty(b.GammaMode) ? b.GammaMode : (b.Values.ContainsKey("gammaMode") ? b.Values["gammaMode"] : "");
             SamsungClient.ValidateSignalForCalibration(gm, isHdr);
 
@@ -2762,8 +2877,11 @@ namespace D65Cal {
                 Timestamp = DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture),
                 Ip = tv.Ip,
                 DeviceId = deviceIdentity.DeviceId ?? "",
+                DeviceIdSource = TvBackupRecord.FormatIdentitySource(string.IsNullOrEmpty(deviceIdentity.DeviceId) ? IdentitySource.None : deviceIdentity.DeviceIdSource),
                 DeviceModel = deviceIdentity.DeviceModel ?? "",
+                DeviceModelSource = TvBackupRecord.FormatIdentitySource(string.IsNullOrEmpty(deviceIdentity.DeviceModel) ? IdentitySource.None : deviceIdentity.ModelSource),
                 FirmwareVersion = deviceIdentity.FirmwareVersion ?? "",
+                FirmwareSource = TvBackupRecord.FormatIdentitySource(string.IsNullOrEmpty(deviceIdentity.FirmwareVersion) ? IdentitySource.None : deviceIdentity.FirmwareSource),
                 CertFingerprint = !string.IsNullOrEmpty(deviceIdentity.CertFingerprint) ? deviceIdentity.CertFingerprint : tv.CertFingerprint,
                 SignalMode = tvSignalMode,
                 InputSource = inputSource,

@@ -738,6 +738,106 @@ namespace D65Cal {
             }
         }
 
+        static void Fix07IdentityTests() {
+            var ct = CancellationToken.None;
+            string tmpDir = Local.Folder(@"verifiche\fix07-" + Guid.NewGuid().ToString("N").Substring(0, 6));
+
+            // 1) Full TLS identity: provenance persisted in V3 record and protected by V3 digest
+            var mTls = new FaultableMockQ90T();
+            var tvTls = new SamsungClient(mTls.Handle, "tok", "CERT_TLS_REAL");
+            tvTls.SetWriteUnlocked(true);
+            var idTls = tvTls.ReadDeviceIdentity(ct);
+            Assert(idTls.FullyTlsVerified && idTls.DeviceIdSource == IdentitySource.Tls &&
+                idTls.ModelSource == IdentitySource.Tls && idTls.FirmwareSource == IdentitySource.Tls,
+                "FIX-07 identità completa da TLS :1516 marcata FullyTlsVerified");
+            string tlsBkpPath = Path.Combine(tmpDir, "tls-full.json");
+            var tlsBkp = tvTls.SaveBackup(tlsBkpPath, ct);
+            Assert(tlsBkp.DeviceIdSource == "Tls" && tlsBkp.DeviceModelSource == "Tls" && tlsBkp.FirmwareSource == "Tls",
+                "FIX-07 provenienza TLS persistita nel backup V3");
+            // Tampering provenance field in JSON breaks V3 SHA-256 digest!
+            string tamperedProv = Path.Combine(tmpDir, "tls-tampered-prov.json");
+            File.WriteAllText(tamperedProv, File.ReadAllText(tlsBkpPath).Replace("\"DeviceIdSource\":\"Tls\"", "\"DeviceIdSource\":\"Http8001\""), new UTF8Encoding(false));
+            Throws<InvalidDataException>(() => tvTls.LoadBackup(tamperedProv));
+
+            // 2) Q90T firmware without getDeviceInformation over TLS (-32601) + HTTP :8001 informational data
+            var mQ90NoTlsInfo = new FaultableMockQ90T();
+            mQ90NoTlsInfo.OnBeforeCall = (meth, p, isW) => {
+                if (meth == "getDeviceInformation") throw new UnsupportedRead(meth, -32601);
+                return null;
+            };
+            var tvQ90 = new SamsungClient(mQ90NoTlsInfo.Handle, "tok", "CERT_Q90T_1516");
+            tvQ90.CustomHttp8001Provider = _ => @"{""device"":{""id"":""UUID-FROM-8001"",""modelName"":""QE65Q90TATXZT"",""OS"":""Tizen""}}";
+            tvQ90.SetWriteUnlocked(true);
+            var id8001 = tvQ90.ReadDeviceIdentity(ct);
+            Assert(!id8001.FullyTlsVerified && id8001.HasTlsCert && id8001.HasAnyTlsIdentity &&
+                id8001.DeviceIdSource == IdentitySource.Http8001 && id8001.ModelSource == IdentitySource.Http8001 &&
+                id8001.FirmwareSource == IdentitySource.Http8001 && id8001.Summary.Contains("8001 unverified"),
+                "FIX-07 dati HTTP :8001 marcati esplicitamente Http8001/unverified, CertFingerprint TLS preservato");
+            var snap8001 = tvQ90.CaptureStructured(false, ct, null);
+            Assert(snap8001.ReportText.Contains("HTTP:8001 unverified"), "FIX-07 report marca provenienza HTTP:8001 come unverified");
+
+            string q90BkpPath = Path.Combine(tmpDir, "q90-cert-only.json");
+            var q90Bkp = tvQ90.SaveBackup(q90BkpPath, ct);
+            Assert(q90Bkp.DeviceIdSource == "Http8001" && q90Bkp.CertFingerprint == "CERT_Q90T_1516",
+                "FIX-07 backup Q90T senza getDeviceInformation su 1516 registra provenienza Http8001 e cert TLS");
+            // AutoCal gate accepts Q90T backup authenticated by TLS CertFingerprint (no extra popup required)
+            SamsungTvControls.ValidateBackupCompleteForCalibration(q90Bkp, null, false, true);
+            checks++;
+
+            // Attacker spoofs different DUID/model on HTTP :8001 -> purely informational, valid TLS CertFingerprint still succeeds
+            tvQ90.CustomHttp8001Provider = _ => @"{""device"":{""id"":""SPOOFED-DUID"",""modelName"":""SPOOFED-TV"",""OS"":""FakeOS""}}";
+            mQ90NoTlsInfo.Store["backlight"] = 20;
+            int restQ90 = tvQ90.RestoreBackup(q90BkpPath, ct, null);
+            Assert(restQ90 >= 1 && tvQ90.LastRestoreVerification.FullCertified && Convert.ToInt32(mQ90NoTlsInfo.Store["backlight"]) == 13,
+                "FIX-07 compatibilità Q90T: spoofing HTTP :8001 non influisce sul gate TLS quando CertFingerprint coincide");
+
+            // Attacker spoofs MATCHING DUID/model on HTTP :8001 but has WRONG TLS cert -> HARD BLOCK (0 writes!)
+            var tvWrongCert = new SamsungClient(mQ90NoTlsInfo.Handle, "tok", "CERT_ATTACKER");
+            tvWrongCert.CustomHttp8001Provider = _ => @"{""device"":{""id"":""UUID-FROM-8001"",""modelName"":""QE65Q90TATXZT"",""OS"":""Tizen""}}";
+            tvWrongCert.SetWriteUnlocked(true);
+            int beforeWrong = mQ90NoTlsInfo.WriteCount;
+            Throws<InvalidOperationException>(() => tvWrongCert.RestoreBackup(q90BkpPath, ct, null));
+            Assert(mQ90NoTlsInfo.WriteCount == beforeWrong, "FIX-07 DUID spoofato su :8001 con certificato TLS diverso bloccato (0 scritture)");
+
+            // 3) No silent downgrade: missing TLS cert AND missing TLS getDeviceInformation (only :8001 spoofed) -> BLOCKED!
+            var tvNoTlsAtAll = new SamsungClient(mQ90NoTlsInfo.Handle, "tok", "");
+            tvNoTlsAtAll.CustomHttp8001Provider = _ => @"{""device"":{""id"":""UUID-Q90T-001"",""modelName"":""QE65Q90TATXZT"",""OS"":""Tizen""}}";
+            tvNoTlsAtAll.SetWriteUnlocked(true);
+            string noTlsBkpPath = Path.Combine(tmpDir, "no-tls-backup.json");
+            var noTlsBkp = tvNoTlsAtAll.SaveBackup(noTlsBkpPath, ct);
+            Throws<InvalidOperationException>(() => SamsungTvControls.ValidateBackupCompleteForCalibration(noTlsBkp, null, false, true));
+            int beforeNoTls = mQ90NoTlsInfo.WriteCount;
+            Throws<InvalidOperationException>(() => tvNoTlsAtAll.RestoreBackup(noTlsBkpPath, ct, null));
+            Assert(mQ90NoTlsInfo.WriteCount == beforeNoTls, "FIX-07 nessun downgrade silenzioso senza identità TLS (AutoCal e Restore bloccati, 0 scritture)");
+
+            // 4) TLS-verified backup rejects live TV that only supplies matching DeviceId over HTTP :8001 (no TLS downgrade of DeviceId!)
+            var tvDowngrade = new SamsungClient(mQ90NoTlsInfo.Handle, "tok", "CERT_TLS_REAL");
+            tvDowngrade.CustomHttp8001Provider = _ => @"{""device"":{""id"":""UUID-Q90T-001"",""modelName"":""QE65Q90TATXZT"",""OS"":""T-NKMDEUC-2505.1""}}";
+            tvDowngrade.SetWriteUnlocked(true);
+            int beforeDg = mQ90NoTlsInfo.WriteCount;
+            Throws<InvalidOperationException>(() => tvDowngrade.RestoreBackup(tlsBkpPath, ct, null));
+            Assert(mQ90NoTlsInfo.WriteCount == beforeDg, "FIX-07 backup con DeviceId TLS rifiuta DeviceId spoofato da HTTP :8001 (0 scritture)");
+
+            // 5) Legacy V2 fixture: missing provenance is classified Unknown (NEVER Tls), blocks on contradicting TLS DeviceId or wrong cert, works on Q90T with matching cert!
+            string sdrV2Fixture = Path.Combine(Local.Root, @"tests\fixtures\backups-v2\synthetic-sdr-complete-v2.json");
+            var v2Rec = tvTls.LoadBackup(sdrV2Fixture);
+            Assert(TvBackupRecord.ParseIdentitySource(v2Rec.DeviceIdSource, v2Rec.SchemaVersion) == IdentitySource.Unknown &&
+                TvBackupRecord.ParseIdentitySource(v2Rec.DeviceModelSource, v2Rec.SchemaVersion) == IdentitySource.Unknown,
+                "FIX-07 backup legacy V2 classificato come provenienza Unknown (mai automaticamente TLS)");
+            // Legacy V2 on Q90T without getDeviceInformation over TLS, matching CertFingerprint -> allowed!
+            var tvV2Q90 = new SamsungClient(mQ90NoTlsInfo.Handle, "tok", v2Rec.CertFingerprint);
+            tvV2Q90.CustomHttp8001Provider = _ => @"{""device"":{""id"":""DIFFERENT-8001"",""modelName"":""DIFFERENT-MODEL""}}";
+            tvV2Q90.SetWriteUnlocked(true);
+            tvV2Q90.ValidateBackupIdentityAndContext(v2Rec, ct);
+            checks++;
+            // Legacy V2 on TV returning contradicting TLS DeviceId -> blocked!
+            var mOtherTls = new FaultableMockQ90T { DeviceId = "UUID-CONTRADICT-TLS" };
+            var tvV2Contra = new SamsungClient(mOtherTls.Handle, "tok", v2Rec.CertFingerprint);
+            Throws<InvalidOperationException>(() => tvV2Contra.ValidateBackupIdentityAndContext(v2Rec, ct));
+            // Legacy V2 on TV with no TLS identity at all -> blocked!
+            Throws<InvalidOperationException>(() => tvNoTlsAtAll.ValidateBackupIdentityAndContext(v2Rec, ct));
+        }
+
         static void HardwareDriverTests() {
             Near(Argyll.Parse(" Result is XYZ: 1.1 2.2e+1 3.3, Yxy: ...").Y, 22);
             Near(Argyll.Detect("  3 = 'usb: Datacolor Spyder5'"), 3);
@@ -3483,6 +3583,7 @@ namespace D65Cal {
                 Fix04ArgyllTests();
                 Fix05DigestV3Tests();
                 Fix06JournalTests();
+                Fix07IdentityTests();
                 HardwareDriverTests();
                 SamsungReadWriteTests();
                 GuardsAndExposureTests();
