@@ -6,9 +6,9 @@ No browser wrapper, no local web server, no external installer dependencies — 
 
 ---
 
-## Baseline review · 18 December 2026
+## Baseline review · December 2026
 
-Read the [audit and Q90T test procedure](docs/AUDIT-2026-12-18.md) and [updated operator manual](docs/manuale.html). The 0.6.1 PDF is historical. This review used simulations and software tests only.
+Read the [consolidation audit and Q90T test procedure](docs/AUDIT-2026-12-18.md), the [post-audit remediation report](docs/AUDIT-FIX-PLAN.md), and the [updated operator manual](docs/manuale.html). The 0.6.1 PDF is historical. These reviews used simulations and software tests only.
 
 - The meter interval is inclusive at the floor and exclusive at the ceiling. HDR10 PQ stays absolute. MaxCLL is metadata. Invalid XYZ batches and roll-off data cannot drive calibration.
 - A percentage reduction requires matching evaluation sequences, conditions, references and validity. AutoCal uses a separate evaluation suite with strict acquisition and fixed references.
@@ -46,9 +46,10 @@ Read the [audit and Q90T test procedure](docs/AUDIT-2026-12-18.md) and [updated 
 - **ArgyllCMS Meter Driver (`ArgyllMeter.cs`):** Native `ARGYLL_NOT_INTERACTIVE=1` persistent `spotread.exe` session with raw byte-stream IPC, atomic triggers, stale-result protection, USB shutdown sequence (`Q\r\n`), automatic multi-meter detection (Spyder5, i1Display Pro, ColorMunki, etc.), transparent `.ccss`/401-band `.csv` spectral correction handling, and Spyder4/5 OEM `spyd4cal.bin` verification.
 - **Acquisition Strategies & Low-Light Metrology (`StagedOptimizer.cs` & `Models.cs`):** Selectable **Adaptive HCFR+** (default, 1–5 reads driven by real measured `Y`), **Fast 1:1**, and **Strict / Lab** strategies, separated photometric vs chromatic validity (`StableAverage`, `SingleValid`, `DarkChromaUncertain`), experimental 3-tier low-light thresholds, safe physical-`PatchKey` SDR anchor reuse, live per-replica telemetry, overall per-patch timeout, and strictly enforced multi-sample AutoCal verification.
 - **Samsung IP Remote (`SamsungClient.cs` & `SamsungProtocol.cs`):**
-  - Direct TLS pairing on LAN port `1516` with explicit SHA-256 certificate verification.
+  - Direct TLS pairing on LAN port `1516` with explicit first-time SHA-256 certificate verification and persistent local certificate pinning (`certs\tv-pins.ini`, excluded from Git, atomic writes, fail-closed on corruption or certificate mismatch, explicit rotation dialog showing old vs new fingerprint). *Trust model note:* certificate fingerprints are public metadata, not secrets; local pinning eliminates repeated TOFU across restarts and blocks LAN MITM substitution, but does not defend against a compromised process already running under the same Windows user account.
+  - Explicit TV identity provenance (`TLS :1516` vs informational `HTTP :8001` marked `unverified`); safety gates rely exclusively on TLS-authenticated certificate/fields, context, and signal mode (compatible with Q90T firmwares without `getDeviceInformation` on port `1516`).
   - Read/write picture-only whitelists, Q90T picture-processing audit, and live context verification.
-  - **Samsung backup and restore** validates base controls, 20 WB20 triplets and six CMS triplets. Grid inspection may temporarily change modes and cursors even when calibration writes are locked. Check the recovery result and keep the original file. Only a complete, verified backup authorizes AutoCal.
+  - **Samsung backup and restore** uses Schema V3 length-prefixed canonical SHA-256 digests (with strictly read-only V1/V2 compatibility and explicit rejection of unknown schema versions), validates base controls, 20 WB20 triplets and six CMS triplets, separates operational journal state from inventory-verified completeness, and uses sequential operation-sized restore/verify budgets with explicit cancellation reporting (`Interrupted` vs `NotAttempted`). *Integrity note:* SHA-256 protects against accidental corruption/truncation, not cryptographic authentication/anti-tampering by a local user with write access. Grid inspection may temporarily change modes and cursors even when calibration writes are locked. Check the recovery result and keep the original file. Only a complete, verified backup authorizes AutoCal.
   - **Staged Automatic Calibration (`StagedOptimizer.cs`):** Runs in reference stage order (`EOTF/Shadows → 2pt WB → 20pt WB → 6-axis CMS`) with reserved per-stage trial budgets, independent verification, and automatic rollback if error does not improve beyond probe noise.
 
 ---
