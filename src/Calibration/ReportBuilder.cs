@@ -24,6 +24,7 @@ namespace D65Cal {
         public double PreRefBlack = double.NaN;
         public double PostRefBlack = double.NaN;
         public SignalAuditResult SignalCheck;
+        public DomainVerificationResult DomainVerification;
         public string LutSessionSummary = "";
         int id;
 
@@ -125,6 +126,12 @@ namespace D65Cal {
                     Local.VerifiedOverwrite(FileName("signal-audit.json"), new JavaScriptSerializer().Serialize(dto));
                 } catch { }
             }
+            if (DomainVerification != null) {
+                try {
+                    Local.VerifiedOverwrite(FileName("domain-verification.json"),
+                        new JavaScriptSerializer().Serialize(DomainVerification.ToDto()));
+                } catch { }
+            }
             var inv = CultureInfo.InvariantCulture;
             var b = new StringBuilder();
             b.Append("<!doctype html><html lang='it'><head><meta charset='utf-8'><title>D65Cal · " + Html(Name) + "</title><style>");
@@ -217,6 +224,56 @@ namespace D65Cal {
                         : "";
                     b.AppendFormat(inv, "<p style='color:#95aac0;font-size:12.5px;margin:4px 0 0'>Ancoraggio SDR ({0}): W_pre = <strong>{1:F2} nit</strong> → W_post = <strong>{2:F2} nit</strong>{3}{4}</p>",
                         c.RelativeSdr ? "Relative Y" : "Absolute Y", PreRefWhite, PostRefWhite, blkInfo, Html(wNote));
+                }
+                b.Append("</div>");
+            }
+
+            if (DomainVerification != null) {
+                var dv = DomainVerification;
+                var ph = dv.Photometry;
+                string gateCls = dv.Passed ? "good" : "bad";
+                string gateLbl = dv.Passed ? "GATE MULTI-DOMINIO SUPERATO" : "GATE MULTI-DOMINIO NON SUPERATO";
+                b.Append("<div class='card'><h2>Decomposizione Fotometrica &amp; Verifica per Dominio · <span class='" + gateCls + "'>" + gateLbl + "</span></h2>");
+                b.Append("<div class='kpis'>");
+                if (ph != null && !double.IsNaN(ph.DeltaWhitePct)) {
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Picco Bianco 100% (ΔW)</div><div class='val {3}'>{0:F2} → {1:F2} nit ({2:+0.00;-0.00;0.00}%)</div></div>",
+                        ph.PreAnchor != null ? ph.PreAnchor.White : double.NaN,
+                        ph.PostAnchor != null ? ph.PostAnchor.White : double.NaN,
+                        ph.DeltaWhitePct, dv.PassDeltaWhite ? "good" : "bad");
+                }
+                if (ph != null && ph.HasData) {
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>MAPE Y Fisico Totale (vs W0,B0)</div><div class='val {3}'>{0:F2}% → {1:F2}% ({2:+0.00;-0.00;0.00} pp)</div></div>",
+                        ph.PreTotalMeanAbsYPct, ph.PostTotalMeanAbsYPct, ph.DeltaTotalMeanAbsYPct, dv.PassTotalY ? "good" : "bad");
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>MAPE EOTF Relativa Pura (vs W1,B1)</div><div class='val {3}'>{0:F2}% → {1:F2}% ({2:+0.00;-0.00;0.00} pp)</div></div>",
+                        ph.PrePureEotfMeanAbsYPct, ph.PostPureEotfMeanAbsYPct, ph.DeltaPureEotfMeanAbsYPct, dv.PassPureEotf ? "good" : "bad");
+                }
+                if (dv.GrayCount > 0) {
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Grigi · RMS Δu'v' (m-u'v') / ΔE</div><div class='val {4}'>{0:F2} → {1:F2} · ΔE {2:F2} → {3:F2}</div></div>",
+                        dv.PreGrayRmsUvMilli, dv.PostGrayRmsUvMilli, dv.PreGrayRmsDe, dv.PostGrayRmsDe, dv.PassGrayDomain ? "good" : "bad");
+                }
+                if (dv.ColorCount > 0) {
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Colori · RMS ΔE (max)</div><div class='val {4}'>{0:F2} → {1:F2} (max {2:F2} → {3:F2})</div></div>",
+                        dv.PreColorRmsDe, dv.PostColorRmsDe, dv.PreColorMaxDe, dv.PostColorMaxDe, dv.PassColorDomain ? "good" : "bad");
+                }
+                b.Append("</div>");
+                if (ph != null && ph.PostAnchor != null) {
+                    string bNote = ph.PostAnchor.BlackMeasured
+                        ? string.Format(inv, "Nero post-calibrazione B_1 = {0:F4} nit (ri-misurato).", ph.PostAnchor.Black)
+                        : string.Format(inv, "Nero post-calibrazione B_1 = {0:F4} nit (ereditato da B_0 · ri-misura 0% non richiesta).", ph.PostAnchor.Black);
+                    b.Append("<p style='color:#95aac0;font-size:12px;margin:4px 0 8px'>" + Html(bNote) + " La variazione fisica di Y non è mai normalizzata via.</p>");
+                }
+                if (dv.RejectionReasons != null && dv.RejectionReasons.Count > 0) {
+                    b.Append("<ul style='color:#f87171;font-size:12.5px;margin:4px 0 8px;padding-left:20px'>");
+                    foreach (var reason in dv.RejectionReasons) b.Append("<li>" + Html(reason) + "</li>");
+                    b.Append("</ul>");
+                }
+                if (ph != null && ph.Levels != null && ph.Levels.Count > 0) {
+                    b.Append("<table><tr><th>Livello Grigio</th><th>Y rif0 (W0,B0)</th><th>Y Pre</th><th>Y Post</th><th>e_Y,tot Pre</th><th>e_Y,tot Post</th><th>e_EOTF Post (W1,B1)</th></tr>");
+                    foreach (var lv in ph.Levels) {
+                        b.AppendFormat(inv, "<tr><td>{0}</td><td>{1:F3}</td><td>{2:F3}</td><td>{3:F3}</td><td>{4:+0.00;-0.00;0.00}%</td><td>{5:+0.00;-0.00;0.00}%</td><td>{6:+0.00;-0.00;0.00}%</td></tr>",
+                            Html(lv.Name), lv.TargetY0, lv.MeasuredYPre, lv.MeasuredYPost, lv.TotalErrPrePct, lv.TotalErrPostPct, lv.PureEotfErrPostPct);
+                    }
+                    b.Append("</table>");
                 }
                 b.Append("</div>");
             }

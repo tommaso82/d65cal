@@ -680,6 +680,186 @@ namespace D65Cal {
         public bool HasCommon { get { return CommonValidCount > 0; } }
     }
 
+    public sealed class PhotometricAnchor {
+        public double White;
+        public double Black;
+        public bool BlackMeasured;
+        public bool BlackBelowFloor;
+        public bool BlackFallback;
+
+        public static PhotometricAnchor FromSetup(Setup s, bool blackMeasured) {
+            if (s == null) return new PhotometricAnchor { White = double.NaN, Black = double.NaN };
+            return new PhotometricAnchor {
+                White = s.EffectiveWhite,
+                Black = s.EffectiveBlack,
+                BlackMeasured = blackMeasured,
+                BlackBelowFloor = s.BlackBelowFloor,
+                BlackFallback = s.BlackFallback
+            };
+        }
+
+        public Dictionary<string, object> ToDto() {
+            return new Dictionary<string, object> {
+                { "whiteNit", double.IsNaN(White) || double.IsInfinity(White) ? (object)null : Math.Round(White, 5) },
+                { "blackNit", double.IsNaN(Black) || double.IsInfinity(Black) ? (object)null : Math.Round(Black, 6) },
+                { "blackMeasured", BlackMeasured },
+                { "blackBelowFloor", BlackBelowFloor },
+                { "blackFallback", BlackFallback }
+            };
+        }
+    }
+
+    public sealed class PhotometricLevelDelta {
+        public string Name;
+        public double Ire;
+        public double TargetY0;
+        public double TargetY1;
+        public double MeasuredYPre;
+        public double MeasuredYPost;
+        public double TotalErrPrePct;
+        public double TotalErrPostPct;
+        public double PureEotfErrPrePct;
+        public double PureEotfErrPostPct;
+
+        public Dictionary<string, object> ToDto() {
+            return new Dictionary<string, object> {
+                { "name", Name },
+                { "ire", Math.Round(Ire, 2) },
+                { "targetY0", Math.Round(TargetY0, 5) },
+                { "targetY1", Math.Round(TargetY1, 5) },
+                { "measuredYPre", Math.Round(MeasuredYPre, 5) },
+                { "measuredYPost", Math.Round(MeasuredYPost, 5) },
+                { "totalErrPrePct", Math.Round(TotalErrPrePct, 4) },
+                { "totalErrPostPct", Math.Round(TotalErrPostPct, 4) },
+                { "pureEotfErrPrePct", Math.Round(PureEotfErrPrePct, 4) },
+                { "pureEotfErrPostPct", Math.Round(PureEotfErrPostPct, 4) }
+            };
+        }
+    }
+
+    public sealed class PhotometricDecomposition {
+        public PhotometricAnchor PreAnchor;
+        public PhotometricAnchor PostAnchor;
+        public double DeltaWhitePct = double.NaN;
+        public int LevelCount;
+        public double PreTotalMeanAbsYPct = double.NaN;
+        public double PostTotalMeanAbsYPct = double.NaN;
+        public double DeltaTotalMeanAbsYPct = double.NaN;
+        public double PrePureEotfMeanAbsYPct = double.NaN;
+        public double PostPureEotfMeanAbsYPct = double.NaN;
+        public double DeltaPureEotfMeanAbsYPct = double.NaN;
+        public double MaxAbsTotalYPctPre = double.NaN;
+        public double MaxAbsTotalYPctPost = double.NaN;
+        public double MaxAbsPureEotfYPctPre = double.NaN;
+        public double MaxAbsPureEotfYPctPost = double.NaN;
+        public List<PhotometricLevelDelta> Levels = new List<PhotometricLevelDelta>();
+        public bool HasData { get { return LevelCount > 0; } }
+
+        static object Clean(double v) {
+            return double.IsNaN(v) || double.IsInfinity(v) ? (object)null : Math.Round(v, 5);
+        }
+
+        public Dictionary<string, object> ToDto() {
+            return new Dictionary<string, object> {
+                { "preAnchor", PreAnchor == null ? null : PreAnchor.ToDto() },
+                { "postAnchor", PostAnchor == null ? null : PostAnchor.ToDto() },
+                { "deltaWhitePct", Clean(DeltaWhitePct) },
+                { "levelCount", LevelCount },
+                { "preTotalMeanAbsYPct", Clean(PreTotalMeanAbsYPct) },
+                { "postTotalMeanAbsYPct", Clean(PostTotalMeanAbsYPct) },
+                { "deltaTotalMeanAbsYPctPp", Clean(DeltaTotalMeanAbsYPct) },
+                { "prePureEotfMeanAbsYPct", Clean(PrePureEotfMeanAbsYPct) },
+                { "postPureEotfMeanAbsYPct", Clean(PostPureEotfMeanAbsYPct) },
+                { "deltaPureEotfMeanAbsYPctPp", Clean(DeltaPureEotfMeanAbsYPct) },
+                { "maxAbsTotalYPctPre", Clean(MaxAbsTotalYPctPre) },
+                { "maxAbsTotalYPctPost", Clean(MaxAbsTotalYPctPost) },
+                { "maxAbsPureEotfYPctPre", Clean(MaxAbsPureEotfYPctPre) },
+                { "maxAbsPureEotfYPctPost", Clean(MaxAbsPureEotfYPctPost) },
+                { "levels", Levels.Select(l => l.ToDto()).ToArray() }
+            };
+        }
+    }
+
+    public sealed class DomainGateCriteria {
+        public double MaxWhiteLossPct = 2.0;
+        public double MaxTotalYRegressionPp = 0.5;
+        public double MaxPureEotfRegressionPp = 0.5;
+        public double MaxColorDeRegression = 0.35;
+        public bool RequireGrayImprovement = true;
+        public bool EnforcePhotometricGuards = true;
+
+        public static DomainGateCriteria AdioSdrV1PreRegistered() {
+            return new DomainGateCriteria {
+                MaxWhiteLossPct = 2.0,
+                MaxTotalYRegressionPp = 0.5,
+                MaxPureEotfRegressionPp = 0.5,
+                MaxColorDeRegression = 0.35,
+                RequireGrayImprovement = true,
+                EnforcePhotometricGuards = true
+            };
+        }
+    }
+
+    public sealed class DomainVerificationResult {
+        public PhotometricDecomposition Photometry;
+        public int GrayCount;
+        public int ColorCount;
+        public double PreGrayRmsUvMilli = double.NaN;
+        public double PostGrayRmsUvMilli = double.NaN;
+        public double PreGrayMaxUvMilli = double.NaN;
+        public double PostGrayMaxUvMilli = double.NaN;
+        public double PreGrayRmsDe = double.NaN;
+        public double PostGrayRmsDe = double.NaN;
+        public double PreGrayNoise = double.NaN;
+        public double PostGrayNoise = double.NaN;
+        public double PreColorRmsDe = double.NaN;
+        public double PostColorRmsDe = double.NaN;
+        public double PreColorMaxDe = double.NaN;
+        public double PostColorMaxDe = double.NaN;
+        public double PreColorNoise = double.NaN;
+        public double PostColorNoise = double.NaN;
+        public double PreOverallRmsDe = double.NaN;
+        public double PostOverallRmsDe = double.NaN;
+        public bool PassDeltaWhite;
+        public bool PassTotalY;
+        public bool PassPureEotf;
+        public bool PassGrayDomain;
+        public bool PassColorDomain;
+        public bool Passed;
+        public List<string> RejectionReasons = new List<string>();
+
+        static object Clean(double v) {
+            return double.IsNaN(v) || double.IsInfinity(v) ? (object)null : Math.Round(v, 5);
+        }
+
+        public Dictionary<string, object> ToDto() {
+            return new Dictionary<string, object> {
+                { "passed", Passed },
+                { "passDeltaWhite", PassDeltaWhite },
+                { "passTotalY", PassTotalY },
+                { "passPureEotf", PassPureEotf },
+                { "passGrayDomain", PassGrayDomain },
+                { "passColorDomain", PassColorDomain },
+                { "rejectionReasons", RejectionReasons.ToArray() },
+                { "grayCount", GrayCount },
+                { "colorCount", ColorCount },
+                { "preGrayRmsUvMilli", Clean(PreGrayRmsUvMilli) },
+                { "postGrayRmsUvMilli", Clean(PostGrayRmsUvMilli) },
+                { "preGrayMaxUvMilli", Clean(PreGrayMaxUvMilli) },
+                { "postGrayMaxUvMilli", Clean(PostGrayMaxUvMilli) },
+                { "preGrayRmsDe", Clean(PreGrayRmsDe) },
+                { "postGrayRmsDe", Clean(PostGrayRmsDe) },
+                { "preColorRmsDe", Clean(PreColorRmsDe) },
+                { "postColorRmsDe", Clean(PostColorRmsDe) },
+                { "preColorMaxDe", Clean(PreColorMaxDe) },
+                { "postColorMaxDe", Clean(PostColorMaxDe) },
+                { "preOverallRmsDe", Clean(PreOverallRmsDe) },
+                { "postOverallRmsDe", Clean(PostOverallRmsDe) },
+                { "photometry", Photometry == null ? null : Photometry.ToDto() }
+            };
+        }
+    }
+
     public static class Metrics {
         // Computes DeltaE statistics strictly on valid readings. Never falls back to invalid/roll-off readings.
         public static StatSummary Summarize(IEnumerable<Reading> rows) {
@@ -764,6 +944,233 @@ namespace D65Cal {
                 // Kept for consumers of the exploratory intersection. Display only when Comparable.
                 if (res.PreAvg > 0) res.ImprovementPct = 100.0 * (res.PreAvg - res.PostAvg) / res.PreAvg;
             }
+            return res;
+        }
+
+        static double DecodeForAnchor(Setup baseSetup, PhotometricAnchor anchor, double signal) {
+            double s = Science.Clamp(signal, 0.0, 1.0);
+            if (baseSetup.Hdr) return Science.Nits(s);
+            double w = anchor != null && !double.IsNaN(anchor.White) && anchor.White > 0.0 ? anchor.White : baseSetup.EffectiveWhite;
+            double b = anchor != null && !double.IsNaN(anchor.Black) && anchor.Black >= 0.0 ? anchor.Black : baseSetup.EffectiveBlack;
+            double g = baseSetup.EffectiveGamma;
+            if (g == 0.0) return Science.BT1886(s, w, b);
+            return w * Math.Pow(s, g);
+        }
+
+        // Exact decomposition of physical luminance error into anchor shift (W_0, B_0 -> W_1, B_1) and pure EOTF shape error.
+        // All mean metrics are Mean Absolute Percentage Error (MAPE) so + and - deviations can never cancel out.
+        public static PhotometricDecomposition ComputePhotometricDecomposition(
+            Setup baseSetup, PhotometricAnchor preAnchor, PhotometricAnchor postAnchor,
+            IEnumerable<Reading> preReadings, IEnumerable<Reading> postReadings) {
+            var res = new PhotometricDecomposition {
+                PreAnchor = preAnchor,
+                PostAnchor = postAnchor
+            };
+            if (baseSetup == null) return res;
+            if (preAnchor != null && postAnchor != null && preAnchor.White > 0.0 && !double.IsNaN(preAnchor.White) && !double.IsNaN(postAnchor.White)) {
+                res.DeltaWhitePct = 100.0 * (postAnchor.White / preAnchor.White - 1.0);
+            }
+
+            var preList = preReadings == null ? new List<Reading>() : preReadings.Where(r => r != null && r.P != null && r.P.Grey && r.IsPhotometricValid && !double.IsNaN(r.XYZ.Y) && r.XYZ.Y > 0.0).ToList();
+            var postList = postReadings == null ? new List<Reading>() : postReadings.Where(r => r != null && r.P != null && r.P.Grey && r.IsPhotometricValid && !double.IsNaN(r.XYZ.Y) && r.XYZ.Y > 0.0).ToList();
+
+            var postQueues = new Dictionary<string, Queue<Reading>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in postList) {
+                string key = PatchKey(r.P);
+                Queue<Reading> q;
+                if (!postQueues.TryGetValue(key, out q)) { q = new Queue<Reading>(); postQueues[key] = q; }
+                q.Enqueue(r);
+            }
+
+            foreach (var preR in preList) {
+                string key = PatchKey(preR.P);
+                Queue<Reading> q;
+                if (!postQueues.TryGetValue(key, out q) || q.Count == 0) continue;
+                var postR = q.Dequeue();
+                double sig = baseSetup.Signal(preR.P.Codes.Y);
+                if (sig <= 0.0) continue;
+                double yRef0 = preAnchor != null ? DecodeForAnchor(baseSetup, preAnchor, sig) : preR.P.Target.Y;
+                double yRef1 = postAnchor != null ? DecodeForAnchor(baseSetup, postAnchor, sig) : yRef0;
+                if (yRef0 <= 0.0 || yRef1 <= 0.0 || double.IsNaN(yRef0) || double.IsNaN(yRef1)) continue;
+
+                double totPre = 100.0 * (preR.XYZ.Y / yRef0 - 1.0);
+                double totPost = 100.0 * (postR.XYZ.Y / yRef0 - 1.0);
+                double purePre = totPre; // Pre anchor IS (W_0, B_0)
+                double purePost = 100.0 * (postR.XYZ.Y / yRef1 - 1.0);
+                res.Levels.Add(new PhotometricLevelDelta {
+                    Name = preR.P.Name,
+                    Ire = preR.P.Ire,
+                    TargetY0 = yRef0,
+                    TargetY1 = yRef1,
+                    MeasuredYPre = preR.XYZ.Y,
+                    MeasuredYPost = postR.XYZ.Y,
+                    TotalErrPrePct = totPre,
+                    TotalErrPostPct = totPost,
+                    PureEotfErrPrePct = purePre,
+                    PureEotfErrPostPct = purePost
+                });
+            }
+
+            res.LevelCount = res.Levels.Count;
+            if (res.LevelCount > 0) {
+                res.PreTotalMeanAbsYPct = res.Levels.Average(l => Math.Abs(l.TotalErrPrePct));
+                res.PostTotalMeanAbsYPct = res.Levels.Average(l => Math.Abs(l.TotalErrPostPct));
+                res.DeltaTotalMeanAbsYPct = res.PostTotalMeanAbsYPct - res.PreTotalMeanAbsYPct;
+
+                res.PrePureEotfMeanAbsYPct = res.Levels.Average(l => Math.Abs(l.PureEotfErrPrePct));
+                res.PostPureEotfMeanAbsYPct = res.Levels.Average(l => Math.Abs(l.PureEotfErrPostPct));
+                res.DeltaPureEotfMeanAbsYPct = res.PostPureEotfMeanAbsYPct - res.PrePureEotfMeanAbsYPct;
+
+                res.MaxAbsTotalYPctPre = res.Levels.Max(l => Math.Abs(l.TotalErrPrePct));
+                res.MaxAbsTotalYPctPost = res.Levels.Max(l => Math.Abs(l.TotalErrPostPct));
+                res.MaxAbsPureEotfYPctPre = res.Levels.Max(l => Math.Abs(l.PureEotfErrPrePct));
+                res.MaxAbsPureEotfYPctPost = res.Levels.Max(l => Math.Abs(l.PureEotfErrPostPct));
+            }
+            return res;
+        }
+
+        public static DomainVerificationResult EvaluateDomainGate(
+            Setup baseSetup, PhotometricAnchor preAnchor, PhotometricAnchor postAnchor,
+            IEnumerable<Reading> preReadings, IEnumerable<Reading> postReadings,
+            DomainGateCriteria criteria) {
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            var crit = criteria ?? DomainGateCriteria.AdioSdrV1PreRegistered();
+            var res = new DomainVerificationResult {
+                Photometry = ComputePhotometricDecomposition(baseSetup, preAnchor, postAnchor, preReadings, postReadings)
+            };
+
+            var preAll = preReadings == null ? new List<Reading>() : preReadings.Where(r => r != null && r.P != null && r.IsAutoCalValid && !double.IsNaN(r.Delta)).ToList();
+            var postAll = postReadings == null ? new List<Reading>() : postReadings.Where(r => r != null && r.P != null && r.IsAutoCalValid && !double.IsNaN(r.Delta)).ToList();
+
+            var postQueues = new Dictionary<string, Queue<Reading>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in postAll) {
+                string key = PatchKey(r.P);
+                Queue<Reading> q;
+                if (!postQueues.TryGetValue(key, out q)) { q = new Queue<Reading>(); postQueues[key] = q; }
+                q.Enqueue(r);
+            }
+
+            var preGrays = new List<Reading>();
+            var postGrays = new List<Reading>();
+            var preColors = new List<Reading>();
+            var postColors = new List<Reading>();
+            var preCommon = new List<Reading>();
+            var postCommon = new List<Reading>();
+
+            foreach (var preR in preAll) {
+                string key = PatchKey(preR.P);
+                Queue<Reading> q;
+                if (!postQueues.TryGetValue(key, out q) || q.Count == 0) continue;
+                var postR = q.Dequeue();
+                preCommon.Add(preR);
+                postCommon.Add(postR);
+                if (preR.P.Grey) { preGrays.Add(preR); postGrays.Add(postR); }
+                else { preColors.Add(preR); postColors.Add(postR); }
+            }
+
+            if (preCommon.Count > 0) {
+                res.PreOverallRmsDe = Math.Sqrt(preCommon.Average(r => r.Delta * r.Delta));
+                res.PostOverallRmsDe = Math.Sqrt(postCommon.Average(r => r.Delta * r.Delta));
+            }
+
+            res.GrayCount = preGrays.Count;
+            if (res.GrayCount > 0) {
+                res.PreGrayRmsDe = Math.Sqrt(preGrays.Average(r => r.Delta * r.Delta));
+                res.PostGrayRmsDe = Math.Sqrt(postGrays.Average(r => r.Delta * r.Delta));
+                res.PreGrayNoise = Math.Sqrt(preGrays.Average(r => r.Noise * r.Noise));
+                res.PostGrayNoise = Math.Sqrt(postGrays.Average(r => r.Noise * r.Noise));
+                var preUvs = preGrays.Select(r => 1000.0 * (r.UV - r.TargetUV).Norm).ToList();
+                var postUvs = postGrays.Select(r => 1000.0 * (r.UV - r.TargetUV).Norm).ToList();
+                res.PreGrayRmsUvMilli = Math.Sqrt(preUvs.Average(x => x * x));
+                res.PostGrayRmsUvMilli = Math.Sqrt(postUvs.Average(x => x * x));
+                res.PreGrayMaxUvMilli = preUvs.Max();
+                res.PostGrayMaxUvMilli = postUvs.Max();
+            }
+
+            res.ColorCount = preColors.Count;
+            if (res.ColorCount > 0) {
+                res.PreColorRmsDe = Math.Sqrt(preColors.Average(r => r.Delta * r.Delta));
+                res.PostColorRmsDe = Math.Sqrt(postColors.Average(r => r.Delta * r.Delta));
+                res.PreColorMaxDe = preColors.Max(r => r.Delta);
+                res.PostColorMaxDe = postColors.Max(r => r.Delta);
+                res.PreColorNoise = Math.Sqrt(preColors.Average(r => r.Noise * r.Noise));
+                res.PostColorNoise = Math.Sqrt(postColors.Average(r => r.Noise * r.Noise));
+            }
+
+            // 1. Photometric guards (SDR Relative Y)
+            bool enforceSdrPhoto = crit.EnforcePhotometricGuards && baseSetup != null && !baseSetup.Hdr;
+            if (!enforceSdrPhoto) {
+                res.PassDeltaWhite = true;
+                res.PassTotalY = true;
+                res.PassPureEotf = true;
+            } else {
+                res.PassDeltaWhite = !double.IsNaN(res.Photometry.DeltaWhitePct)
+                    && res.Photometry.DeltaWhitePct >= -crit.MaxWhiteLossPct - 1e-9;
+                if (!res.PassDeltaWhite) {
+                    res.RejectionReasons.Add(string.Format(inv,
+                        "Guardia δ_W violata: ΔW = {0:+0.00;-0.00;0.00}% (limite minimo -{1:0.0}%)",
+                        res.Photometry.DeltaWhitePct, crit.MaxWhiteLossPct));
+                }
+
+                res.PassTotalY = res.Photometry.HasData
+                    && !double.IsNaN(res.Photometry.DeltaTotalMeanAbsYPct)
+                    && res.Photometry.DeltaTotalMeanAbsYPct <= crit.MaxTotalYRegressionPp + 1e-9;
+                if (!res.PassTotalY) {
+                    res.RejectionReasons.Add(string.Format(inv,
+                        "Guardia δ_Y,tot violata: MAPE Y fisico {0:0.00}% → {1:0.00}% ({2:+0.00;-0.00;0.00} pp > +{3:0.00} pp)",
+                        res.Photometry.PreTotalMeanAbsYPct, res.Photometry.PostTotalMeanAbsYPct,
+                        res.Photometry.DeltaTotalMeanAbsYPct, crit.MaxTotalYRegressionPp));
+                }
+
+                res.PassPureEotf = res.Photometry.HasData
+                    && !double.IsNaN(res.Photometry.DeltaPureEotfMeanAbsYPct)
+                    && res.Photometry.DeltaPureEotfMeanAbsYPct <= crit.MaxPureEotfRegressionPp + 1e-9;
+                if (!res.PassPureEotf) {
+                    res.RejectionReasons.Add(string.Format(inv,
+                        "Guardia δ_EOTF violata: MAPE EOTF pura {0:0.00}% → {1:0.00}% ({2:+0.00;-0.00;0.00} pp > +{3:0.00} pp)",
+                        res.Photometry.PrePureEotfMeanAbsYPct, res.Photometry.PostPureEotfMeanAbsYPct,
+                        res.Photometry.DeltaPureEotfMeanAbsYPct, crit.MaxPureEotfRegressionPp));
+                }
+            }
+
+            // 2. Gray domain: must improve beyond noise floor (never masked by color domain!)
+            if (res.GrayCount == 0) {
+                res.PassGrayDomain = !crit.RequireGrayImprovement;
+                if (!res.PassGrayDomain) res.RejectionReasons.Add("Dominio grigi assente nella verifica indipendente.");
+            } else {
+                double gFloor = Math.Max(baseSetup != null && baseSetup.Hdr ? 0.04 : 0.015, Math.Max(res.PreGrayNoise, res.PostGrayNoise) * 0.55);
+                if (crit.RequireGrayImprovement) {
+                    bool deImproved = res.PostGrayRmsDe + gFloor < res.PreGrayRmsDe;
+                    bool uvImprovedNoDeReg = res.PostGrayRmsUvMilli < res.PreGrayRmsUvMilli * 0.90 && res.PostGrayRmsDe <= res.PreGrayRmsDe + gFloor;
+                    res.PassGrayDomain = deImproved || uvImprovedNoDeReg;
+                    if (!res.PassGrayDomain) {
+                        res.RejectionReasons.Add(string.Format(inv,
+                            "Dominio grigi non migliorato: RMS ΔE {0:0.00} → {1:0.00} (soglia rumore {2:0.00}), RMS Δu'v' {3:0.00} → {4:0.00} m-u'v'",
+                            res.PreGrayRmsDe, res.PostGrayRmsDe, gFloor, res.PreGrayRmsUvMilli, res.PostGrayRmsUvMilli));
+                    }
+                } else {
+                    res.PassGrayDomain = res.PostGrayRmsDe <= res.PreGrayRmsDe + gFloor;
+                    if (!res.PassGrayDomain) {
+                        res.RejectionReasons.Add(string.Format(inv,
+                            "Regressione dominio grigi: RMS ΔE {0:0.00} → {1:0.00}", res.PreGrayRmsDe, res.PostGrayRmsDe));
+                    }
+                }
+            }
+
+            // 3. Color domain: must not regress beyond tolerance + noise
+            if (res.ColorCount == 0) {
+                res.PassColorDomain = true;
+            } else {
+                double cTol = Math.Max(crit.MaxColorDeRegression, Math.Max(res.PreColorNoise, res.PostColorNoise) * 0.85);
+                res.PassColorDomain = res.PostColorRmsDe <= res.PreColorRmsDe + cTol;
+                if (!res.PassColorDomain) {
+                    res.RejectionReasons.Add(string.Format(inv,
+                        "Regressione dominio colore/gamut: RMS ΔE {0:0.00} → {1:0.00} (tolleranza +{2:0.00})",
+                        res.PreColorRmsDe, res.PostColorRmsDe, cTol));
+                }
+            }
+
+            res.Passed = res.PassDeltaWhite && res.PassTotalY && res.PassPureEotf && res.PassGrayDomain && res.PassColorDomain;
             return res;
         }
 

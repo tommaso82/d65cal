@@ -3924,6 +3924,71 @@ namespace D65Cal {
             }
         }
 
+        static void FaseA2Tests() {
+            var cfg = new Setup { Hdr = false, RelativeSdr = true, White = 123.0, MeasuredWhite = 123.0, Black = 0.012, MeasuredBlack = 0.012, Gamma = 0.0, Repeat = 3 };
+            double[] ires = { 15, 27, 42, 58, 74, 89, 97 };
+            var preAnchor = new PhotometricAnchor { White = 123.0, Black = 0.012, BlackMeasured = true };
+            var postAnchorDrop = new PhotometricAnchor { White = 123.0 * 0.986, Black = 0.012, BlackMeasured = false }; // ΔW = -1.40% (passes δ_W = -2.0%)
+
+            Func<double, double, V, Reading> mkGray = (ire, yScale, tint) => {
+                var p = Patterns.Gray(cfg, ire);
+                V xyz = new V(p.Target.X * tint.X * yScale, p.Target.Y * tint.Y * yScale, p.Target.Z * tint.Z * yScale);
+                return new Reading(cfg, p, new[] { xyz, xyz, xyz }, "Test");
+            };
+
+            // 1. Absolute-value MAPE: +2% and -2% MUST yield 2.0%, never 0.0%
+            {
+                var pre = new List<Reading> { mkGray(42, 1.00, new V(1, 1, 1)), mkGray(74, 1.00, new V(1, 1, 1)) };
+                var post = new List<Reading> { mkGray(42, 1.02, new V(1, 1, 1)), mkGray(74, 0.98, new V(1, 1, 1)) };
+                var dec = Metrics.ComputePhotometricDecomposition(cfg, preAnchor, preAnchor, pre, post);
+                Near(dec.PreTotalMeanAbsYPct, 0.0, 1e-6);
+                Near(dec.PostTotalMeanAbsYPct, 2.0, 1e-6);
+                Near(dec.DeltaTotalMeanAbsYPct, 2.0, 1e-6);
+            }
+
+            // 2. Historical 18/12 profile (0.65% -> 1.81% = +1.16 pp) MUST be rejected by δ_Y,tot = +0.5 pp even with ΔW = -1.4% and strong chroma gain!
+            {
+                double[] preErr = { -0.50, -0.80, -0.60, -0.70, -0.65, -0.65, -0.65 };   // mean abs = 0.65%
+                double[] postErr = { -0.64, -3.87, -1.63, -1.91, -1.78, -1.46, -1.40 };  // mean abs = 1.8128%
+                var pre = new List<Reading>();
+                var post = new List<Reading>();
+                for (int i = 0; i < ires.Length; i++) {
+                    pre.Add(mkGray(ires[i], 1.0 + preErr[i] / 100.0, new V(1.06, 1.0, 0.92)));
+                    post.Add(mkGray(ires[i], 1.0 + postErr[i] / 100.0, new V(1.00, 1.0, 1.00)));
+                }
+                var gate = Metrics.EvaluateDomainGate(cfg, preAnchor, postAnchorDrop, pre, post, DomainGateCriteria.AdioSdrV1PreRegistered());
+                Assert(gate.PassDeltaWhite, "A2 ΔW=-1.4% passes δ_W=-2.0%");
+                Near(gate.Photometry.PreTotalMeanAbsYPct, 0.65, 0.01);
+                Near(gate.Photometry.PostTotalMeanAbsYPct, 1.8128, 0.02);
+                Assert(!gate.PassTotalY && !gate.Passed, "A2 historical +1.16 pp Y regression REJECTED by δ_Y,tot=+0.5 pp");
+                Assert(gate.PassGrayDomain, "A2 gray chromaticity improved cleanly");
+                Assert(gate.RejectionReasons.Any(s => s.Contains("δ_Y,tot")), "A2 rejection reason cites δ_Y,tot");
+            }
+
+            // 3. Domain isolation: huge color improvement CANNOT mask a gray regression
+            {
+                var pre = new List<Reading> { mkGray(58, 1.0, new V(1.0, 1.0, 1.0)) };
+                var post = new List<Reading> { mkGray(58, 1.0, new V(1.04, 1.0, 0.95)) };
+                var colPatch = Patterns.Colour(cfg, 0, 0.56, cfg.EffectiveWhite * 0.45);
+                V badCol = new V(colPatch.Target.X * 1.15, colPatch.Target.Y * 0.90, colPatch.Target.Z * 1.10);
+                pre.Add(new Reading(cfg, colPatch, new[] { badCol, badCol, badCol }, "Prima"));
+                post.Add(new Reading(cfg, colPatch, new[] { colPatch.Target, colPatch.Target, colPatch.Target }, "Finale"));
+                var gate = Metrics.EvaluateDomainGate(cfg, preAnchor, preAnchor, pre, post, DomainGateCriteria.AdioSdrV1PreRegistered());
+                Assert(gate.PostOverallRmsDe < gate.PreOverallRmsDe, "A2 overall mixed RMS improved");
+                Assert(!gate.PassGrayDomain && !gate.Passed, "A2 color gain CANNOT mask gray regression");
+
+                // Verify ReportBuilder persists domain-verification.json & HTML section
+                using (var rep = new Report(cfg, "Test A2 Report DomainVerification")) {
+                    rep.DomainVerification = gate;
+                    rep.Complete("OK");
+                    string jsonPath = rep.FileName("domain-verification.json");
+                    string html = File.ReadAllText(rep.FileName("report.html"));
+                    Assert(File.Exists(jsonPath), "A2 domain-verification.json persisted");
+                    Assert(html.Contains("Decomposizione Fotometrica") && html.Contains("MAPE Y Fisico Totale"), "A2 HTML contains photometric decomposition");
+                }
+            }
+        }
+
         [STAThread]
         public static int Main(string[] args) {
             Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
@@ -3969,6 +4034,7 @@ namespace D65Cal {
             Q90RegressionTests();
                 BlackReferenceTests();
                 FaseA1Tests();
+                FaseA2Tests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
                     foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {
