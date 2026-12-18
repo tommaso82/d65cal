@@ -36,6 +36,16 @@ namespace D65Cal {
         }
     }
 
+    public enum JournalStage {
+        PreGridProbe = 0,
+        BackupComplete = 1,
+        Wb20Activating = 2,
+        Wb20Active = 3,
+        CmsActivating = 4,
+        CmsActive = 5,
+        Restoring = 6
+    }
+
     public enum RestoreCertificationLevel {
         NotCertified = 0,
         PartialCertified = 1,
@@ -1345,6 +1355,12 @@ namespace D65Cal {
 
         public TvBackupRecord BuildBackupRecord(SamsungSnapshot snap, string stage, bool isComplete) {
             var dev = snap.Device ?? new TvDeviceIdentity();
+            string normalizedStage = stage;
+            if (isComplete) {
+                normalizedStage = "complete";
+            } else if (string.IsNullOrWhiteSpace(normalizedStage) || string.Equals(normalizedStage, "complete", StringComparison.OrdinalIgnoreCase)) {
+                normalizedStage = "incomplete";
+            }
             var rec = new TvBackupRecord {
                 SchemaVersion = TvBackupRecord.CurrentSchemaVersion,
                 Timestamp = DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture),
@@ -1358,7 +1374,8 @@ namespace D65Cal {
                 PictureMode = snap.PictureMode ?? "",
                 GammaMode = snap.GammaMode ?? "",
                 Context = snap.Context ?? "",
-                BackupStage = stage ?? "complete",
+                BackupStage = normalizedStage,
+                JournalState = isComplete ? "backup-complete" : normalizedStage,
                 IsComplete = isComplete,
                 Values = new Dictionary<string, string>(snap.Values, StringComparer.Ordinal),
                 Wb20Grid = snap.Wb20Grid.ToDictionary(kv => kv.Key, kv => (int[])kv.Value.Clone(), StringComparer.Ordinal),
@@ -1379,6 +1396,16 @@ namespace D65Cal {
             if (rec == null) throw new ArgumentNullException("rec");
             if (string.IsNullOrEmpty(filePath)) throw new ArgumentException("Percorso backup non valido");
             CheckCompleteness(rec);
+            if (rec.SchemaVersion >= 2) {
+                bool stageComplete = string.Equals(rec.BackupStage, "complete", StringComparison.OrdinalIgnoreCase);
+                if (rec.IsComplete != stageComplete) {
+                    throw new InvalidOperationException("Journal/backup incoerente: BackupStage='" + (rec.BackupStage ?? "") +
+                        "', IsComplete=" + rec.IsComplete + ".");
+                }
+                if (rec.IsComplete && ComputeMissingExpectedControls(rec).Count > 0) {
+                    throw new InvalidOperationException("Journal/backup incoerente: IsComplete=true con controlli obbligatori mancanti.");
+                }
+            }
             if (!rec.IsComplete && File.Exists(filePath) && LoadBackup(filePath).IsComplete)
                 throw new IOException("Backup completo conservato. Scegliere un altro file per il backup parziale.");
             rec.Digest = TvBackupRecord.ComputeDigest(rec);
@@ -1817,6 +1844,9 @@ namespace D65Cal {
             if (missing.Count == 0) return;
             b.IsComplete = false;
             b.BackupStage = "incomplete";
+            if (string.Equals(b.JournalState, "backup-complete", StringComparison.OrdinalIgnoreCase)) {
+                b.JournalState = "incomplete";
+            }
             if (b.Unreadable == null) b.Unreadable = new Dictionary<string, string>();
             foreach (var key in missing) if (!b.Unreadable.ContainsKey(key)) b.Unreadable[key] = "assente o non valido";
         }
@@ -2597,7 +2627,7 @@ namespace D65Cal {
 
         public void SetJournalPath(string path) {
             journalPath = path ?? "";
-            PersistJournal(backupIsComplete ? "complete" : "pre-grid-probe", backupIsComplete);
+            PersistJournal(backupIsComplete ? JournalStage.BackupComplete : JournalStage.PreGridProbe);
         }
 
         // Executes the full crash-safe 6-step pre-calibration sequence BEFORE authorizing any AutoCal write:
@@ -2703,8 +2733,24 @@ namespace D65Cal {
             }
         }
 
-        // Fail-closed write-ahead persistent SHA-256 journal (SchemaVersion=2, 100% compatible with SamsungClient.LoadBackup / RestoreBackup).
-        void PersistJournal(string stage = "complete", bool isComplete = true) {
+        static string FormatJournalStage(JournalStage stage, string detail) {
+            string name;
+            switch (stage) {
+                case JournalStage.PreGridProbe: name = "pre-grid-probe"; break;
+                case JournalStage.BackupComplete: name = "backup-complete"; break;
+                case JournalStage.Wb20Activating: name = "wb20-activating"; break;
+                case JournalStage.Wb20Active: name = "wb20-active"; break;
+                case JournalStage.CmsActivating: name = "cms-activating"; break;
+                case JournalStage.CmsActive: name = "cms-active"; break;
+                case JournalStage.Restoring: name = "restoring"; break;
+                default: name = "incomplete"; break;
+            }
+            return string.IsNullOrEmpty(detail) ? name : (name + ":" + detail);
+        }
+
+        // Fail-closed write-ahead persistent SHA-256 journal (SchemaVersion=3, backward compatible with SamsungClient.LoadBackup / RestoreBackup).
+        // Operational journal state (JournalState) is tracked distinctly from backup inventory completeness (IsComplete / BackupStage).
+        void PersistJournal(JournalStage opStage, string detail = null) {
             if (string.IsNullOrEmpty(journalPath)) return;
             if (!string.IsNullOrEmpty(initialColorSpace)) journalValues["colorSpace"] = initialColorSpace;
             if (!string.IsNullOrEmpty(initialCmsAxis)) journalValues["colorSpace.Color"] = initialCmsAxis;
@@ -2724,14 +2770,22 @@ namespace D65Cal {
                 PictureMode = pictureMode,
                 GammaMode = gammaMode,
                 Context = tvContext,
-                BackupStage = stage ?? "journal",
-                IsComplete = isComplete,
+                JournalState = FormatJournalStage(opStage, detail),
                 Values = new Dictionary<string, string>(journalValues, StringComparer.Ordinal),
                 Wb20Grid = journalWb20.ToDictionary(kv => kv.Key, kv => (int[])kv.Value.Clone(), StringComparer.Ordinal),
                 CmsGrid = journalCms.ToDictionary(kv => kv.Key, kv => (int[])kv.Value.Clone(), StringComparer.Ordinal),
                 Unreadable = new Dictionary<string, string>(journalUnreadable, StringComparer.Ordinal),
                 NonRestorable = new Dictionary<string, string>(journalNonRestorable, StringComparer.Ordinal)
             };
+            // Completeness is NEVER deduced from the stage name alone: always validate full control/grid inventory.
+            bool inventoryComplete = opStage != JournalStage.PreGridProbe
+                && backupIsComplete
+                && verifiedPreCalBackup != null
+                && SamsungClient.ComputeMissingExpectedControls(rec).Count == 0;
+            rec.IsComplete = inventoryComplete;
+            rec.BackupStage = inventoryComplete
+                ? "complete"
+                : (opStage == JournalStage.PreGridProbe ? "pre-grid-probe" : "incomplete");
             tv.PersistVerifiedBackup(rec, journalPath);
         }
 
@@ -2747,7 +2801,7 @@ namespace D65Cal {
                     throw new InvalidOperationException("Attivazione WB20 bloccata: stato originale non verificato nel backup.");
                 }
                 wb20ModeActivated = true; // Write-intent BEFORE mode mutation!
-                PersistJournal("complete", backupIsComplete);
+                PersistJournal(JournalStage.Wb20Activating);
                 tv.WriteVerified("WB20PointMode", "On", tvContext, ct);
                 if (string.IsNullOrEmpty(initialWb20Interval)) {
                     initialWb20Interval = tv.ReadSingleValue("WB20P.Interval", ct) ?? "";
@@ -2770,7 +2824,7 @@ namespace D65Cal {
                     }
                     if (!journalWb20.ContainsKey(interval)) journalWb20[interval] = rgb;
                 }
-                PersistJournal("complete", backupIsComplete);
+                PersistJournal(JournalStage.Wb20Active);
                 if (log != null) log("TV · WB20 attivato per lo stadio (valori originali già sigillati nel backup SHA-256).");
             }
             if (enableCms && !cmsModeActivated && !string.Equals(initialColorSpace, "Custom", StringComparison.OrdinalIgnoreCase)) {
@@ -2778,7 +2832,7 @@ namespace D65Cal {
                     throw new InvalidOperationException("Attivazione CMS bloccata: stato originale non verificato nel backup.");
                 }
                 cmsModeActivated = true; // Write-intent BEFORE mode mutation!
-                PersistJournal("complete", backupIsComplete);
+                PersistJournal(JournalStage.CmsActivating);
                 tv.WriteVerified("colorSpace", "Custom", tvContext, ct);
                 if (string.IsNullOrEmpty(initialCmsAxis)) {
                     initialCmsAxis = tv.ReadSingleValue("colorSpace.Color", ct) ?? "";
@@ -2800,7 +2854,7 @@ namespace D65Cal {
                     }
                     if (!journalCms.ContainsKey(CmsAxes[ax])) journalCms[CmsAxes[ax]] = rgb;
                 }
-                PersistJournal("complete", backupIsComplete);
+                PersistJournal(JournalStage.CmsActive);
                 if (log != null) log("TV · CMS Custom attivato per lo stadio (valori originali già sigillati nel backup SHA-256).");
             }
         }
@@ -2840,7 +2894,7 @@ namespace D65Cal {
             if (activeCmsAxis != axis || tv.ReadSingleValue("colorSpace.Color", token) != axis) {
                 if (!string.Equals(initialColorSpace, "Custom", StringComparison.OrdinalIgnoreCase)) {
                     cmsModeActivated = true; // Write-intent BEFORE mode write!
-                    PersistJournal("complete", backupIsComplete);
+                    PersistJournal(JournalStage.CmsActivating, axis);
                 }
                 tv.WriteVerified("colorSpace", "Custom", tvContext, token);
                 if (string.IsNullOrEmpty(initialCmsAxis)) {
@@ -2862,7 +2916,7 @@ namespace D65Cal {
             if (activeWbInterval != interval || tv.ReadSingleValue("WB20P.Interval", token) != interval) {
                 if (!string.Equals(initialWb20Mode, "On", StringComparison.OrdinalIgnoreCase)) {
                     wb20ModeActivated = true; // Write-intent BEFORE mode write!
-                    PersistJournal("complete", backupIsComplete);
+                    PersistJournal(JournalStage.Wb20Activating, interval);
                 }
                 tv.WriteVerified("WB20PointMode", "On", tvContext, token);
                 if (string.IsNullOrEmpty(initialWb20Interval)) {

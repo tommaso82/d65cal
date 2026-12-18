@@ -647,6 +647,97 @@ namespace D65Cal {
                 "FIX-05 nuovi salvataggi usano SchemaVersion=3 e superano round-trip");
         }
 
+        static void Fix06JournalTests() {
+            var ct = CancellationToken.None;
+            string tmpDir = Local.Folder(@"verifiche\fix06-" + Guid.NewGuid().ToString("N").Substring(0, 6));
+
+            // 1) Coherence assert in PersistVerifiedBackup blocks contradictory stage vs IsComplete on every write
+            var m = new FaultableMockQ90T();
+            var tv = new SamsungClient(m.Handle, "tok", "CERT_J");
+            tv.SetWriteUnlocked(true);
+            var fullSnap = tv.CaptureFullWithGrids(true, true, null, ct, null);
+            var badIncompleteStageComplete = tv.BuildBackupRecord(fullSnap, "complete", true);
+            badIncompleteStageComplete.IsComplete = false; // Contradictory: BackupStage=="complete" with IsComplete==false!
+            Throws<InvalidOperationException>(() => tv.PersistVerifiedBackup(badIncompleteStageComplete, Path.Combine(tmpDir, "bad1.json")));
+            var badCompleteWrongStage = tv.BuildBackupRecord(fullSnap, "complete", true);
+            badCompleteWrongStage.BackupStage = "pre-grid-probe"; // Contradictory: IsComplete==true with stage!="complete"!
+            Throws<InvalidOperationException>(() => tv.PersistVerifiedBackup(badCompleteWrongStage, Path.Combine(tmpDir, "bad2.json")));
+
+            // 2) Inventory governs completeness (never deduced solely from stage name)
+            var snapMissing = tv.CaptureFullWithGrids(true, true, null, ct, null);
+            snapMissing.CmsGrid.Remove("Cyan");
+            var builtMissing = tv.BuildBackupRecord(snapMissing, "complete", true);
+            Assert(!builtMissing.IsComplete && builtMissing.BackupStage == "incomplete" && builtMissing.JournalState == "incomplete",
+                "FIX-06 inventario incompleto declassa sempre IsComplete=false e BackupStage=incomplete");
+            Throws<InvalidOperationException>(() => SamsungTvControls.ValidateBackupCompleteForCalibration(builtMissing, null, false, true));
+
+            // 3) Pre-grid-probe journal is explicitly incomplete and blocks AutoCal gate
+            var cfg = new Setup { Hdr = false, Multipoint = true };
+            var ctrlPre = new SamsungTvControls(tv, cfg, ct);
+            string preJournal = Path.Combine(tmpDir, "pre-journal.json");
+            ctrlPre.SetJournalPath(preJournal);
+            var loadedPre = tv.LoadBackup(preJournal);
+            Assert(!loadedPre.IsComplete && loadedPre.BackupStage == "pre-grid-probe" && loadedPre.JournalState == "pre-grid-probe",
+                "FIX-06 journal pre-grid-probe marcato incompleto con stage coerente");
+            Throws<InvalidOperationException>(() => SamsungTvControls.ValidateBackupCompleteForCalibration(loadedPre, null, false, true));
+
+            // 4) Crash during PrepareForCalibration leaves incomplete pre-grid-probe journal (never stage="complete")
+            var mCrashPre = new FaultableMockQ90T();
+            var tvCrashPre = new SamsungClient(mCrashPre.Handle, "tok", "CERT_J");
+            tvCrashPre.SetWriteUnlocked(true);
+            var ctrlCrashPre = new SamsungTvControls(tvCrashPre, cfg, ct);
+            mCrashPre.OnBeforeCall = (meth, p, isW) => {
+                if (meth == "WB20P.IntervalControl" && isW && p.ContainsKey("WB20P.Interval") && Convert.ToString(p["WB20P.Interval"]) == "25%") {
+                    mCrashPre.OnBeforeCall = (m2, p2, w2) => { throw new SocketException((int)SocketError.ConnectionReset); };
+                    throw new SocketException((int)SocketError.ConnectionReset);
+                }
+                return null;
+            };
+            string crashPrePath = Path.Combine(tmpDir, "crash-pre-journal.json");
+            Throws<SocketException>(() => ctrlCrashPre.PrepareForCalibration(null, crashPrePath, null));
+            mCrashPre.OnBeforeCall = null;
+            var jCrashPre = tvCrashPre.LoadBackup(crashPrePath);
+            Assert(!jCrashPre.IsComplete && jCrashPre.BackupStage != "complete" && jCrashPre.BackupStage == "pre-grid-probe",
+                "FIX-06 crash durante acquisizione griglia lascia journal incompleto e stage != complete");
+            Throws<InvalidOperationException>(() => SamsungTvControls.ValidateBackupCompleteForCalibration(jCrashPre, null, false, true));
+
+            // 5) Crash during WB20 activation and normal completion distinguish operational JournalState from complete pre-cal inventory
+            var mStage = new FaultableMockQ90T();
+            var tvStage = new SamsungClient(mStage.Handle, "tok", "CERT_J");
+            tvStage.SetWriteUnlocked(true);
+            using (var rep = new Report(cfg, "FIX-06 Stage Journal")) {
+                var ctrlStage = new SamsungTvControls(tvStage, cfg, ct);
+                var tx = new Transaction(ctrlStage, ctrlStage.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                string jPath = rep.FileName("tv-journal.json");
+                var jAfterPreCal = tvStage.LoadBackup(jPath);
+                Assert(jAfterPreCal.IsComplete && jAfterPreCal.BackupStage == "complete" && jAfterPreCal.JournalState == "backup-complete",
+                    "FIX-06 journal dopo PrepareForCalibration è complete con JournalState=backup-complete");
+
+                // Inject crash right during WB20 activation (after WAL write & WB20PointMode=On, before completion)
+                mStage.OnBeforeCall = (meth, p, isW) => {
+                    if (isW && meth == "WB20P.IntervalControl" && p.ContainsKey("WB20P.Interval") && Convert.ToString(p["WB20P.Interval"]) == "10%") {
+                        throw new SocketException((int)SocketError.ConnectionReset);
+                    }
+                    return null;
+                };
+                Throws<SocketException>(() => tx.PrepareStage(true, false));
+                mStage.OnBeforeCall = null;
+                var jMidWb20 = tvStage.LoadBackup(jPath);
+                Assert(jMidWb20.IsComplete && jMidWb20.BackupStage == "complete" && jMidWb20.JournalState == "wb20-activating",
+                    "FIX-06 crash durante attivazione WB20 registra JournalState=wb20-activating preservando inventario completo");
+
+                // Now normal completion of CMS activation
+                tx.PrepareStage(false, true);
+                var jAfterCms = tvStage.LoadBackup(jPath);
+                Assert(jAfterCms.IsComplete && jAfterCms.BackupStage == "complete" && jAfterCms.JournalState == "cms-active",
+                    "FIX-06 completamento attivazione CMS registra JournalState=cms-active");
+
+                tx.Restore(tx.Original);
+                Assert(tx.LastRestoreCertified, "FIX-06 rollback dopo test journal certificato");
+                rep.Complete("OK");
+            }
+        }
+
         static void HardwareDriverTests() {
             Near(Argyll.Parse(" Result is XYZ: 1.1 2.2e+1 3.3, Yxy: ...").Y, 22);
             Near(Argyll.Detect("  3 = 'usb: Datacolor Spyder5'"), 3);
@@ -3391,6 +3482,7 @@ namespace D65Cal {
                 Fix03Bt1886Tests();
                 Fix04ArgyllTests();
                 Fix05DigestV3Tests();
+                Fix06JournalTests();
                 HardwareDriverTests();
                 SamsungReadWriteTests();
                 GuardsAndExposureTests();
