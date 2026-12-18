@@ -247,6 +247,87 @@ namespace D65Cal {
             Assert(!Science.TryDuvSign(double.PositiveInfinity, 1.0, 0.01, 0.01, out s), "FIX-01 tangente infinita gestita esplicitamente");
         }
 
+        static void Fix02MatrixInvertTests() {
+            // 1) Static initialization smoke across all Science matrices
+            Assert(Science.From709 != null && Science.From2020 != null && Science.FromP3 != null && Science.BradfordD50ToD65 != null,
+                "FIX-02 Science static init smoke");
+
+            // 2) Singular, rank-deficient (including float-rounding noise), null, non-finite -> ArgumentException
+            Throws<ArgumentException>(() => new Matrix(1, 2, 3, 1, 2, 3, 4, 5, 6).Invert());
+            Throws<ArgumentException>(() => new Matrix(1, 2, 3, 4, 5, 6, 7, 8, 9).Invert());
+            Throws<ArgumentException>(() => new Matrix(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9).Invert());
+            Throws<ArgumentException>(() => new Matrix(0, 0, 0, 0, 0, 0, 0, 0, 0).Invert());
+            Throws<ArgumentException>(() => new Matrix(double.NaN, 0, 0, 0, 1, 0, 0, 0, 1).Invert());
+            Throws<ArgumentException>(() => new Matrix(double.PositiveInfinity, 0, 0, 0, 1, 0, 0, 0, 1).Invert());
+            Throws<ArgumentException>(() => new Matrix(double.NegativeInfinity, 0, 0, 0, 1, 0, 0, 0, 1).Invert());
+
+            // 3) Truly ill-conditioned matrices (known cond_inf > 1e10) -> ArgumentException
+            // diag(1, 1, 1e-11) has exact cond_inf = 1e11 > 1e10
+            Throws<ArgumentException>(() => new Matrix(1, 0, 0, 0, 1, 0, 0, 0, 1e-11).Invert());
+            // Shear matrix [[1, 1, 0], [1, 1 + 1e-11, 0], [0, 0, 1]] has cond_inf ~ 4e11 > 1e10
+            Throws<ArgumentException>(() => new Matrix(1, 1, 0, 1, 1.0 + 1e-11, 0, 0, 0, 1).Invert());
+
+            // 4) Well/moderately conditioned matrices MUST succeed (including Hilbert 3x3 cond_inf=748 and low relDet but cond_inf=1e6)
+            var hilbert3 = new Matrix(
+                1.0, 1.0 / 2.0, 1.0 / 3.0,
+                1.0 / 2.0, 1.0 / 3.0, 1.0 / 4.0,
+                1.0 / 3.0, 1.0 / 4.0, 1.0 / 5.0);
+            var hilbert3Inv = hilbert3.Invert();
+            Assert(Matrix.IdentityResidualInf(hilbert3.Entries(), hilbert3Inv.Entries()) < 1e-12,
+                "FIX-02 Hilbert 3x3 (cond_inf=748 < 1e10) invertita accuratamente senza falso rifiuto");
+            // diag(1, 1e-6, 1e-6) has relDet=1e-12 < 1e-10 but exact cond_inf=1e6 << 1e10 -> NOT rejected on relDet alone!
+            var diagLowRelDet = new Matrix(1.0, 0, 0, 0, 1e-6, 0, 0, 0, 1e-6);
+            var diagLowRelDetInv = diagLowRelDet.Invert();
+            Assert(Matrix.IdentityResidualInf(diagLowRelDet.Entries(), diagLowRelDetInv.Entries()) < 1e-12,
+                "FIX-02 diag(1, 1e-6, 1e-6) (relDet=1e-12, cond_inf=1e6) accettata (non solo relDet)");
+
+            // 5) Scale invariance & overflow/underflow protection
+            double[] r709 = Science.R709.Entries();
+            double[] from709 = Science.From709.Entries();
+            foreach (double k in new[] { 1e150, 1e-150 }) {
+                var scaled = new Matrix(r709.Select(v => v * k).ToArray());
+                var scaledInv = scaled.Invert();
+                double[] si = scaledInv.Entries();
+                double maxRel = 0.0;
+                for (int i = 0; i < 9; i++) {
+                    double exp = from709[i] / k;
+                    double rel = Math.Abs(si[i] - exp) / Math.Max(Math.Abs(exp), 1e-300);
+                    if (rel > maxRel) maxRel = rel;
+                }
+                Assert(maxRel < 1e-12, "FIX-02 invarianza di scala R709 * " + k.ToString("E0", CultureInfo.InvariantCulture));
+            }
+            // Extreme scale overflow: true inverse exceeds double.MaxValue (~1.797e308) -> throws ArgumentException instead of Infinity
+            Throws<ArgumentException>(() => new Matrix(1e-309, 0, 0, 0, 1e-309, 0, 0, 0, 1e-309).Invert());
+            Throws<ArgumentException>(() => new Matrix(1e-308, 0, 0, 0, 1e-310, 0, 0, 0, 1e-308).Invert());
+            // Well-conditioned extreme magnitude 1e308*I succeeds cleanly (old unscaled det overflowed to Infinity!)
+            var hugeInv = new Matrix(1e308, 0, 0, 0, 1e308, 0, 0, 0, 1e308).Invert();
+            Assert(Matrix.IdentityResidualInf(new double[] { 1e308, 0, 0, 0, 1e308, 0, 0, 0, 1e308 }, hugeInv.Entries()) < 1e-12,
+                "FIX-02 1e308*I invertita senza overflow di det/cofattori");
+
+            // 6) All 9 real matrices in Science: round-trip M*M^-1 ≈ I (< 1e-12) and match W0.5 golden matrices
+            string goldenMatPath = Path.Combine(Local.Root, @"validation\baseline\golden-matrices.json");
+            Assert(File.Exists(goldenMatPath), "FIX-02 golden-matrices.json W0.5 presente");
+            var goldenList = new JavaScriptSerializer().Deserialize<List<Dictionary<string, object>>>(File.ReadAllText(goldenMatPath));
+            Assert(goldenList != null && goldenList.Count == 9, "FIX-02 9 matrici reali nel golden W0.5");
+            var invCult = CultureInfo.InvariantCulture;
+            foreach (var entry in goldenList) {
+                string mName = Convert.ToString(entry["name"]);
+                var rawM = ((System.Collections.ArrayList)entry["matrix"]).Cast<object>().Select(x => double.Parse(Convert.ToString(x), invCult)).ToArray();
+                var rawInvGolden = ((System.Collections.ArrayList)entry["inverse"]).Cast<object>().Select(x => double.Parse(Convert.ToString(x), invCult)).ToArray();
+                var m = new Matrix(rawM);
+                var mInv = m.Invert();
+                double[] invEntries = mInv.Entries();
+                double rtErr = Matrix.IdentityResidualInf(rawM, invEntries);
+                Assert(rtErr < 1e-12, "FIX-02 round-trip M*M^-1 su " + mName + " (err=" + rtErr.ToString("E2", invCult) + ")");
+                double maxGoldenDiff = 0.0;
+                for (int i = 0; i < 9; i++) {
+                    double diff = Math.Abs(invEntries[i] - rawInvGolden[i]);
+                    if (diff > maxGoldenDiff) maxGoldenDiff = diff;
+                }
+                Assert(maxGoldenDiff < 1e-14, "FIX-02 inversa " + mName + " coerente col golden W0.5 (diff=" + maxGoldenDiff.ToString("E2", invCult) + ")");
+            }
+        }
+
         static void HardwareDriverTests() {
             Near(Argyll.Parse(" Result is XYZ: 1.1 2.2e+1 3.3, Yxy: ...").Y, 22);
             Near(Argyll.Detect("  3 = 'usb: Datacolor Spyder5'"), 3);
@@ -2987,6 +3068,7 @@ namespace D65Cal {
                 Report.Archive = "verifiche";
                 ScienceTests();
                 Fix01CctDuvTests();
+                Fix02MatrixInvertTests();
                 HardwareDriverTests();
                 SamsungReadWriteTests();
                 GuardsAndExposureTests();

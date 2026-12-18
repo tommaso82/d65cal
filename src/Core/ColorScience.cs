@@ -42,11 +42,13 @@ namespace D65Cal {
     }
 
     public class Matrix {
+        public const double MaxConditionNumber = 1e10;
+        public const double MaxInverseResidual = 1e-6;
         readonly double[] a;
 
         public Matrix(params double[] values) {
             if (values == null || values.Length != 9) throw new ArgumentException("Matrice 3x3 attesa");
-            a = values;
+            a = (double[])values.Clone();
         }
 
         public V Apply(V v) {
@@ -57,19 +59,105 @@ namespace D65Cal {
             );
         }
 
+        static bool IsFinite(double v) {
+            return !double.IsNaN(v) && !double.IsInfinity(v);
+        }
+
+        static double NormInf(double[] m) {
+            double maxRow = 0.0;
+            for (int r = 0; r < 3; r++) {
+                double sum = Math.Abs(m[r * 3]) + Math.Abs(m[r * 3 + 1]) + Math.Abs(m[r * 3 + 2]);
+                if (sum > maxRow) maxRow = sum;
+            }
+            return maxRow;
+        }
+
+        internal double[] Entries() {
+            return (double[])a.Clone();
+        }
+
+        internal static double IdentityResidualInf(double[] m, double[] inv) {
+            double maxErr = 0.0;
+            for (int r = 0; r < 3; r++) {
+                for (int c = 0; c < 3; c++) {
+                    double sum = m[r * 3] * inv[c] + m[r * 3 + 1] * inv[3 + c] + m[r * 3 + 2] * inv[6 + c];
+                    double err = Math.Abs(sum - (r == c ? 1.0 : 0.0));
+                    if (!IsFinite(err)) return double.PositiveInfinity;
+                    if (err > maxErr) maxErr = err;
+                }
+            }
+            return maxErr;
+        }
+
         public Matrix Invert() {
+            double scale = 0.0;
+            for (int i = 0; i < 9; i++) {
+                if (!IsFinite(a[i])) throw new ArgumentException("Matrice con elementi non finiti.");
+                double abs = Math.Abs(a[i]);
+                if (abs > scale) scale = abs;
+            }
+            if (scale <= 0.0) throw new ArgumentException("Matrice nulla, non invertibile.");
+
+            // Scale-normalize into [-1, 1] before cofactors/determinant to guarantee scale invariance
+            // and prevent overflow/underflow on well-conditioned matrices of extreme magnitude.
+            var s = new double[9];
+            for (int i = 0; i < 9; i++) s[i] = a[i] / scale;
+
             var x = new double[9];
             for (int i = 0; i < 3; i++) {
                 for (int j = 0; j < 3; j++) {
                     int p = (i + 1) % 3;
                     int q = (i + 2) % 3;
                     int r = 3 * ((j + 1) % 3);
-                    int s = 3 * ((j + 2) % 3);
-                    x[i * 3 + j] = a[r + p] * a[s + q] - a[r + q] * a[s + p];
+                    int t = 3 * ((j + 2) % 3);
+                    x[i * 3 + j] = s[r + p] * s[t + q] - s[r + q] * s[t + p];
                 }
             }
-            double det = a[0] * x[0] + a[1] * x[3] + a[2] * x[6];
-            return new Matrix(x.Select(v => v / det).ToArray());
+            double detS = s[0] * x[0] + s[1] * x[3] + s[2] * x[6];
+            if (!IsFinite(detS) || detS == 0.0) {
+                throw new ArgumentException("Matrice singolare, determinante nullo.");
+            }
+
+            var invS = new double[9];
+            for (int i = 0; i < 9; i++) {
+                invS[i] = x[i] / detS;
+                if (!IsFinite(invS[i])) {
+                    throw new ArgumentException("Matrice singolare o numericamente instabile (inversa non finita).");
+                }
+            }
+
+            double condInf = NormInf(s) * NormInf(invS);
+            if (!IsFinite(condInf) || condInf > MaxConditionNumber) {
+                throw new ArgumentException("Matrice numericamente instabile (cond_inf = " +
+                    condInf.ToString("R", CultureInfo.InvariantCulture) + ", relDet = " +
+                    Math.Abs(detS).ToString("R", CultureInfo.InvariantCulture) + ").");
+            }
+
+            double residual = IdentityResidualInf(s, invS);
+            if (!IsFinite(residual) || residual > MaxInverseResidual) {
+                throw new ArgumentException("Inversa non accurata (||M*M^-1 - I||_inf = " +
+                    residual.ToString("R", CultureInfo.InvariantCulture) + ").");
+            }
+
+            var inv = new double[9];
+            double invScale = 0.0;
+            for (int i = 0; i < 9; i++) {
+                inv[i] = invS[i] / scale;
+                if (!IsFinite(inv[i])) {
+                    throw new ArgumentException("Overflow durante il calcolo dell'inversa (scala " +
+                        scale.ToString("R", CultureInfo.InvariantCulture) + ").");
+                }
+                if (Math.Abs(invS[i]) >= 1e-12 && inv[i] == 0.0) {
+                    throw new ArgumentException("Underflow durante il calcolo dell'inversa (scala " +
+                        scale.ToString("R", CultureInfo.InvariantCulture) + ").");
+                }
+                double abs = Math.Abs(inv[i]);
+                if (abs > invScale) invScale = abs;
+            }
+            if (invScale <= 0.0) {
+                throw new ArgumentException("Underflow completo dell'inversa.");
+            }
+            return new Matrix(inv);
         }
     }
 
