@@ -40,7 +40,7 @@ namespace D65Cal {
         public Action OnSignalAudit;
         public Action OnTestChroma444;
         public Action OnTestClipping;
-        public Action<string, int> OnDdcTvWrite;
+        public Action<string, string, int, int> OnDdcTvWrite;
         public Action<int, int> OnDdcSimWrite;
         public Func<int[]> GetSimValues;
         public Func<SamsungClient> GetTvClient;
@@ -49,7 +49,7 @@ namespace D65Cal {
         public RadioButton RbSim, RbHw, RbPattern;
         public ComboBox CbMeter, CbCcss, CbSignal, CbDisplay, CbRange, CbGamma, CbHdrDiffuse, CbStrategy;
         public ComboBox CbDdcWb20Interval, CbDdcCmsAxis;
-        public CheckBox ChkPersistent, ChkConstApl, ChkRelativeSdr, ChkRetryInstable, ChkTempLinearLut;
+        public CheckBox ChkPersistent, ChkConstApl, ChkRelativeSdr, ChkManualBlack, ChkRetryInstable, ChkTempLinearLut;
         public TextBlock TxtOem, TxtCcssStatus, TxtTvStatus, TxtTvSafety, TxtDdcMode, TxtSdrAnchor;
         public TextBox TbTvIp, TbArea, TbDelay, TbRepeat, TbDarkRepeat, TbDarkThreshold, TbPatchTimeout, TbWhite, TbBlack, TbCustomGamma, TbMaster, TbCll, TbFall, TbHdrKnee;
         public TextBox TbFloor, TbCeiling, TbBg, TbApl, TbLimit, TbInput, TbMode, TbNotes;
@@ -354,13 +354,17 @@ namespace D65Cal {
         }
 
         public void RebuildDdcControls() {
+            if (!panels[3].IsEnabled) return;
             SpDdcBody.Children.Clear();
             var tv = GetTvClient != null ? GetTvClient() : null;
             bool real = tv != null && tv.IsPaired && tv.WriteUnlocked && cfg.Hardware;
             TxtDdcMode.Text = real ? "DDC Attivo: Samsung Q90T (" + tv.Ip + ")" : "DDC Attivo: Simulatore VirtualTv";
             var simVals = GetSimValues != null ? GetSimValues() : new int[26];
             var tvVals = (tv != null && tv.LastSnapshot != null) ? tv.LastSnapshot.Values : new Dictionary<string, string>();
-            Func<string, int, int> tvInt = (k, def) => { string s; int v; return tvVals.TryGetValue(k, out s) && int.TryParse(s, out v) ? v : def; };
+            if (real && (tv.LastSnapshot == null || !tv.LastSnapshot.ContextVerified)) {
+                SpDdcBody.Children.Add(Sec("Rileggere il TV prima di regolare i controlli."));
+                return;
+            }
 
             Action<string, int, int, int, Action<int>> addRow = (name, cur, min, max, onSet) => {
                 var g = new Grid { Margin = new Thickness(0, 2, 0, 4) };
@@ -372,15 +376,12 @@ namespace D65Cal {
                 lbl.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
                 var val = new TextBlock { Text = cur.ToString(CultureInfo.InvariantCulture), FontFamily = StudioTheme.MonoFontFamily, FontWeight = FontWeights.Bold, FontSize = 12, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
                 var btns = new StackPanel { Orientation = Orientation.Horizontal };
-                int stateVal = cur;
                 foreach (int d in new[] { -3, -1, 1, 3 }) {
                     int delta = d;
-                    var b = new Button { Content = delta > 0 ? "+" + delta : delta.ToString(CultureInfo.InvariantCulture), Padding = new Thickness(5, 2, 5, 2), FontSize = 11, Margin = new Thickness(1, 0, 1, 0) };
+                    var b = new Button { Content = delta > 0 ? "+" + delta : delta.ToString(CultureInfo.InvariantCulture), Padding = new Thickness(5, 2, 5, 2), Margin = new Thickness(1, 0, 1, 0) };
                     b.Click += (s, e) => {
-                        int nxt = Math.Max(min, Math.Min(max, stateVal + delta));
-                        if (nxt == stateVal) return;
-                        try { onSet(nxt); stateVal = nxt; val.Text = nxt.ToString(CultureInfo.InvariantCulture); }
-                        catch (Exception ex) { MessageBox.Show(ex.GetBaseException().Message, "DDC"); }
+                        int nxt = Math.Max(min, Math.Min(max, cur + delta));
+                        if (nxt != cur) onSet(nxt);
                     };
                     btns.Children.Add(b);
                 }
@@ -389,12 +390,20 @@ namespace D65Cal {
                 SpDdcBody.Children.Add(g);
             };
 
+            Action<string, string> addTv = (label, key) => {
+                string raw;
+                int current;
+                var spec = SamsungProtocol.FindSpec(key);
+                if (tvVals.TryGetValue(key, out raw) && int.TryParse(raw, out current) && current >= spec.Min && current <= spec.Max)
+                    addRow(label, current, spec.Min, spec.Max, v => OnDdcTvWrite(null, key, v, current));
+                else SpDdcBody.Children.Add(Sec(label + " · non disponibile"));
+            };
             SpDdcBody.Children.Add(Sec("Luminanza & EOTF"));
             if (real) {
-                addRow("Backlight", tvInt("backlight", 25), 0, 50, v => OnDdcTvWrite("backlight", v));
-                addRow("Shadow Detail", tvInt("brightness", 0), -5, 5, v => OnDdcTvWrite("brightness", v));
+                addTv("Backlight", "backlight");
+                addTv("Shadow Detail", "brightness");
                 string gk = cfg.Hdr ? "gamma.ST2084" : "gamma.BT1886";
-                addRow(cfg.Hdr ? "ST.2084" : "BT.1886", tvInt(gk, 0), -3, 3, v => OnDdcTvWrite(gk, v));
+                addTv(cfg.Hdr ? "ST.2084" : "BT.1886", gk);
             } else {
                 addRow("EOTF / Gamma", simVals[6], -3, 3, v => OnDdcSimWrite(6, v));
                 addRow("Shadow Detail", simVals[7], -5, 5, v => OnDdcSimWrite(7, v));
@@ -404,24 +413,40 @@ namespace D65Cal {
             string[] wb2 = { "R-Gain", "G-Gain", "B-Gain", "R-Offset", "G-Offset", "B-Offset" };
             for (int i = 0; i < 6; i++) {
                 int idx = i; string k = wb2[i];
-                if (real) addRow(k, tvInt(k, 0), -50, 50, v => OnDdcTvWrite(k, v));
+                if (real) addTv(k, k);
                 else addRow(k, simVals[idx], -12, 12, v => OnDdcSimWrite(idx, v));
             }
 
             SpDdcBody.Children.Add(Sec("CMS · 6 Assi"));
-            if (CbDdcCmsAxis == null) {
-                CbDdcCmsAxis = new ComboBox();
-                foreach (string ax in new[] { "Red", "Green", "Blue", "Cyan", "Magenta", "Yellow" }) CbDdcCmsAxis.Items.Add(ax);
-                CbDdcCmsAxis.SelectedIndex = 0;
-                CbDdcCmsAxis.SelectionChanged += (s, e) => RebuildDdcControls();
+            string mode, axis;
+            if (real && (!tvVals.TryGetValue("colorSpace", out mode) || !string.Equals(mode, "Custom", StringComparison.OrdinalIgnoreCase))) {
+                SpDdcBody.Children.Add(Sec("CMS inattivo. Selezionare Custom sul TV e rileggere."));
+                return;
             }
-            if (CbDdcCmsAxis.Parent != null) ((Panel)CbDdcCmsAxis.Parent).Children.Remove(CbDdcCmsAxis);
-            SpDdcBody.Children.Add(CbDdcCmsAxis);
-            int axIdx = Math.Max(0, CbDdcCmsAxis.SelectedIndex);
+            int selected = CbDdcCmsAxis != null ? CbDdcCmsAxis.SelectedIndex : 0;
+            var axes = SamsungProtocol.FindSpec("colorSpace.Color").AllowedValues;
+            if (real) selected = tvVals.TryGetValue("colorSpace.Color", out axis) ?
+                Array.FindIndex(axes, a => string.Equals(a, axis, StringComparison.OrdinalIgnoreCase)) : -1;
+            var combo = CbDdcCmsAxis = new ComboBox { ItemsSource = axes, SelectedIndex = selected };
+            combo.SelectionChanged += (s, e) => {
+                if (combo.SelectedIndex < 0) return;
+                if (real) OnDdcTvWrite((string)combo.SelectedItem, null, 0, 0);
+                else RebuildDdcControls();
+            };
+            SpDdcBody.Children.Add(combo);
+            if (selected < 0) return;
+            string selectedAxis = axes[selected];
+            int[] rgb = null;
+            if (real && (!tv.LastSnapshot.CmsGrid.TryGetValue(selectedAxis, out rgb) || rgb == null ||
+                rgb.Length != 3 || rgb.Any(v => v < 0 || v > 100))) {
+                SpDdcBody.Children.Add(Sec("RGB non disponibili. Rileggere il TV."));
+                return;
+            }
             string[] cmsCh = { "Red", "Green", "Blue" };
             for (int c = 0; c < 3; c++) {
-                int ch = c; int sIdx = 8 + axIdx * 3 + ch;
-                if (real) addRow("CMS " + cmsCh[ch], tvInt("colorSpace." + cmsCh[ch], 50), 0, 100, v => OnDdcTvWrite("colorSpace." + cmsCh[ch], v));
+                int ch = c; int sIdx = 8 + selected * 3 + ch;
+                if (real) addRow("CMS " + cmsCh[ch], rgb[ch], 0, 100,
+                    v => OnDdcTvWrite(selectedAxis, "colorSpace." + cmsCh[ch], v, rgb[ch]));
                 else addRow("CMS " + cmsCh[ch], simVals[sIdx], -12, 12, v => OnDdcSimWrite(sIdx, v));
             }
         }
@@ -477,13 +502,19 @@ namespace D65Cal {
             var g1 = TwoCol();
             TbWhite = AddNum(g1, 0, 0, "Bianco SDR (nit)", "100");
             TbBlack = AddNum(g1, 0, 1, "Nero BT.1886", "0.01");
-            TbBlack.ToolTip = "Usato per il black-level lift in modalità BT.1886; in gamma potenza puro vale Y = W · V^γ.";
+            TbBlack.ToolTip = "Riferimento in Absolute Y e con nero manuale. In gamma potenza pura vale Y = W · V^γ.";
             sp.Children.Add(g1);
 
             ChkRelativeSdr = new CheckBox { Content = "SDR Relative Y (ancora W/B reali)", IsChecked = true, Margin = new Thickness(0, 2, 0, 3), ToolTip = "Scala BT.1886 e ΔE2000 al bianco 100% e nero 0% misurati sul TV (come HCFR). In HDR10 il PQ è sempre Absolute Y." };
             ChkRelativeSdr.Checked += (s, e) => { if (!suppressingEvents) { cfg.RelativeSdr = true; UpdateAnchorLabel(); if (OnSetupChanged != null) OnSetupChanged(); } };
             ChkRelativeSdr.Unchecked += (s, e) => { if (!suppressingEvents) { cfg.RelativeSdr = false; UpdateAnchorLabel(); if (OnSetupChanged != null) OnSetupChanged(); } };
             sp.Children.Add(ChkRelativeSdr);
+            ChkManualBlack = new CheckBox {
+                Content = "Nero manuale in Relative Y (0 ammesso)",
+                ToolTip = "Disattivato: BT.1886 usa il nero misurato anche sotto soglia. Attivato: usa il campo Nero BT.1886. Confermare con Applica.",
+                Margin = new Thickness(0, 0, 0, 5)
+            };
+            sp.Children.Add(ChkManualBlack);
 
             TxtSdrAnchor = new TextBlock { Text = "Ancoraggio W/B: automatico alla prima serie", FontSize = 10.8, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 4) };
             TxtSdrAnchor.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
@@ -573,7 +604,11 @@ namespace D65Cal {
             return sp;
         }
 
-        public void SetSessionLocked(bool locked) {
+        public void SetSessionLocked(bool locked, bool allowDdc = false) {
+            for (int i = 0; i < panels.Length; i++)
+                panels[i].IsEnabled = !locked || (i == 3 && allowDdc);
+            SpDdcBody.IsEnabled = !locked || allowDdc;
+            if (ActiveTab == DrawerTab.Ddc && panels[3].IsEnabled) RebuildDdcControls();
             bool en = !locked;
             if (CbGamma != null) CbGamma.IsEnabled = en;
             if (SpCustomGamma != null) SpCustomGamma.IsEnabled = en;
@@ -694,6 +729,7 @@ namespace D65Cal {
                 TbWhite.Text = cfg.White.ToString(CultureInfo.InvariantCulture);
                 TbBlack.Text = cfg.Black.ToString(CultureInfo.InvariantCulture);
                 ChkRelativeSdr.IsChecked = cfg.RelativeSdr;
+                ChkManualBlack.IsChecked = cfg.OverrideSdrBlack;
                 CbHdrDiffuse.SelectedIndex = Math.Abs(cfg.HdrDiffuseWhite - 203.0) < 1.0 ? 1 : 0;
                 UpdateAnchorLabel();
                 TbMaster.Text = cfg.Master.ToString(CultureInfo.InvariantCulture);
@@ -727,19 +763,27 @@ namespace D65Cal {
 
         public void UpdateAnchorLabel() {
             if (TxtSdrAnchor == null) return;
+            ChkManualBlack.IsEnabled = !cfg.Hdr && cfg.RelativeSdr;
             if (cfg.Hdr) {
                 TxtSdrAnchor.Text = "HDR10 attivo · PQ ST.2084 sempre in Absolute Y.";
             } else if (!cfg.RelativeSdr) {
                 TxtSdrAnchor.Text = "Modalità Absolute Y · usa Bianco/Nero fissi sopra.";
             } else if (cfg.HasSdrAnchor) {
                 TxtSdrAnchor.Text = string.Format(CultureInfo.InvariantCulture,
-                    "Ancorato (Rel Y): W = {0:F2} nit · B = {1:F4} nit", cfg.EffectiveWhite, cfg.EffectiveBlack);
+                    "Ancorato (Rel Y): W = {0:F2} nit · B = {1:F4} nit", cfg.EffectiveWhite, cfg.EffectiveBlack) + " · " + cfg.BlackReferenceLabel;
             } else {
-                TxtSdrAnchor.Text = "Rel Y attivo · ancora W/B alla prima serie o premi Misura W/B.";
+                TxtSdrAnchor.Text = cfg.OverrideSdrBlack ? "Rel Y · bianco da misurare, nero impostato dall’utente." :
+                    "Rel Y · nero misurato, anche sotto soglia (indicativo).";
             }
         }
 
         void ApplyNumericFields() {
+            double black;
+            if (!double.TryParse((TbBlack.Text ?? "").Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out black) ||
+                double.IsNaN(black) || black < 0 || black > 5) {
+                MessageBox.Show("Il nero BT.1886 deve essere compreso tra 0 e 5 nit.", "Nero manuale");
+                return;
+            }
             cfg.Area = PI(TbArea.Text, cfg.Area, 1, 100);
             cfg.Background = PD(TbBg.Text, cfg.Background, 0, 100);
             cfg.Apl = PD(TbApl.Text, cfg.Apl, 1, 99);
@@ -747,10 +791,13 @@ namespace D65Cal {
             double prevGamma = cfg.EffectiveGamma;
             cfg.Gamma = ReadGammaFromUi();
             cfg.White = PD(TbWhite.Text, cfg.White, 40, 1000);
-            cfg.Black = PD(TbBlack.Text, cfg.Black, 0, 5);
+            double previousBlack = cfg.Black;
+            cfg.Black = black;
+            bool manual = ChkManualBlack.IsChecked == true;
+            if (manual != cfg.OverrideSdrBlack || (manual && cfg.Black != previousBlack)) cfg.ClearSdrAnchor();
+            cfg.OverrideSdrBlack = manual;
             cfg.RelativeSdr = ChkRelativeSdr.IsChecked == true;
             cfg.HdrDiffuseWhite = CbHdrDiffuse.SelectedIndex == 1 ? 203.0 : 100.0;
-            UpdateAnchorLabel();
             cfg.Master = PI(TbMaster.Text, cfg.Master, 100, 10000);
             cfg.CLL = PI(TbCll.Text, cfg.CLL, 1, 10000);
             cfg.Fall = PI(TbFall.Text, cfg.Fall, 1, cfg.CLL);
@@ -760,6 +807,7 @@ namespace D65Cal {
             cfg.DarkRepeat = PI(TbDarkRepeat.Text, cfg.DarkRepeat, 1, 15);
             cfg.DarkThreshold = PD(TbDarkThreshold.Text, cfg.DarkThreshold, 0, 20);
             cfg.Floor = PD(TbFloor.Text, cfg.Floor, 0.001, 20);
+            UpdateAnchorLabel();
             cfg.Ceiling = PD(TbCeiling.Text, cfg.Ceiling, 10, 10000);
             cfg.Limit = PI(TbLimit.Text, cfg.Limit, 20, 600);
             cfg.PatchTimeoutSec = PI(TbPatchTimeout.Text, cfg.PatchTimeoutSec, 15, 600);

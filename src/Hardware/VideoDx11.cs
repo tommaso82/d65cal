@@ -527,6 +527,32 @@ namespace D65Cal {
         }
     }
 
+    // Monotonic time, in milliseconds. Neither a repaint nor a successful probe read
+    // renews the HDR exposure limit. Require a real full-screen black dwell first.
+    internal sealed class ExposureBudget {
+        internal const int MaximumHotMs = 45000;
+        internal const int BlackDwellMs = 1000;
+        long hotSince = -1, blackSince = -1;
+        internal long Due { get; private set; }
+
+        internal int Arm(long now, bool hot, bool fullBlack, int timeout) {
+            if (blackSince >= 0 && now - blackSince >= BlackDwellMs) hotSince = -1;
+            if (!fullBlack) blackSince = -1;
+            else if (blackSince < 0) blackSince = now;
+            if (hot && hotSince < 0) hotSince = now;
+            Due = now + timeout;
+            if (hot) Due = Math.Min(Due, hotSince + MaximumHotMs);
+            return (int)Math.Max(0, Due - now);
+        }
+
+        internal static int TimeoutMs(Setup cfg, Patch p) {
+            if (!p.Hot(cfg)) return Math.Max(120000, (Math.Max(30, cfg.PatchTimeoutSec) + 30) * 1000);
+            // Allow 12 s per requested integration, plus the display delay and 4 s of overhead.
+            long budget = Math.Max(0, cfg.Delay) + 4000L + 12000L * cfg.RepeatsFor(p.Target.Y);
+            return (int)Math.Min(MaximumHotMs, budget);
+        }
+    }
+
     public sealed class PatternWindow : Form {
         const int WM_DPICHANGED = 0x02E0;
         readonly Setup c;
@@ -537,6 +563,10 @@ namespace D65Cal {
         bool finished;
         bool cursorHidden;
         bool suspendedForDialog;
+        readonly ExposureBudget exposure = new ExposureBudget();
+        readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+        Patch displayed;
+        public Action OnExpired;
 
         public bool Expired { get; private set; }
         public string Info { get { return dx != null ? dx.Info : ""; } }
@@ -556,7 +586,10 @@ namespace D65Cal {
             KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Abort(); };
             MouseDown += (s, e) => Abort();
             FormClosing += (s, e) => { if (!finished) { e.Cancel = true; Abort(); } };
-            watchdog.Tick += (s, e) => { Expired = true; Abort(); };
+            watchdog.Tick += (s, e) => {
+                if (!watchdog.Enabled || finished) return;
+                Schedule((int)(exposure.Due - clock.ElapsedMilliseconds));
+            };
         }
 
         protected override void WndProc(ref Message m) {
@@ -591,6 +624,11 @@ namespace D65Cal {
 
         public void ResumeAfterDialog() {
             if (!suspendedForDialog || finished || IsDisposed) return;
+            if (stop.IsCancellationRequested) return;
+            if (exposure.Due > 0) {
+                Schedule((int)(exposure.Due - clock.ElapsedMilliseconds));
+                if (Expired) return;
+            }
             suspendedForDialog = false;
             Bounds = targetScreen.Bounds;
             Show();
@@ -600,14 +638,46 @@ namespace D65Cal {
             if (!cursorHidden) { Cursor.Hide(); cursorHidden = true; }
         }
 
-        public void PaintPatch(Patch p) {
-            stop.Token.ThrowIfCancellationRequested();
-            if (suspendedForDialog) ResumeAfterDialog();
+        void Schedule(int remaining) {
             watchdog.Stop();
-            dx.Draw(p);
-            int darkWatchMs = Math.Max(120000, (Math.Max(30, c.PatchTimeoutSec) + 30) * 1000);
-            watchdog.Interval = p.Hot(c) ? 8000 : darkWatchMs;
+            if (remaining <= 0) {
+                if (Expired) return;
+                Expired = true;
+                Abort();
+                if (OnExpired != null) OnExpired();
+                return;
+            }
+            watchdog.Interval = remaining;
             watchdog.Start();
+        }
+
+        void CheckDeadline() {
+            stop.Token.ThrowIfCancellationRequested();
+            if (watchdog.Enabled && clock.ElapsedMilliseconds >= exposure.Due) {
+                Schedule(0);
+                stop.Token.ThrowIfCancellationRequested();
+            }
+        }
+
+        public void RearmAfterRead() {
+            CheckDeadline();
+            if (displayed == null || suspendedForDialog) return;
+            ArmPatch(displayed);
+        }
+
+        void ArmPatch(Patch p) {
+            bool black = p.Area >= 100 && p.Codes.Max <= c.Code(0);
+            Schedule(exposure.Arm(clock.ElapsedMilliseconds, p.Hot(c), black, ExposureBudget.TimeoutMs(c, p)));
+            stop.Token.ThrowIfCancellationRequested();
+        }
+
+        public void PaintPatch(Patch p) {
+            CheckDeadline();
+            if (suspendedForDialog) ResumeAfterDialog();
+            stop.Token.ThrowIfCancellationRequested();
+            dx.Draw(p);
+            displayed = p;
+            ArmPatch(p);
         }
 
         public void PaintChroma444Test() {
@@ -615,8 +685,8 @@ namespace D65Cal {
             if (suspendedForDialog) ResumeAfterDialog();
             watchdog.Stop();
             dx.DrawChroma444Test();
-            watchdog.Interval = 300000;
-            watchdog.Start();
+            displayed = null;
+            Schedule(exposure.Arm(clock.ElapsedMilliseconds, c.Hdr, false, 300000));
         }
 
         public void PaintClippingTest() {
@@ -624,15 +694,15 @@ namespace D65Cal {
             if (suspendedForDialog) ResumeAfterDialog();
             watchdog.Stop();
             dx.DrawClippingTest();
-            watchdog.Interval = 300000;
-            watchdog.Start();
+            displayed = null;
+            Schedule(exposure.Arm(clock.ElapsedMilliseconds, c.Hdr, false, 300000));
         }
 
         public void Abort() {
-            try { stop.Cancel(); } catch (ObjectDisposedException) { }
             watchdog.Stop();
             TopMost = false;
             Hide();
+            try { stop.Cancel(); } catch (ObjectDisposedException) { }
             if (cursorHidden) { Cursor.Show(); cursorHidden = false; }
         }
 

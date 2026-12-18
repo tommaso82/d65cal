@@ -106,8 +106,8 @@ namespace D65Cal {
             // Real hardware: delegate to RestoreState which uses an independent proportional timeout token,
             // read-before-retry on transient network errors, and integral before/after certification!
             tv.RestoreState(values, log);
-            last = (int[])tv.Snapshot().Clone();
             var real = tv as SamsungTvControls;
+            last = (int[])(real == null ? tv.Snapshot() : real.RestoredSnapshot).Clone();
             var cert = real != null ? real.LastRestoreVerification : null;
             LastRestoreLevel = cert != null ? cert.Level : RestoreCertificationLevel.FullCertified;
             LastRestoreCertified = LastRestoreLevel != RestoreCertificationLevel.NotCertified;

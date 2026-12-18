@@ -168,6 +168,7 @@ namespace D65Cal {
         string pin;
         string grant;
         int serial;
+        readonly object transportLock = new object();
 
         static readonly HashSet<string> GridInspectionWhitelist = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
             "WB20PointMode", "WB20P.Interval", "colorSpace", "colorSpace.Color"
@@ -413,6 +414,13 @@ namespace D65Cal {
         }
 
         Fields SendPacket(string method, Fields payload, CancellationToken cancel, Func<string, bool> confirmCert) {
+            lock (transportLock) {
+                cancel.ThrowIfCancellationRequested();
+                return SendPacketCore(method, payload, cancel, confirmCert);
+            }
+        }
+
+        Fields SendPacketCore(string method, Fields payload, CancellationToken cancel, Func<string, bool> confirmCert) {
             if (customTransport != null) {
                 return customTransport(method, payload);
             }
@@ -477,7 +485,7 @@ namespace D65Cal {
         // Direct TLS pairing flow identical to 0.1.3: verifies certificate SHA-256 right inside the
         // createAccessToken HTTPS 1516 handshake (no fragile separate pre-probe request).
         public void Pair(Func<string, bool> confirmCert, CancellationToken cancel) {
-            int id = ++serial;
+            int id = Interlocked.Increment(ref serial);
             var packet = SamsungProtocol.ReadPacket("createAccessToken", id, null);
             var r = SendPacket("createAccessToken", packet, cancel, confirmCert);
             object v;
@@ -488,7 +496,7 @@ namespace D65Cal {
         }
 
         public Fields ReadMethod(string method, CancellationToken cancel) {
-            int id = ++serial;
+            int id = Interlocked.Increment(ref serial);
             var packet = SamsungProtocol.ReadPacket(method, id, grant);
             return SendPacket(method, packet, cancel, null);
         }
@@ -631,6 +639,7 @@ namespace D65Cal {
             for (int attempt = 1; attempt <= maxAttempts; attempt++) {
                 cancel.ThrowIfCancellationRequested();
                 try {
+                    RequireActiveGrid(key, cancel);
                     string live = ReadSingleValue(key, cancel);
                     if (IsEq(live, expectedStr)) {
                         return live;
@@ -652,8 +661,57 @@ namespace D65Cal {
             throw new IOException("Impossibile completare il ripristino su " + key);
         }
 
+        void CheckDdcAxis(string axis, CancellationToken token) {
+            RequireActiveGrid("colorSpace.Color", token);
+            if (!IsEq(ReadSingleValue("colorSpace.Color", token), axis))
+                throw new IOException("Asse CMS cambiato. Rileggere i controlli TV.");
+        }
+
+        // Axis changes never implicitly enable Custom or write RGB values.
+        internal void Ddc(string context, string axis, string key, int value, int expected, CancellationToken token) {
+            var snap = LastSnapshot;
+            if (!WriteUnlocked || snap == null || !snap.ContextVerified || string.IsNullOrEmpty(context) ||
+                !IsEq(snap.Context, context) || !IsEq(ReadActiveContext(token), context))
+                throw new IOException("DDC bloccato. Verificare sblocco e contesto TV.");
+            if (axis == null) {
+                if (key == null || key.StartsWith("colorSpace") || key.StartsWith("WB20"))
+                    throw new InvalidOperationException("Controllo DDC non ammesso.");
+                WriteVerified(key, value, context, token, null, expected);
+                return;
+            }
+            if (!SamsungProtocol.FindSpec("colorSpace.Color").AllowedValues.Contains(axis))
+                throw new ArgumentException("Asse CMS sconosciuto.");
+            string[] keys = { "colorSpace.Red", "colorSpace.Green", "colorSpace.Blue" };
+            try {
+                if (key == null) {
+                    SelectGridCursor("colorSpace.Color", axis, context, token);
+                } else {
+                    if (!keys.Contains(key)) throw new ArgumentException("Canale CMS sconosciuto.");
+                    CheckDdcAxis(axis, token);
+                    WriteVerified(key, value, context, token, axis, expected);
+                }
+                CheckDdcAxis(axis, token);
+                var rgb = new int[3];
+                for (int i = 0; i < 3; i++) {
+                    if (!int.TryParse(ReadSingleValue(keys[i], token), out rgb[i]) || rgb[i] < 0 || rgb[i] > 100)
+                        throw new IOException("Lettura CMS assente o fuori scala. Rileggere il TV.");
+                }
+                CheckDdcAxis(axis, token);
+                if (!IsEq(ReadActiveContext(token), context)) throw new IOException("Contesto TV cambiato.");
+                snap.Values["colorSpace.Color"] = axis;
+                snap.CmsGrid[axis] = rgb;
+                for (int i = 0; i < 3; i++) snap.Values[keys[i]] = rgb[i].ToString(CultureInfo.InvariantCulture);
+            } catch {
+                snap.Values.Remove("colorSpace.Color");
+                foreach (var k in keys) snap.Values.Remove(k);
+                snap.CmsGrid.Remove(axis);
+                throw;
+            }
+        }
+
         // Write a single verified control with context check and readback confirmation!
-        public Dictionary<string, object> WriteVerified(string key, object newValue, string expectedContext, CancellationToken cancel) {
+        public Dictionary<string, object> WriteVerified(string key, object newValue, string expectedContext, CancellationToken cancel,
+            string expectedAxis = null, int? expectedBefore = null) {
             if (!CanWriteKey(key)) {
                 throw new InvalidOperationException(gridInspectionDepth > 0
                     ? ("Ispezione griglie: scrittura bloccata sul controllo immagine '" + key + "' (consentiti solo i 4 selettori/toggle WB20 e CMS).")
@@ -670,9 +728,12 @@ namespace D65Cal {
                 }
             }
 
+            RequireActiveGrid(spec.Key, cancel);
             string before = null;
             try { before = ReadSingleValue(spec.Key, cancel); } catch (UnsupportedRead) { }
 
+            if (expectedBefore.HasValue && !IsEq(before, expectedBefore.Value.ToString(CultureInfo.InvariantCulture)))
+                throw new IOException("Valore TV cambiato (" + key + "). Rileggere il TV prima di riprovare.");
             var paramDict = new Fields();
             if (spec.Method == "WB2PointControl") {
                 // Read all 6 channels first so partial updates preserve sibling WB2 channels if firmware expects full object
@@ -683,13 +744,19 @@ namespace D65Cal {
                         paramDict[kv.Key] = iv;
                     }
                 }
+                if (paramDict.Count != 6) throw new IOException("WB2 incompleto. Scrittura annullata.");
+                if (expectedBefore.HasValue && (int)paramDict[spec.Key] != expectedBefore.Value)
+                    throw new IOException("Valore WB2 cambiato. Rileggere il TV.");
                 paramDict[spec.Key] = Convert.ToInt32(newValue, CultureInfo.InvariantCulture);
             } else {
                 paramDict[spec.Key] = newValue;
             }
 
-            int id = ++serial;
+            int id = Interlocked.Increment(ref serial);
             var packet = SamsungProtocol.WritePacket(spec.Method, id, grant, paramDict);
+            if (expectedBefore.HasValue && !IsEq(ReadActiveContext(cancel), expectedContext))
+                throw new IOException("Contesto TV cambiato prima della scrittura DDC.");
+            if (expectedAxis != null) CheckDdcAxis(expectedAxis, cancel);
             SendPacket(spec.Method, packet, cancel, null);
 
             // Mandatory readback verification
@@ -911,6 +978,9 @@ namespace D65Cal {
                     string b = ExtractValue(ask("colorSpace.BlueControl"), "colorSpace.Blue");
                     string recheck = ExtractValue(ask("colorSpace.ColorControl"), "colorSpace.Color");
                     if (IsEq(axis, recheck)) {
+                        int rv, gv, bv;
+                        if (int.TryParse(r, out rv) && int.TryParse(g, out gv) && int.TryParse(b, out bv) &&
+                            new[] { rv, gv, bv }.All(v => v >= 0 && v <= 100)) snap.CmsGrid[axis] = new[] { rv, gv, bv };
                         if (r != null) snap.Values["colorSpace.Red"] = r;
                         if (g != null) snap.Values["colorSpace.Green"] = g;
                         if (b != null) snap.Values["colorSpace.Blue"] = b;
@@ -1001,6 +1071,13 @@ namespace D65Cal {
         // Moves ONLY a navigation selector (WB20P.Interval or colorSpace.Color) to read all grid points
         // without touching any calibration slider value. Strictly forbidden outside WriteUnlocked or an active
         // scoped grid-inspection pass, and always requires an explicit non-empty TV context check + readback verification.
+        void RequireActiveGrid(string key, CancellationToken cancel) {
+            if (key == "colorSpace.Color" && !IsEq(ReadSingleValue("colorSpace", cancel), "Custom"))
+                throw new IOException("Selettore CMS bloccato. Spazio colore Custom non attivo.");
+            if (key == "WB20P.Interval" && !IsEq(ReadSingleValue("WB20PointMode", cancel), "On"))
+                throw new IOException("Selettore WB20 bloccato. Modalità 20 punti non attiva.");
+        }
+
         public void SelectGridCursor(string selectorKey, string targetValue, string expectedContext, CancellationToken cancel) {
             if (!CanWriteKey(selectorKey)) {
                 throw new InvalidOperationException("Modalità sola lettura (0 scritture): impossibile spostare il selettore " + selectorKey + ".");
@@ -1015,8 +1092,9 @@ namespace D65Cal {
             if (!string.Equals(liveCtx, expectedContext, StringComparison.OrdinalIgnoreCase)) {
                 throw new IOException("Contesto TV cambiato durante la lettura griglia (" + expectedContext + " → " + liveCtx + ").");
             }
+            RequireActiveGrid(selectorKey, cancel);
             var spec = SamsungProtocol.FindSpec(selectorKey);
-            int id = ++serial;
+            int id = Interlocked.Increment(ref serial);
             var packet = SamsungProtocol.WritePacket(spec.Method, id, grant, new Fields { { spec.Key, targetValue } });
             SendPacket(spec.Method, packet, cancel, null);
             string confirmed = ReadSingleValue(spec.Key, cancel);
@@ -1048,6 +1126,7 @@ namespace D65Cal {
                 Unreadable = new Dictionary<string, string>(snap.Missing, StringComparer.Ordinal),
                 NonRestorable = new Dictionary<string, string>(snap.NonRestorable, StringComparer.Ordinal)
             };
+            CheckCompleteness(rec);
             rec.Digest = TvBackupRecord.ComputeDigest(rec);
             return rec;
         }
@@ -1055,6 +1134,7 @@ namespace D65Cal {
         public TvBackupRecord PersistVerifiedBackup(TvBackupRecord rec, string filePath) {
             if (rec == null) throw new ArgumentNullException("rec");
             if (string.IsNullOrEmpty(filePath)) throw new ArgumentException("Percorso backup non valido");
+            CheckCompleteness(rec);
             rec.Digest = TvBackupRecord.ComputeDigest(rec);
             Local.VerifiedOverwrite(filePath, json.Serialize(rec));
             var check = LoadBackup(filePath);
@@ -1393,6 +1473,54 @@ namespace D65Cal {
             "digitalCleanView", "autoMotionPlus", "filmMode", "RGBOnlyMode"
         };
 
+        // Shared inventory for creation, AutoCal authorization and restore certification.
+        internal static List<string> ComputeMissingExpectedControls(TvBackupRecord backup) {
+            var missing = new List<string>();
+            string signal = string.IsNullOrEmpty(backup.SignalMode) ? ClassifySignalMode(backup.GammaMode) : backup.SignalMode;
+            string gamma = signal == "HDR10" ? "gamma.ST2084" : signal == "HLG" ? "gamma.HLG" : "gamma.BT1886";
+            foreach (string key in BaseRestoreOrder.Concat(new[] { "WB20PointMode", "colorSpace", "WB20P.Interval", "colorSpace.Color" })) {
+                if (key.StartsWith("gamma.") && key != gamma) continue;
+                string raw;
+                if (backup.Values == null || !backup.Values.TryGetValue(key, out raw) || string.IsNullOrWhiteSpace(raw)) {
+                    missing.Add(key);
+                    continue;
+                }
+                var spec = SamsungProtocol.FindSpec(key);
+                int number;
+                if (spec.IsEnum ? !spec.AllowedValues.Any(x => IsEq(x, raw)) :
+                    (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out number) || number < spec.Min || number > spec.Max)) {
+                    missing.Add(key + " (non valido)");
+                }
+            }
+            CheckGrid(backup.Wb20Grid, "WB20P.Interval", "WB20P.Red", missing);
+            CheckGrid(backup.CmsGrid, "colorSpace.Color", "colorSpace.Red", missing);
+            return missing;
+        }
+
+        static void CheckGrid(Dictionary<string, int[]> grid, string selector, string channel, List<string> missing) {
+            var spec = SamsungProtocol.FindSpec(channel);
+            var expected = SamsungProtocol.FindSpec(selector).AllowedValues;
+            int count = grid == null ? 0 : grid.Count;
+            if (count != expected.Length) missing.Add((selector == "WB20P.Interval" ? "WB20Grid" : "CmsGrid") +
+                " (" + count + "/" + expected.Length + ")");
+            if (count == 0) return;
+            foreach (string key in expected) {
+                int[] rgb;
+                if (grid == null || !grid.TryGetValue(key, out rgb) || rgb == null || rgb.Length != 3 ||
+                    rgb.Any(v => v < spec.Min || v > spec.Max)) missing.Add(selector + " " + key);
+            }
+        }
+
+        static void CheckCompleteness(TvBackupRecord b) {
+            if (b.SchemaVersion < 2 || !b.IsComplete) return;
+            var missing = ComputeMissingExpectedControls(b);
+            if (missing.Count == 0) return;
+            b.IsComplete = false;
+            b.BackupStage = "incomplete";
+            if (b.Unreadable == null) b.Unreadable = new Dictionary<string, string>();
+            foreach (var key in missing) if (!b.Unreadable.ContainsKey(key)) b.Unreadable[key] = "assente o non valido";
+        }
+
         // Integral before/after live comparison distinguishing 3 explicit outcomes:
         //   - FullCertified    ("Ripristino integrale certificato"): complete V2 backup with all base controls + 20 WB20 + 6 CMS verified and 0 mismatches/unverified.
         //   - PartialCertified ("Ripristino parziale certificato"): 0 mismatches/unverified across all available backup values, but some controls/grids were absent from backup or not verified.
@@ -1422,18 +1550,8 @@ namespace D65Cal {
             ValidateBackupIdentityAndContext(expected, cancel);
 
             // 2) All writable base controls + resting mode toggles (signal-appropriate gamma key)
-            string activeGammaKey = expectedSig == "HDR10" ? "gamma.ST2084" : (expectedSig == "HLG" ? "gamma.HLG" : "gamma.BT1886");
-            var expectedBaseKeys = BaseRestoreOrder
-                .Where(k => !k.StartsWith("gamma.", StringComparison.OrdinalIgnoreCase) || string.Equals(k, activeGammaKey, StringComparison.OrdinalIgnoreCase))
-                .Concat(new[] { "WB20PointMode", "colorSpace" })
-                .ToArray();
-            var checkKeys = BaseRestoreOrder.Concat(new[] { "WB20PointMode", "colorSpace" }).ToArray();
-            foreach (string reqKey in expectedBaseKeys) {
-                string ev;
-                if (expected.Values == null || !expected.Values.TryGetValue(reqKey, out ev) || string.IsNullOrEmpty(ev)) {
-                    report.MissingFromBackup.Add(reqKey);
-                }
-            }
+            report.MissingFromBackup.AddRange(ComputeMissingExpectedControls(expected));
+            var checkKeys = BaseRestoreOrder.Concat(new[] { "WB20PointMode", "colorSpace" });
             foreach (string key in checkKeys) {
                 string expVal;
                 if (expected.Values == null || !expected.Values.TryGetValue(key, out expVal) || string.IsNullOrEmpty(expVal)) continue;
@@ -1452,9 +1570,6 @@ namespace D65Cal {
 
             // 3) Full WB20 grid verification (if present in backup)
             int wb20Count = expected.Wb20Grid != null ? expected.Wb20Grid.Count : 0;
-            if (wb20Count < 20) {
-                report.MissingFromBackup.Add("WB20Grid (" + wb20Count + "/20 nodi)");
-            }
             if (wb20Count > 0) {
                 string origWb20Mode = null;
                 if (expected.Values != null) expected.Values.TryGetValue("WB20PointMode", out origWb20Mode);
@@ -1523,9 +1638,6 @@ namespace D65Cal {
 
             // 4) Full CMS grid verification (if present in backup)
             int cmsCount = expected.CmsGrid != null ? expected.CmsGrid.Count : 0;
-            if (cmsCount < 6) {
-                report.MissingFromBackup.Add("CmsGrid (" + cmsCount + "/6 assi)");
-            }
             if (cmsCount > 0) {
                 string origCsMode = null;
                 if (expected.Values != null) expected.Values.TryGetValue("colorSpace", out origCsMode);
@@ -2033,7 +2145,7 @@ namespace D65Cal {
             if (b == null || b.Values == null) {
                 throw new InvalidOperationException("AutoCal BLOCCATA · backup originale assente o vuoto.");
             }
-            if (b.SchemaVersion >= 2 && !b.IsComplete) {
+            if (b.SchemaVersion < 2 || !b.IsComplete || SamsungClient.ComputeMissingExpectedControls(b).Count > 0) {
                 throw new InvalidOperationException("AutoCal BLOCCATA · backup formalmente integro (SHA-256 valido) ma INCOMPLETO (fase '" + (b.BackupStage ?? "?") + "').");
             }
             string gm = !string.IsNullOrEmpty(b.GammaMode) ? b.GammaMode : (b.Values.ContainsKey("gammaMode") ? b.Values["gammaMode"] : "");
@@ -2204,11 +2316,15 @@ namespace D65Cal {
             string tsName = "tv-backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture) + ".json";
             string ctxFile = Path.Combine(ctxDir, tsName);
             verifiedRec = tv.PersistVerifiedBackup(finalRec, ctxFile);
-            tv.PersistVerifiedBackup(finalRec, Path.Combine(ctxDir, "latest-pre-autocal.json"));
             contextBackupPath = ctxFile;
 
             // Step 6: Fail-closed authorization strictly from the RELOADED verified on-disk backup!
+            if (!verifiedRec.IsComplete) {
+                throw new InvalidOperationException("AutoCal bloccata. Backup incompleto. Verificare " +
+                    string.Join(", ", SamsungClient.ComputeMissingExpectedControls(verifiedRec)));
+            }
             ValidateBackupCompleteForCalibration(verifiedRec, opts, cfg.Hdr, multipoint);
+            tv.PersistVerifiedBackup(finalRec, Path.Combine(ctxDir, "latest-pre-autocal.json"));
 
             backupIsComplete = true;
             verifiedPreCalBackup = verifiedRec;
@@ -2328,26 +2444,32 @@ namespace D65Cal {
 
         // Fast live read of WB2pt, active gamma, and shadow detail directly from TV so Transaction.Check() detects
         // external remote-control edits on real hardware instead of trusting in-memory cache!
-        public int[] Snapshot() {
+        internal int[] RestoredSnapshot { get; private set; }
+
+        public int[] Snapshot() { return ReadSnapshot(ct); }
+
+        int[] ReadSnapshot(CancellationToken token) {
+            token.ThrowIfCancellationRequested();
+            // The grids retain their per-node journal. Never substitute cached base controls.
             var snap = (int[])cache.Clone();
-            if (!ct.IsCancellationRequested) {
-                var wb = tv.ReadMethod("WB2PointControl", ct);
-                for (int i = 0; i < 6; i++) {
-                    object val; int iv;
-                    if (wb != null && wb.TryGetValue(Wb2Keys[i], out val) && TryParseInt(Convert.ToString(val, CultureInfo.InvariantCulture), out iv)) {
-                        snap[i] = iv;
-                    }
-                }
-                if (known[6]) {
-                    int giv;
-                    if (TryParseInt(tv.ReadSingleValue(gammaKey, ct), out giv)) snap[6] = giv;
-                }
-                if (known[7]) {
-                    int shiv;
-                    if (TryParseInt(tv.ReadSingleValue("brightness", ct), out shiv)) snap[7] = shiv;
-                }
+            var wb = tv.ReadWb2Point(token);
+            for (int i = 0; i < 6; i++) {
+                string raw;
+                wb.TryGetValue(Wb2Keys[i], out raw);
+                snap[i] = RequireValue(Wb2Keys[i], raw);
             }
+            snap[6] = RequireValue(gammaKey, tv.ReadSingleValue(gammaKey, token));
+            snap[7] = RequireValue("brightness", tv.ReadSingleValue("brightness", token));
+            token.ThrowIfCancellationRequested();
             return snap;
+        }
+
+        static int RequireValue(string key, string raw) {
+            var spec = SamsungProtocol.FindSpec(key);
+            int value;
+            if (spec == null || !TryParseInt(raw, out value) || value < spec.Min || value > spec.Max)
+                throw new IOException("Lettura TV mancante o fuori scala (" + key + "). Operazione interrotta.");
+            return value;
         }
 
         void EnsureCmsAxisKnown(int ax, CancellationToken token) {
@@ -2432,6 +2554,7 @@ namespace D65Cal {
         // Hardware-safe atomic rollback using a FRESH independent proportional timeout CancellationToken (never `this.ct`!),
         // read-before-retry ONLY on classified transient network errors, and mandatory integral before/after certification!
         public void RestoreState(int[] targetValues, Action<string> log) {
+            RestoredSnapshot = null;
             int touchedBase = 0;
             for (int i = 0; i < 8 && i < touched.Length; i++) if (touched[i]) touchedBase++;
             int touchedCmsAxes = 0;
@@ -2607,6 +2730,10 @@ namespace D65Cal {
                     }
                     throw new IOException("Ripristino NON certificato: " + string.Join(" | ", details));
                 }
+                var verified = ReadSnapshot(rct);
+                if (!verified.Take(8).SequenceEqual(targetValues.Take(8)))
+                    throw new IOException("Stato TV cambiato dopo la verifica del ripristino.");
+                RestoredSnapshot = verified;
             }
         }
     }

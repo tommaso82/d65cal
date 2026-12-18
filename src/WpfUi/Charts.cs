@@ -25,8 +25,8 @@ namespace D65Cal {
         }
 
         public void SetData(IEnumerable<Reading> readings, IEnumerable<Reading> preOverlay, Setup setup) {
-            Data = readings != null ? readings.ToList() : new List<Reading>();
-            PreData = preOverlay != null ? preOverlay.ToList() : null;
+            Data = readings != null ? readings.Where(r => !double.IsNaN(r.Delta)).ToList() : new List<Reading>();
+            PreData = preOverlay != null ? preOverlay.Where(r => !double.IsNaN(r.Delta)).ToList() : null;
             Cfg = setup ?? new Setup();
             InvalidateVisual();
         }

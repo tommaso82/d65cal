@@ -82,8 +82,8 @@ namespace D65Cal {
                 id, phase, p.Name, p.Codes.X, p.Codes.Y, p.Codes.Z, p.Area, p.Back,
                 c.Hdr ? p.Master : 0, c.Hdr ? p.CLL : 0, c.Hdr ? c.Fall : 0,
                 p.Target.X, p.Target.Y, p.Target.Z, r.XYZ.X, r.XYZ.Y, r.XYZ.Z, r.xyY.X, r.xyY.Y,
-                r.Deviation.X, r.Sigma, r.Deviation.Z, r.Delta, r.Noise, r.XYZ.Y - p.Target.Y,
-                r.Relative, r.Gamma, r.Temperature, r.Duv, r.RollOff ? 1 : 0, r.GamutClipped ? 1 : 0, r.IsStatisticValid ? 1 : 0,
+                r.Deviation.X, r.Sigma, r.Deviation.Z, double.IsNaN(r.Delta) ? null : (object)r.Delta, r.Noise, r.XYZ.Y - p.Target.Y,
+                r.Relative, double.IsNaN(r.Gamma) ? null : (object)r.Gamma, r.Temperature, r.Duv, r.RollOff ? 1 : 0, r.GamutClipped ? 1 : 0, r.IsStatisticValid ? 1 : 0,
                 r.Balance.X, r.Balance.Y, r.Balance.Z,
                 r.RadialError, r.Flag, r.Advice,
                 r.Quality.ToString(), r.IsPhotometricValid ? 1 : 0, r.IsChromaticValid ? 1 : 0,
@@ -147,6 +147,12 @@ namespace D65Cal {
                 c.Limited ? (c.LimitedPassthrough ? "Limited (passthrough)" : "Limited (Studio)") : "Full",
                 Html(c.StrategyLabel),
                 c.Repeat, c.DarkRepeat, c.DarkThreshold, c.Delay, c.PatchTimeoutSec, c.Floor, c.Ceiling, string.IsNullOrEmpty(c.Correction) ? "assente" : Html(c.Correction));
+            if (!c.Hdr && c.RelativeSdr) {
+                b.Append("<p>Riferimento nero SDR · " + Html(c.BlackReferenceLabel) + "</p>");
+            }
+            if (c.MeasuredBlack < c.Floor || series.Values.Any(group => group.Any(r => r.Quality == ReadingQuality.BelowMeterFloor))) {
+                b.Append("<p>Misure sotto soglia · Y grezza conservata, esclusa da ΔE, gamma e punteggio AutoCal. Contrasto indicativo, dipendente dal pattern e dal local dimming (FALD).</p>");
+            }
             if (!string.IsNullOrWhiteSpace(LutSessionSummary)) {
                 b.Append("<p class='" + LutSummaryClass(LutSessionSummary) + "' style='font-size:12.5px;margin:6px 0 0;font-weight:600'>" + Html(LutSessionSummary) + "</p>");
             }
@@ -229,10 +235,13 @@ namespace D65Cal {
                     }
                 }
                 b.Append("<div class='charts'>");
-                AppendDeltaSvg(b, rows, inv);
-                AppendCieSvg(b, rows, inv);
-                if (rows.Count(r => r.P.Grey && r.XYZ.Y > 0) >= 2) {
-                    AppendRgbBalanceSvg(b, rows, inv);
+                var chartRows = rows.Where(r => !double.IsNaN(r.Delta)).ToList();
+                if (chartRows.Count > 0) {
+                    AppendDeltaSvg(b, chartRows, inv);
+                    AppendCieSvg(b, chartRows, inv);
+                }
+                if (chartRows.Count(r => r.P.Grey && r.XYZ.Y > 0) >= 2) {
+                    AppendRgbBalanceSvg(b, chartRows, inv);
                     AppendLuminanceSvg(b, rows, inv);
                 }
                 b.Append("</div>");
@@ -248,11 +257,12 @@ namespace D65Cal {
 
                 b.Append("<table><tr><th>Stimolo</th><th>Y rif.</th><th>Y nit</th><th>ΔE</th><th>σ Y</th><th>x</th><th>y</th><th>R/G/B %</th><th>CCT K</th><th>Duv</th><th>Gamma</th><th>Note</th></tr>");
                 foreach (var r in rows) {
-                    string rgbCol = r.P.Grey && r.XYZ.Y > 0
+                    string rgbCol = r.P.Grey && !double.IsNaN(r.Delta) && r.XYZ.Y > 0
                         ? string.Format(inv, "{0:F1}/{1:F1}/{2:F1}", r.Balance.X, r.Balance.Y, r.Balance.Z)
                         : "—";
                     b.AppendFormat(inv, "<tr><td>{0}</td><td>{1:F3}</td><td>{2:F3}</td><td>{3:F2}</td><td>{4:F4}</td><td>{5:F4}</td><td>{6:F4}</td><td>{7}</td><td>{8}</td><td>{9}</td><td>{10}</td><td style='text-align:left'>{11}</td></tr>",
-                        Html(r.P.Name), r.P.Target.Y, r.XYZ.Y, r.Delta, r.Sigma, r.xyY.X, r.xyY.Y, rgbCol,
+                        Html(r.P.Name), r.P.Target.Y, r.XYZ.Y, double.IsNaN(r.Delta) ? "—" : r.Delta.ToString("F2", inv), r.Sigma,
+                        double.IsNaN(r.xyY.X) ? "—" : r.xyY.X.ToString("F4", inv), double.IsNaN(r.xyY.Y) ? "—" : r.xyY.Y.ToString("F4", inv), rgbCol,
                         double.IsNaN(r.Temperature) ? "—" : r.Temperature.ToString("F0", inv),
                         double.IsNaN(r.Duv) ? "—" : r.Duv.ToString("+0.0000;-0.0000", inv),
                         double.IsNaN(r.Gamma) ? "—" : r.Gamma.ToString("F2", inv),

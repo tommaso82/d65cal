@@ -819,7 +819,7 @@ namespace D65Cal {
 
             var mFailBlk = new FailingBlackOrHighWhiteMeter { WhiteY = 100.0, FailBlack = true };
             var engBlk = new Engine { C = cfgAnchor.Clone(), Meter = mFailBlk };
-            engBlk.AnchorSdr(true);
+            Throws<InvalidDataException>(() => engBlk.AnchorSdr(true));
             Assert(double.IsNaN(engBlk.C.MeasuredBlack) && Math.Abs(engBlk.C.EffectiveBlack - 0.01) < 1e-9,
                 "P1 AnchorSdr azzera vecchio MeasuredBlack se tutte le letture nero falliscono");
 
@@ -1716,6 +1716,195 @@ namespace D65Cal {
             }
         }
 
+        static void Q90RegressionTests() {
+            var ct = CancellationToken.None;
+            var m = new FaultableMockQ90T();
+            var tv = new SamsungClient(m.Handle, "q90t_safety_token");
+            tv.SetWriteUnlocked(true);
+            var cfg = new Setup { Hdr = false, Multipoint = true };
+            using (var report = new Report(cfg, "Backup e controlli obbligatori")) {
+                m.Store.Remove("sharpness");
+                var partial = tv.SaveBackup(report.FileName("incomplete.json"), ct);
+                var cert = tv.VerifyRestoredState(partial, ct, null);
+                Assert(!partial.IsComplete && partial.Unreadable.ContainsKey("sharpness") &&
+                    cert.Level == RestoreCertificationLevel.PartialCertified && cert.MissingFromBackup.Contains("sharpness"),
+                    "Nitidezza assente anche con entrambe le griglie complete");
+                Throws<InvalidOperationException>(() => new Transaction(new SamsungTvControls(tv, cfg, ct),
+                    partial.Context, report.FileName("blocked.json"), report.Log));
+                m.Store["sharpness"] = 0;
+                var full = tv.SaveBackup(report.FileName("full.json"), ct);
+                Assert(full.IsComplete && SamsungClient.ComputeMissingExpectedControls(full).Count == 0, "Inventario completo");
+                full.CmsGrid["Red"][0] = 101;
+                Assert(SamsungClient.ComputeMissingExpectedControls(full).Any(x => x.Contains("Red")), "RGB invalido con numero assi corretto");
+                var ctrl = new SamsungTvControls(tv, cfg, ct);
+                int startWrites = m.WriteCount;
+                foreach (string key in new[] { "R-Gain", "G-Gain", "B-Gain", "R-Offset", "G-Offset", "B-Offset", "gamma.BT1886", "brightness" }) {
+                    object before = m.Store[key];
+                    m.Store.Remove(key);
+                    Throws<IOException>(() => ctrl.Snapshot());
+                    m.Store[key] = "errore";
+                    Throws<IOException>(() => ctrl.Snapshot());
+                    m.Store[key] = 999;
+                    Throws<IOException>(() => ctrl.Snapshot());
+                    m.Store[key] = before;
+                }
+                m.OnBeforeCall = (method, param, write) => method == "WB2PointControl" && !write ?
+                    new Fields { { "WB2Point", new Fields { { "R-Gain", 7 }, { "G-Gain", 1 }, { "B-Gain", -3 },
+                        { "R-Offset", 2 }, { "G-Offset", 0 }, { "B-Offset", 4 } } } } : null;
+                Assert(ctrl.Snapshot().Take(6).SequenceEqual(new[] { 7, 1, -3, 2, 0, 4 }), "Snapshot WB2 annidato live");
+                m.OnBeforeCall = null;
+                Throws<IOException>(() => tv.SelectGridCursor("colorSpace.Color", "Blue", partial.Context, ct));
+                Throws<IOException>(() => tv.SelectGridCursor("WB20P.Interval", "20%", partial.Context, ct));
+                Throws<IOException>(() => tv.Ddc(partial.Context, "Green", null, 0, 0, ct));
+                Assert(m.WriteCount == startWrites, "Nessuna attivazione implicita o scrittura a modalità inattiva");
+
+                using (var cancel = new CancellationTokenSource()) {
+                    var real = new SamsungTvControls(tv, cfg, cancel.Token);
+                    var tx = new Transaction(real, real.InitialTvContext, report.FileName("backup.json"), report.Log);
+                    tx.Set(0, 11);
+                    cancel.Cancel();
+                    Throws<OperationCanceledException>(() => real.Snapshot());
+                    tx.Restore(tx.Original);
+                    Assert(real.RestoredSnapshot[0] == 10 && tx.LastRestoreCertified, "Snapshot rollback con token indipendente");
+                }
+            }
+
+            m.Store["colorSpace"] = "Custom";
+            var snap = tv.CaptureStructured(false, ct, null);
+            Assert(snap.CmsGrid["Red"][0] == 35, "CMS attivo letto dalla griglia reale");
+            tv.Ddc(snap.Context, "Cyan", null, 0, 0, ct);
+            Assert(snap.Values["colorSpace.Color"] == "Cyan" && snap.CmsGrid["Cyan"][0] == 48, "Cambio asse con rilettura RGB");
+            tv.Ddc(snap.Context, "Cyan", "colorSpace.Red", 49, 48, ct);
+            Assert(m.Cms["Cyan"][0] == 49 && m.Cms["Red"][0] == 35 && snap.CmsGrid["Cyan"][0] == 49, "Scrittura sull'asse selezionato");
+            int count = m.WriteCount;
+            m.Store["colorSpace.Color"] = "Blue";
+            Throws<IOException>(() => tv.Ddc(snap.Context, "Cyan", "colorSpace.Red", 50, 49, ct));
+            Throws<IOException>(() => tv.Ddc(snap.Context, null, "backlight", 15, 14, ct));
+            Assert(m.WriteCount == count && !snap.CmsGrid.ContainsKey("Cyan"), "DDC rifiuta asse e valore obsoleti");
+            m.OnBeforeCall = (method, param, write) => method == "colorSpace.GreenControl" && !write ? new Fields() : null;
+            Throws<IOException>(() => tv.Ddc(snap.Context, "Blue", null, 0, 0, ct));
+            Assert(!snap.CmsGrid.ContainsKey("Blue"), "Nessun fallback 50 per canale illeggibile");
+            m.OnBeforeCall = null;
+            tv.CaptureStructured(false, ct, null);
+            var drawer = new RightDrawer(new Setup { Hardware = true }, StudioTheme.BuildStyles());
+            drawer.GetTvClient = () => tv;
+            drawer.ShowTab(DrawerTab.Ddc);
+            Assert((string)drawer.CbDdcCmsAxis.SelectedItem == "Blue", "DDC visualizza il selettore reale");
+            drawer.SetSessionLocked(true);
+            Assert(!drawer.SpDdcBody.IsEnabled, "DDC disabilitato durante serie, backup, rollback e AutoCal");
+            drawer.SetSessionLocked(true, true);
+            Assert(drawer.SpDdcBody.IsEnabled && !drawer.BtnApplyTargets.IsEnabled, "Solo DDC attivo durante Continua");
+
+            var queue = new DdcQueue();
+            int commands = 0;
+            Assert(queue.TryQueue(token => commands++) && !queue.TryQueue(token => commands++) && commands == 0,
+                "DDC differito fino al confine tra due letture");
+            Assert(queue.ApplyBetweenReadings(ct, 0) && commands == 1 && !queue.ApplyBetweenReadings(ct, 0), "DDC eseguito una sola volta");
+            queue.TryQueue(token => commands++);
+            Throws<OperationCanceledException>(() => queue.ApplyBetweenReadings(new CancellationToken(true), 0));
+            Assert(commands == 1, "Nessuna scrittura dopo Stop");
+            using (var cancel = new CancellationTokenSource()) {
+                queue.TryQueue(token => cancel.Cancel());
+                Throws<OperationCanceledException>(() => queue.ApplyBetweenReadings(cancel.Token, 1000));
+            }
+
+            var hdr = new Setup { Hdr = true, Delay = 1000, Repeat = 1 };
+            var hot = Patterns.Gray(hdr, 600);
+            int first = ExposureBudget.TimeoutMs(hdr, hot);
+            hdr.Repeat = 2;
+            Assert(first > 8000 && ExposureBudget.TimeoutMs(hdr, hot) > first, "Budget HDR adattivo");
+            var budget = new ExposureBudget();
+            Assert(budget.Arm(0, true, false, first) == first && budget.Arm(10000, true, false, first) == first,
+                "Rinnovo lettura senza estensione del tetto");
+            budget.Arm(20000, false, false, 120000);
+            Assert(budget.Arm(44000, true, false, first) == 1000, "Cambiare patch non riarma l'esposizione");
+            budget.Arm(44100, false, true, 120000);
+            Assert(budget.Arm(45000, true, false, first) == 0, "Pausa nera troppo breve");
+            budget.Arm(45100, false, true, 120000);
+            Assert(budget.Arm(46300, true, false, first) == first, "Pausa nera completa ripristina il budget HDR");
+        }
+
+        static void BlackReferenceTests() {
+            var cfg = new Setup { Hdr = false, RelativeSdr = true, Gamma = 0, Black = 0.01, Floor = 0.10, Ceiling = 200 };
+            var meter = new ScriptedMeter { Next = (patch, i) => Science.D65 * (patch.Codes.Max == 0 ? 0.02 : 100.0) };
+            var engine = new Engine { C = cfg, Meter = meter };
+            engine.AnchorSdr(true);
+            Near(cfg.EffectiveBlack, 0.02);
+            Near(cfg.Decode(0), 0.02);
+            int reads = meter.TotalReads;
+            var black = engine.Sample(Patterns.Gray(cfg, 0), "Prima", false, true);
+            Assert(meter.TotalReads == reads && black.Quality == ReadingQuality.BelowMeterFloor &&
+                !black.IsAutoCalValid && !black.IsStatisticValid && double.IsNaN(black.Delta) &&
+                double.IsNaN(black.Gamma) && black.Raw.Length > 0, "Nero sotto soglia riusato come dato grezzo");
+            Near(black.XYZ.Y, 0.02);
+            var p = Patterns.Gray(cfg, 5);
+            Assert(new Reading(cfg, p, new[] { new V(-1, 0.01, 0) }).Quality == ReadingQuality.OutOfRange, "XYZ negativo");
+            Assert(new Reading(cfg, p, new[] { new V(0, 0.10, 0) }).Quality == ReadingQuality.SingleValid, "Soglia inclusiva");
+            Assert(new Reading(cfg, p, new[] { new V(0, 200, 0) }).Quality == ReadingQuality.OutOfRange, "Ceiling esclusivo");
+            string blackCsv;
+            using (var report = new Report(cfg, "Nero sotto soglia")) {
+                report.Record("Prima", black);
+                report.Complete("OK");
+                string html = File.ReadAllText(report.FileName("report.html"));
+                Assert(html.Contains("misurato sotto soglia") && html.Contains("Contrasto indicativo") && html.Contains("0.020"),
+                    "Report con origine e avvertenza sul nero");
+                blackCsv = report.FileName("risultati.csv");
+            }
+            Assert(File.ReadAllText(blackCsv).Contains("BelowMeterFloor"), "Qualità nel CSV");
+            meter.Next = (patch, i) => Science.D65 * (patch.Codes.Max == 0 ? 0 : 100);
+            engine.AnchorSdr(true);
+            Near(cfg.EffectiveBlack, 0);
+            Assert(!double.IsNaN(cfg.MeasuredBlack), "Zero reale distinto da errore");
+            meter.Next = (patch, i) => {
+                if (patch.Codes.Max == 0) throw new TimeoutException("Test timeout");
+                return Science.D65 * 100;
+            };
+            engine.OnMissingBlack = message => BlackFailureAction.UseReference;
+            engine.AnchorSdr(true);
+            Near(cfg.EffectiveBlack, 0.012);
+            Assert(cfg.BlackFallback && double.IsNaN(cfg.MeasuredBlack), "HCFR sostitutivo solo su conferma e mai come misura");
+            using (var report = new Report(cfg, "Nero sostitutivo")) {
+                report.Complete("OK");
+                Assert(File.ReadAllText(report.FileName("report.html")).Contains("sostitutivo HCFR"), "Sostituzione dichiarata");
+            }
+            int prompts = 0;
+            engine.OnMissingBlack = message => {
+                prompts++;
+                meter.Next = (patch, i) => Science.D65 * (patch.Codes.Max == 0 ? 0.031 : 100);
+                return BlackFailureAction.Retry;
+            };
+            engine.AnchorSdr(true);
+            Assert(prompts == 1 && !cfg.BlackFallback, "Nuovo tentativo sul nero");
+            Near(cfg.EffectiveBlack, 0.031);
+            cfg.OverrideSdrBlack = true;
+            meter.Next = (patch, i) => { if (patch.Codes.Max == 0) throw new Exception("Nero manuale richiesto"); return Science.D65 * 100; };
+            engine.AnchorSdr(true);
+            Near(cfg.EffectiveBlack, 0.01);
+            Assert(double.IsNaN(cfg.MeasuredBlack) && cfg.BlackReferenceLabel.Contains("utente"), "Origine nero manuale");
+            cfg.Black = 0;
+            Near(cfg.EffectiveBlack, 0);
+            cfg.Black = 0.04;
+            cfg.MeasuredBlack = 0.02;
+            cfg.OverrideSdrBlack = false;
+            cfg.RelativeSdr = false;
+            Near(cfg.EffectiveBlack, 0.04);
+            cfg.Hdr = true;
+            double pq = cfg.Decode(0.5);
+            cfg.OverrideSdrBlack = true;
+            cfg.Black = 0;
+            Near(cfg.Decode(0.5), pq);
+
+            var setup = new Setup { Hdr = false, RelativeSdr = true };
+            var drawer = new RightDrawer(setup, StudioTheme.BuildStyles());
+            drawer.ShowTab(DrawerTab.Targets);
+            Assert(!drawer.ChkManualBlack.IsChecked.Value, "Nero misurato predefinito");
+            drawer.ChkManualBlack.IsChecked = true;
+            drawer.TbBlack.Text = "0,015";
+            drawer.BtnApplyTargets.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            Assert(setup.OverrideSdrBlack, "Override manuale da Targets");
+            Near(setup.EffectiveBlack, 0.015);
+        }
+
         static void RealTvSafetyHardeningTests() {
             const string tok = "q90t_safety_token";
 
@@ -2515,6 +2704,8 @@ namespace D65Cal {
                 Hardening061Tests();
                 CustomSdrGammaTests();
                 RealTvSafetyHardeningTests();
+                Q90RegressionTests();
+                BlackReferenceTests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
                     foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {

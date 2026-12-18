@@ -15,7 +15,8 @@ namespace D65Cal {
         SingleValid = 1,         // Lettura singola in-range (valida in report/grafici; non usata da sola in AutoCal)
         DarkChromaUncertain = 2, // Sotto 0.5 nit con Y stabile ma cromaticità rumorosa (fotometrica OK, cromatica esclusa)
         Unstable = 3,            // Instabile oltre tolleranza σY o rumore ΔE (esclusa)
-        OutOfRange = 4,          // Sotto Floor, sopra Ceiling, XYZ negativo o oltre MaxCLL (esclusa)
+        OutOfRange = 4,          // Sopra Ceiling, XYZ negativo o oltre MaxCLL (esclusa)
+        BelowMeterFloor = 6,     // Y grezza, solo riferimento nero esplicito, esclusa dalle metriche
         RollOff = 5              // Regione tone mapping HDR > HdrLinearPeak (solo analisi roll-off fotometrica)
     }
 
@@ -86,8 +87,11 @@ namespace D65Cal {
 
         public double White;
         public double Black;
+        public bool OverrideSdrBlack; // Relative Y only. Manual zero is a valid explicit choice.
         public double MeasuredWhite;
         public double MeasuredBlack;
+        public const double HcfrFallbackNit = 0.012;
+        public bool BlackFallback; // Confirmed by the operator after a failed measurement. Never a probe sample.
         public double HdrDiffuseWhite;
         public double HdrLinearPeak;
         public double DarkThreshold;
@@ -171,9 +175,21 @@ namespace D65Cal {
             get { return HasSdrAnchor ? MeasuredWhite : White; }
         }
 
+        public string BlackReferenceLabel {
+            get {
+                if (Hdr) return "PQ assoluta";
+                if (!RelativeSdr) return "riferimento fisso";
+                if (OverrideSdrBlack) return "impostato dall’utente";
+                if (BlackFallback) return "sostitutivo HCFR 0,012 nit · nero non misurato";
+                if (double.IsNaN(MeasuredBlack)) return "nero da misurare";
+                return MeasuredBlack < Floor ? "misurato sotto soglia · indicativo" : "misurato";
+            }
+        }
+
         public double EffectiveBlack {
             get {
-                if (!Hdr && RelativeSdr && !double.IsNaN(MeasuredBlack) && MeasuredBlack >= 0.0 && MeasuredBlack < EffectiveWhite * 0.25) {
+                if (!Hdr && RelativeSdr && !OverrideSdrBlack && BlackFallback) return HcfrFallbackNit;
+                if (!Hdr && RelativeSdr && !OverrideSdrBlack && !double.IsNaN(MeasuredBlack) && MeasuredBlack >= 0.0 && MeasuredBlack < EffectiveWhite * 0.25) {
                     return MeasuredBlack;
                 }
                 return Black;
@@ -191,7 +207,14 @@ namespace D65Cal {
             }
         }
 
+        public void CopySdrAnchor(Setup from) {
+            MeasuredWhite = from.MeasuredWhite;
+            MeasuredBlack = from.MeasuredBlack;
+            BlackFallback = from.BlackFallback;
+        }
+
         public void ClearSdrAnchor() {
+            BlackFallback = false;
             MeasuredWhite = double.NaN;
             MeasuredBlack = double.NaN;
         }
@@ -413,12 +436,18 @@ namespace D65Cal {
                 Flag = "Stimolo oltre MaxCLL";
                 Quality = ReadingQuality.OutOfRange;
             }
-            if (raw.Any(v => v.Min < 0.0 || v.Y < c.Floor)) {
-                Flag = "Bassa luce / XYZ incerto";
+            if (raw.Any(v => v.Min < 0.0 || double.IsNaN(v.Max) || double.IsInfinity(v.Max))) {
+                Flag = "XYZ non valido";
                 Quality = ReadingQuality.OutOfRange;
             } else if (raw.Any(v => v.Y >= c.Ceiling)) {
                 Flag = "Oltre soglia · saturazione possibile";
                 Quality = ReadingQuality.OutOfRange;
+            } else if (Flag == "" && raw.Any(v => v.Y < c.Floor)) {
+                Quality = ReadingQuality.BelowMeterFloor;
+                Flag = "Sotto soglia sonda";
+                Advice = "Y indicativa. Esclusa da ΔE, gamma e punteggio AutoCal.";
+                Delta = double.NaN;
+                return;
             } else if (Flag == "") {
                 if (raw.Length < 2) {
                     Quality = RollOff ? ReadingQuality.RollOff : ReadingQuality.SingleValid;

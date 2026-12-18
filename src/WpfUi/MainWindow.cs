@@ -19,6 +19,26 @@ using System.Windows.Media.Imaging;
 using Microsoft.Win32;
 
 namespace D65Cal {
+    // At most one command can wait. The drawer stays locked until readback and settling finish.
+    internal sealed class DdcQueue {
+        Action<CancellationToken> pending;
+
+        internal bool TryQueue(Action<CancellationToken> command) {
+            return Interlocked.CompareExchange(ref pending, command, null) == null;
+        }
+
+        internal void Clear() { Interlocked.Exchange(ref pending, null); }
+
+        internal bool ApplyBetweenReadings(CancellationToken token, int delay) {
+            var command = Interlocked.Exchange(ref pending, null);
+            if (command == null) return false;
+            token.ThrowIfCancellationRequested();
+            command(token);
+            if (token.WaitHandle.WaitOne(delay)) token.ThrowIfCancellationRequested();
+            return true;
+        }
+    }
+
     public class ReadingRow {
         public string Stimolo { get; set; }
         public string Fase { get; set; }
@@ -41,12 +61,12 @@ namespace D65Cal {
                 Stimolo = r.P.Name,
                 Fase = r.Phase,
                 YRif = r.P.Target.Y.ToString("F2", inv),
-                YNit = r.XYZ.Y.ToString("F3", inv),
-                DeltaE = r.Delta.ToString("F2", inv),
+                YNit = r.XYZ.Y.ToString(r.Quality == ReadingQuality.BelowMeterFloor ? "F5" : "F3", inv),
+                DeltaE = double.IsNaN(r.Delta) ? "—" : r.Delta.ToString("F2", inv),
                 Gamma = double.IsNaN(r.Gamma) ? "—" : r.Gamma.ToString("F2", inv),
-                RPct = r.P.Grey && r.XYZ.Y > 0 ? r.Balance.X.ToString("F1", inv) : "—",
-                GPct = r.P.Grey && r.XYZ.Y > 0 ? r.Balance.Y.ToString("F1", inv) : "—",
-                BPct = r.P.Grey && r.XYZ.Y > 0 ? r.Balance.Z.ToString("F1", inv) : "—",
+                RPct = r.P.Grey && !double.IsNaN(r.Delta) && r.XYZ.Y > 0 ? r.Balance.X.ToString("F1", inv) : "—",
+                GPct = r.P.Grey && !double.IsNaN(r.Delta) && r.XYZ.Y > 0 ? r.Balance.Y.ToString("F1", inv) : "—",
+                BPct = r.P.Grey && !double.IsNaN(r.Delta) && r.XYZ.Y > 0 ? r.Balance.Z.ToString("F1", inv) : "—",
                 Cct = double.IsNaN(r.Temperature) ? "—" : r.Temperature.ToString("F0", inv),
                 Duv = double.IsNaN(r.Duv) ? "—" : r.Duv.ToString("+0.0000;-0.0000", inv),
                 Cx = double.IsNaN(r.xyY.X) ? "—" : r.xyY.X.ToString("F4", inv),
@@ -82,6 +102,7 @@ namespace D65Cal {
         double preRefWhite = double.NaN;
         double postRefWhite = double.NaN;
         double preRefBlack = double.NaN;
+        bool preBlackFallback, preBlackManual;
         double postRefBlack = double.NaN;
         SignalAuditResult lastSignalAudit;
         string lastLutSessionSummary = "";
@@ -103,7 +124,10 @@ namespace D65Cal {
         CancellationTokenSource running;
         PatternWindow surface;
         volatile bool continuousActive;
-        Patch activePatch;
+        bool closeAfterRun;
+        bool patternExpired;
+        readonly DdcQueue ddc = new DdcQueue();
+        volatile Patch activePatch;
         int currentPage = 1; // Default landing: Pre-Calibration
 
         // 4-Zone Shell Controls
@@ -212,7 +236,9 @@ namespace D65Cal {
 
             PreviewKeyDown += OnKeyShortcut;
             Loaded += (s, e) => CheckPendingGpuLutRecovery();
-            Closing += (s, e) => { if (running != null) CancelRun(); };
+            Closing += (s, e) => {
+                if (running != null) { e.Cancel = true; closeAfterRun = true; CancelRun(); }
+            };
         }
 
         void AddLog(string msg) {
@@ -1077,12 +1103,14 @@ namespace D65Cal {
             drawer.OnSignalAudit = () => RunSignalAudit(true);
             drawer.OnTestChroma444 = () => RunVisualPatternAsync(true);
             drawer.OnTestClipping = () => RunVisualPatternAsync(false);
-            drawer.OnDdcTvWrite = (k, v) => {
-                string ctx = tvClient.LastSnapshot != null ? tvClient.LastSnapshot.Context : null;
-                tvClient.WriteVerified(k, v, ctx, CancellationToken.None);
-                AddLog("DDC TV · " + k + " = " + v);
+            drawer.OnDdcTvWrite = (axis, key, value, before) => {
+                var client = tvClient;
+                if (client == null || !client.WriteUnlocked || !setup.Hardware || client.LastSnapshot == null) return;
+                string context = client.LastSnapshot.Context;
+                DispatchDdc(ct => client.Ddc(context, axis, key, value, before, ct),
+                    key == null ? "Asse CMS " + axis : key + " = " + value);
             };
-            drawer.OnDdcSimWrite = (idx, v) => sim.Change(idx, v);
+            drawer.OnDdcSimWrite = (idx, v) => DispatchDdc(ct => sim.Change(idx, v), "SIM " + idx + " = " + v);
             drawer.GetSimValues = () => sim.Snapshot();
             drawer.GetTvClient = () => tvClient;
         }
@@ -1366,11 +1394,42 @@ namespace D65Cal {
         }
 
         // ── Argyll Meter Probe ──
+        CancellationToken BeginOperation(string status) {
+            running = new CancellationTokenSource();
+            SetBusy(true, status);
+            return running.Token;
+        }
+
+        void EndOperation() {
+            bool cancelled = running.IsCancellationRequested;
+            running.Dispose();
+            running = null;
+            SetBusy(false, cancelled ? "Operazione interrotta." : "Pronto");
+        }
+
+        async void DispatchDdc(Action<CancellationToken> command, string description) {
+            if (running != null && (!continuousActive || running.IsCancellationRequested)) return;
+            if (continuousActive) {
+                if (ddc.TryQueue(ct => { command(ct); AddLog("DDC · " + description); })) {
+                    drawer.SetSessionLocked(true);
+                    txtLiveAdvice.Text = "DDC in attesa della fine della lettura…";
+                }
+                return;
+            }
+            var token = BeginOperation("DDC · " + description);
+            try {
+                await Task.Run(() => command(token), token);
+                AddLog("DDC · " + description);
+            } catch (Exception ex) {
+                if (!token.IsCancellationRequested) MessageBox.Show(this, ex.Message, "DDC");
+            } finally { EndOperation(); }
+        }
+
         async void ProbeMetersAsync() {
             if (running != null) return;
-            SetBusy(true, "Ricerca sonde ArgyllCMS…");
+            var ct = BeginOperation("Ricerca sonde ArgyllCMS…");
             try {
-                var devices = await Task.Run(() => Argyll.ProbeDevices(CancellationToken.None));
+                var devices = await Task.Run(() => Argyll.ProbeDevices(ct));
                 drawer.CbMeter.Items.Clear();
                 drawer.CbMeter.Items.Add("Auto (prima sonda)");
                 foreach (var d in devices) drawer.CbMeter.Items.Add("Porta " + d.Port + " · " + d.Name);
@@ -1382,29 +1441,31 @@ namespace D65Cal {
                 }
                 RefreshOemStatus();
                 AddLog("Sonde Argyll rilevate: " + devices.Count + (devices.Count > 0 ? " · HDR diffuso = " + setup.HdrDiffuseWhite + " nit" : ""));
-            } catch (Exception ex) { MessageBox.Show(this, ex.GetBaseException().Message, "Meter"); }
-            finally { SetBusy(false); }
+            } catch (OperationCanceledException) { }
+            catch (Exception ex) { if (ct.IsCancellationRequested) return; MessageBox.Show(this, ex.GetBaseException().Message, "Meter"); }
+            finally { EndOperation(); }
         }
 
         // ── Samsung Q90T Direct TLS + Full 20pt/CMS Grids + Verified Backup ──
         async void TvVerifyAsync() {
             if (running != null) return;
             string ip = drawer.TbTvIp.Text.Trim();
-            SetBusy(true, "Verifica Samsung " + ip + "…");
+            var ct = BeginOperation("Verifica Samsung " + ip + "…");
             try {
                 var client = new SamsungClient(ip);
                 LocalPrefs.SaveTvIp(ip);
-                var res = await Task.Run(() => client.Verify(CancellationToken.None));
+                var res = await Task.Run(() => client.Verify(ct));
                 drawer.TxtTvStatus.Text = Convert.ToString(res["message"]);
                 AddLog("Verifica Samsung " + ip + ": " + res["model"]);
-            } catch (Exception ex) { drawer.TxtTvStatus.Text = SamsungClient.ConnectionError(ex); }
-            finally { SetBusy(false); }
+            } catch (OperationCanceledException) { }
+            catch (Exception ex) { if (ct.IsCancellationRequested) return; drawer.TxtTvStatus.Text = SamsungClient.ConnectionError(ex); }
+            finally { EndOperation(); }
         }
 
         async void TvPairAndReadAsync() {
             if (running != null) return;
             string ip = drawer.TbTvIp.Text.Trim();
-            SetBusy(true, "Associazione Samsung " + ip + " · conferma sul TV…");
+            var ct = BeginOperation("Associazione Samsung " + ip + " · conferma sul TV…");
             try {
                 var client = new SamsungClient(ip);
                 LocalPrefs.SaveTvIp(ip);
@@ -1414,29 +1475,34 @@ namespace D65Cal {
                         "Verificare l'impronta SHA-256 del certificato TV:\n\n" + hash +
                         "\n\nAutorizzare l'associazione per questa sessione? (Poi accetta il popup sul TV)",
                         "Samsung IP Remote (1516)", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes)),
-                    CancellationToken.None));
+                    ct));
+                ct.ThrowIfCancellationRequested();
+                var snap = await Task.Run(() => client.CaptureStructured(false, ct, m => Dispatcher.BeginInvoke(new Action(() => txtLiveAdvice.Text = "TV · " + m))));
+                ct.ThrowIfCancellationRequested();
                 tvClient = client;
-                var snap = await Task.Run(() => tvClient.CaptureStructured(false, CancellationToken.None, m => Dispatcher.BeginInvoke(new Action(() => txtLiveAdvice.Text = "TV · " + m))));
+                lastTvBackupPath = null;
                 SaveTvExtract(snap, "base");
                 ApplyTvSnapshot(snap);
                 AddLog("Samsung Q90T associato (" + snap.Context + " · " + snap.Values.Count + " parametri).");
-            } catch (Exception ex) {
+            } catch (OperationCanceledException) { }
+            catch (Exception ex) { if (ct.IsCancellationRequested) return;
                 string err = SamsungClient.ConnectionError(ex);
                 drawer.TxtTvStatus.Text = err;
                 AddLog("Errore Samsung: " + err);
-            } finally { SetBusy(false); }
+            } finally { EndOperation(); }
         }
 
         async void TvReadAsync() {
             if (running != null || tvClient == null || !tvClient.IsPaired) return;
-            SetBusy(true, "Rilettura Samsung Q90T…");
+            var ct = BeginOperation("Rilettura Samsung Q90T…");
             try {
-                var snap = await Task.Run(() => tvClient.CaptureStructured(false, CancellationToken.None, null));
+                var snap = await Task.Run(() => tvClient.CaptureStructured(false, ct, null));
                 SaveTvExtract(snap, "base");
                 ApplyTvSnapshot(snap);
                 AddLog("Lettura base Q90T aggiornata.");
-            } catch (Exception ex) { MessageBox.Show(this, SamsungClient.ConnectionError(ex), "Samsung"); }
-            finally { SetBusy(false); }
+            } catch (OperationCanceledException) { }
+            catch (Exception ex) { if (ct.IsCancellationRequested) return; MessageBox.Show(this, SamsungClient.ConnectionError(ex), "Samsung"); }
+            finally { EndOperation(); }
         }
 
         async void TvReadFullGridsAsync() {
@@ -1487,10 +1553,13 @@ namespace D65Cal {
                     string ctxDir = SamsungClient.BuildContextBackupFolder(sig, inp, mod);
                     path = Path.Combine(ctxDir, "tv-backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".json");
                     var saved = tvClient.SaveBackup(path, ct, m => Dispatcher.BeginInvoke(new Action(() => txtQ90Progress.Text = m)));
-                    try { tvClient.PersistVerifiedBackup(saved, Path.Combine(ctxDir, "latest.json")); } catch { }
+                    if (saved.IsComplete) {
+                        try { tvClient.PersistVerifiedBackup(saved, Path.Combine(ctxDir, "latest.json")); }
+                        catch (Exception ex) { AddLog("Ultimo backup non aggiornato · " + ex.Message); }
+                    }
                     return saved;
                 });
-                lastTvBackupPath = path;
+                if (b.IsComplete) lastTvBackupPath = path;
                 if (tvClient.LastSnapshot != null) ApplyTvSnapshot(tvClient.LastSnapshot);
                 int unrCnt = b.Unreadable != null ? b.Unreadable.Count : 0;
                 int nrCnt = b.NonRestorable != null ? b.NonRestorable.Count : 0;
@@ -1499,15 +1568,17 @@ namespace D65Cal {
                     b.SchemaVersion, b.SignalMode ?? "?", b.Context ?? "?",
                     b.Values.Count, b.Wb20Grid.Count, b.Wb20Grid.Count * 3, b.CmsGrid.Count,
                     unrCnt, nrCnt, b.Digest.Substring(0, 12));
+                if (!b.IsComplete) summary = "PARZIALE · " + summary;
                 AddLog(summary + " → " + path);
                 if (unrCnt > 0) AddLog("Non leggibili: " + string.Join(", ", b.Unreadable.Keys.OrderBy(k => k)));
                 if (nrCnt > 0) AddLog("Non ripristinabili (sola lettura): " + string.Join(", ", b.NonRestorable.Keys.OrderBy(k => k)));
                 txtQ90Progress.Text = summary;
                 string extraMsg = "";
-                if (!b.IsComplete) extraMsg += "\n\n⚠ Nota: alcune griglie non sono risultate accessibili sul firmware corrente (vedi elenco Non leggibili).";
+                if (!b.IsComplete) extraMsg += "\n\nBackup parziale. Controlli assenti o non validi: " +
+                    string.Join(", ", SamsungClient.ComputeMissingExpectedControls(b));
                 if (unrCnt > 0) extraMsg += "\n\nNon leggibili (" + unrCnt + "): " + string.Join(", ", b.Unreadable.Keys.OrderBy(k => k));
                 if (nrCnt > 0) extraMsg += "\nSola lettura / non ripristinabili (" + nrCnt + "): " + string.Join(", ", b.NonRestorable.Keys.OrderBy(k => k));
-                MessageBox.Show(this, summary + extraMsg + "\n\nFile: " + path, "Backup Completo Verificato", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(this, summary + extraMsg + "\n\nFile: " + path, b.IsComplete ? "Backup completo verificato" : "Backup parziale", MessageBoxButton.OK, b.IsComplete ? MessageBoxImage.Information : MessageBoxImage.Warning);
             } catch (Exception ex) {
                 if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Backup TV");
             } finally {
@@ -1519,7 +1590,7 @@ namespace D65Cal {
         }
 
         void TvToggleUnlock() {
-            if (tvClient == null || !tvClient.IsPaired) return;
+            if (running != null || tvClient == null || !tvClient.IsPaired) return;
             if (!tvClient.WriteUnlocked) {
                 if (MessageBox.Show(this,
                     "Sbloccare la scrittura dei parametri immagine sul Samsung Q90T per questa sessione?\n\n" +
@@ -1539,13 +1610,14 @@ namespace D65Cal {
 
         async void TvTestWriteAsync() {
             if (running != null || tvClient == null) return;
-            SetBusy(true, "Test reversibile backlight (±1 → rilettura → ripristino)…");
+            var ct = BeginOperation("Test reversibile backlight (±1 → rilettura → ripristino)…");
             try {
-                var res = await Task.Run(() => tvClient.TestReversibleWrite(CancellationToken.None, AddLog));
+                var res = await Task.Run(() => tvClient.TestReversibleWrite(ct, AddLog));
                 AddLog(Convert.ToString(res["message"]));
                 MessageBox.Show(this, Convert.ToString(res["message"]), "Test Scrittura OK", MessageBoxButton.OK, MessageBoxImage.Information);
-            } catch (Exception ex) { MessageBox.Show(this, ex.GetBaseException().Message, "Test Scrittura"); }
-            finally { SetBusy(false); }
+            } catch (OperationCanceledException) { }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, "Test Scrittura"); }
+            finally { EndOperation(); }
         }
 
         void TvRestoreLastAsync() {
@@ -1709,11 +1781,12 @@ namespace D65Cal {
                 MessageBox.Show(this, "In HDR10 (ST.2084 PQ) la luminanza è sempre in modalità assoluta (Absolute Y).", "Ancoraggio SDR");
                 return;
             }
+            bool anchorSuccess = false;
             var cfg = setup.Clone(); cfg.RelativeSdr = true;
             if (!ConfirmHardware(cfg)) return;
             running = new CancellationTokenSource();
             var ct = running.Token;
-            SetBusy(true, "Misura Bianco 100% e Nero 0% (Relative Y)…");
+            SetBusy(true, cfg.OverrideSdrBlack ? "Misura bianco 100% · nero manuale…" : "Misura bianco 100% e nero 0% (Relative Y)…");
             IMeter meter = null; bool owns = false; GpuLutGuard lutGuard = null;
             try {
                 await Task.Run(() => {
@@ -1727,6 +1800,7 @@ namespace D65Cal {
                             Meter = meter,
                             Stop = ct,
                             Log = AddLog,
+                            OnMissingBlack = PromptMissingBlack,
                             BackendLabel = (meter is Argyll) ? ((Argyll)meter).BackendLabel : "VirtualTv",
                             SignalAuditFingerprint = lastSignalAudit != null ? lastSignalAudit.SummaryLine : "",
                             CheckLutIntegrity = stage => lutGuard != null ? lutGuard.VerifyStillLinear(stage) : "",
@@ -1741,8 +1815,8 @@ namespace D65Cal {
                         eng.AnchorSdr(true);
                     }
                 });
-                setup.MeasuredWhite = cfg.MeasuredWhite;
-                setup.MeasuredBlack = cfg.MeasuredBlack;
+                setup.CopySdrAnchor(cfg);
+                anchorSuccess = cfg.HasSdrAnchor;
                 drawer.UpdateAnchorLabel();
                 RefreshAllCharts();
             } catch (Exception ex) {
@@ -1752,19 +1826,33 @@ namespace D65Cal {
                 if (owns && meter != null) try { meter.Dispose(); } catch { }
                 if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
                 CloseSurface(); running.Dispose(); running = null;
-                SetBusy(false, "Ancoraggio SDR aggiornato.");
+                if (!anchorSuccess) {
+                    setup.ClearSdrAnchor();
+                    drawer.UpdateAnchorLabel();
+                }
+                SetBusy(false, anchorSuccess ? "Ancoraggio SDR aggiornato · " + cfg.BlackReferenceLabel : "Ancoraggio SDR non acquisito.");
             }
         }
         void SetBusy(bool isBusy, string status = null) {
             btnStop.IsEnabled = isBusy;
+            btnReadCont.IsEnabled = !isBusy || continuousActive;
+            for (int i = 0; i < pages.Length; i++)
+                pages[i].IsEnabled = !isBusy || (continuousActive && (i == 5 || i == 6));
+            if (!isBusy && closeAfterRun) Dispatcher.BeginInvoke(new Action(Close));
             btnReadSingle.IsEnabled = !isBusy;
             btnReadSeries.IsEnabled = !isBusy;
             btnBottomAuto.IsEnabled = !isBusy;
             if (cbWorkflow != null) cbWorkflow.IsEnabled = !isBusy;
-            if (drawer != null) drawer.SetSessionLocked(isBusy);
+            chkCmsStim75.IsEnabled = !isBusy;
+            if (drawer != null) drawer.SetSessionLocked(isBusy, continuousActive);
             drawer.BtnTvVerify.IsEnabled = !isBusy;
             drawer.BtnTvPair.IsEnabled = !isBusy;
             UpdateHardwareLeds();
+            if (!isBusy && patternExpired) {
+                patternExpired = false;
+                status = "Watchdog scaduto. Pattern spento per timeout o limite di esposizione HDR (45 s).";
+                if (!closeAfterRun) MessageBox.Show(this, status, "Protezione pattern", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
             if (status != null) txtLiveAdvice.Text = status;
         }
 
@@ -1792,6 +1880,18 @@ namespace D65Cal {
                 "Uscita " + (string.IsNullOrEmpty(cfg.Panel) ? "Display esterno" : cfg.Panel) + " · " + cfg.Context + summary +
                 "\nVerificare modalità SDR/HDR Windows e posizione sonda. ESC interrompe.\n\nAvviare i pattern?",
                 "Conferma Pattern HDMI", MessageBoxButton.YesNo, MessageBoxImage.Information, MessageBoxResult.Yes) == MessageBoxResult.Yes;
+        }
+
+        BlackFailureAction PromptMissingBlack(string reason) {
+            return ShowSafeDialog(() => {
+                if (running == null || running.IsCancellationRequested) return BlackFailureAction.Abort;
+                var answer = MessageBox.Show(this, "Nessuna misura valida del nero. " + reason +
+                    "\n\nSì · Ripeti la misura del nero.\nNo · Prosegui con 0,012 nit come riferimento sostitutivo HCFR." +
+                    "\nAnnulla · Interrompi. Puoi scegliere il nero manuale in Targets.",
+                    "Nero SDR non acquisito", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel);
+                if (answer == MessageBoxResult.Yes) return BlackFailureAction.Retry;
+                return answer == MessageBoxResult.No ? BlackFailureAction.UseReference : BlackFailureAction.Abort;
+            });
         }
 
         InstabilityAction PromptOnInstability(Patch p, Reading r) {
@@ -1823,7 +1923,16 @@ namespace D65Cal {
             if (!cfg.Hardware) return;
             var scr = DisplayInfo.FindScreen(cfg.Panel);
             cfg.Panel = scr.DeviceName;
-            Dispatcher.Invoke(() => { surface = new PatternWindow(cfg, scr, cts); surface.Open(); });
+            Dispatcher.Invoke(() => {
+                cts.Token.ThrowIfCancellationRequested();
+                surface = new PatternWindow(cfg, scr, cts);
+                surface.OnExpired = () => {
+                    patternExpired = true;
+                    txtLiveAdvice.Text = "Watchdog scaduto. Pattern spento, operazione interrotta.";
+                    AddLog(txtLiveAdvice.Text);
+                };
+                surface.Open();
+            });
         }
 
         void CloseSurface() {
@@ -1874,6 +1983,7 @@ namespace D65Cal {
             if (!ConfirmHardware(cfg)) return;
             running = new CancellationTokenSource();
             var ct = running.Token;
+            ddc.Clear();
             continuousActive = true;
             btnReadCont.Content = "■ Ferma Continua";
             btnReadCont.Style = (Style)Resources["DangerButton"];
@@ -1887,6 +1997,10 @@ namespace D65Cal {
                     lutGuard = TryCreateLutGuard(cfg);
                     Patch last = null;
                     while (!ct.IsCancellationRequested && continuousActive) {
+                        // Only the acquisition worker consumes the command, never during a probe read.
+                        if (ddc.ApplyBetweenReadings(ct, cfg.Delay)) {
+                            Dispatcher.Invoke(() => { if (continuousActive) drawer.SetSessionLocked(true, true); });
+                        }
                         Patch cur = activePatch;
                         if (cfg.Hardware && surface != null && cur != last) {
                             Dispatcher.Invoke(() => surface.PaintPatch(cur));
@@ -1896,6 +2010,8 @@ namespace D65Cal {
                         if (meter == null) { if (ct.WaitHandle.WaitOne(250)) break; continue; }
                         VerifyLutOrThrow(lutGuard, "prima di Continua (" + cur.Name + ")");
                         V xyz = meter.Read(cur, ct);
+                        ct.ThrowIfCancellationRequested();
+                        if (cfg.Hardware) Dispatcher.Invoke(() => surface.RearmAfterRead());
                         VerifyLutOrThrow(lutGuard, "dopo Continua (" + cur.Name + ")");
                         var r = new Reading(cfg, cur, new[] { xyz }, "Continua");
                         Dispatcher.Invoke(() => UpdateLiveTelemetry(r));
@@ -1910,6 +2026,7 @@ namespace D65Cal {
                 if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
                 CloseSurface();
                 continuousActive = false;
+                ddc.Clear();
                 btnReadCont.Content = "⟳ Continua";
                 btnReadCont.Style = (Style)Resources["BaseButton"];
                 running.Dispose(); running = null;
@@ -1926,7 +2043,11 @@ namespace D65Cal {
 
             running = new CancellationTokenSource();
             var ct = running.Token;
-            if (phase == "Prima") preReadings.Clear();
+            bool seriesCompleted = false;
+            if (phase == "Prima") {
+                preReadings.Clear();
+                preRefWhite = preRefBlack = double.NaN;
+            }
             else if (phase == "Dopo") postReadings.Clear();
             else if (kind == 4) ccReadings.Clear();
             liveReadings.Clear(); allRows.Clear(); greyRows.Clear(); colorRows.Clear();
@@ -1949,16 +2070,21 @@ namespace D65Cal {
                             bool lockToPre = phase == "Dopo" && !cfg.Hdr && cfg.RelativeSdr && !double.IsNaN(preRefWhite) && (bool)Dispatcher.Invoke(new Func<bool>(() => chkLockPreWhite.IsChecked == true));
                             if (lockToPre) {
                                 cfg.MeasuredWhite = preRefWhite;
-                                if (!double.IsNaN(preRefBlack)) cfg.MeasuredBlack = preRefBlack;
+                                cfg.BlackFallback = preBlackFallback;
+                                cfg.OverrideSdrBlack = preBlackManual;
+                                if (preBlackManual) cfg.Black = preRefBlack;
+                                cfg.MeasuredBlack = preBlackManual || preBlackFallback ? double.NaN : preRefBlack;
                             } else if (!cfg.Hdr && cfg.RelativeSdr && !cfg.PatternOnly && (kind == 1 || kind == 11 || !cfg.HasSdrAnchor)) {
                                 engine.AnchorSdr(true);
                                 Dispatcher.Invoke(() => {
-                                    setup.MeasuredWhite = cfg.MeasuredWhite;
-                                    setup.MeasuredBlack = cfg.MeasuredBlack;
+                                    setup.CopySdrAnchor(cfg);
                                     drawer.UpdateAnchorLabel();
                                 });
                             }
-                            if (phase == "Prima") { preRefWhite = cfg.EffectiveWhite; preRefBlack = cfg.EffectiveBlack; }
+                            if (phase == "Prima") {
+                                preRefWhite = cfg.EffectiveWhite; preRefBlack = cfg.EffectiveBlack;
+                                preBlackFallback = cfg.BlackFallback; preBlackManual = cfg.OverrideSdrBlack || !cfg.RelativeSdr;
+                            }
                             else if (phase == "Dopo") { postRefWhite = cfg.EffectiveWhite; postRefBlack = cfg.EffectiveBlack; }
                             report.PreRefWhite = preRefWhite;
                             report.PostRefWhite = postRefWhite;
@@ -2008,6 +2134,7 @@ namespace D65Cal {
                         }
                     }
                 });
+                seriesCompleted = true;
                 AddLog("Serie completata: " + phase + " (" + totalPatches + " patch) → " + lastReportPath);
             } catch (Exception ex) {
                 CloseSurface();
@@ -2016,7 +2143,7 @@ namespace D65Cal {
                 if (owns && meter != null) try { meter.Dispose(); } catch { }
                 if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
                 CloseSurface(); running.Dispose(); running = null;
-                SetBusy(false, "Completata · " + phase);
+                SetBusy(false, (seriesCompleted ? "Completata · " : "Interrotta · ") + phase);
                 RefreshAllCharts();
             }
         }
@@ -2088,6 +2215,7 @@ namespace D65Cal {
                             preRefWhite = cfg.EffectiveWhite;
                             postRefWhite = cfg.EffectiveWhite;
                             preRefBlack = cfg.EffectiveBlack;
+                            preBlackFallback = cfg.BlackFallback; preBlackManual = cfg.OverrideSdrBlack || !cfg.RelativeSdr;
                             postRefBlack = cfg.EffectiveBlack;
                             report.PreRefWhite = preRefWhite;
                             report.PostRefWhite = postRefWhite;
@@ -2095,8 +2223,7 @@ namespace D65Cal {
                             report.PostRefBlack = postRefBlack;
                             finalStatus = engine.Accepted ? "Completata · accettata" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato");
                             Dispatcher.Invoke(() => {
-                                setup.MeasuredWhite = cfg.MeasuredWhite;
-                                setup.MeasuredBlack = cfg.MeasuredBlack;
+                                setup.CopySdrAnchor(cfg);
                                 drawer.UpdateAnchorLabel();
                                 txtAutoStage.Text = engine.Accepted ? "Calibrazione completata e accettata" : (dryRun ? "Dry-run completato · ripristinato" : "Ripristinato · miglioramento insufficiente");
                                 txtAutoStats.Text = string.Format(CultureInfo.InvariantCulture, "RMS {0:F4} → {1:F4} · {2} prove ({3} patch)", engine.Before, engine.After, engine.Trials, engine.PatchReads);
@@ -2137,6 +2264,7 @@ namespace D65Cal {
                 C = cfg,
                 Meter = meter,
                 Record = report.Record,
+                OnMissingBlack = PromptMissingBlack,
                 Log = m => { report.Log(m); AddLog(m); },
                 Stop = ct,
                 BackendLabel = backend,
@@ -2206,16 +2334,16 @@ namespace D65Cal {
             txtLivePatch.Text = r.P.Name;
             string cctTxt = double.IsNaN(r.Temperature) ? "—"
                 : r.Temperature.ToString("F0", inv) + " K" + (double.IsNaN(r.Duv) ? "" : " (" + r.Duv.ToString("+0.0000;-0.0000", inv) + ")");
-            txtLiveMetrics.Text = string.Format(inv, "Y: {0:F2} nit ({1:F2})  ·  CCT: {2}  ·  xy: {3}",
+            txtLiveMetrics.Text = string.Format(inv, "Y: {0:F4} nit ({1:F2})  ·  CCT: {2}  ·  xy: {3}",
                 r.XYZ.Y, r.P.Target.Y, cctTxt,
                 double.IsNaN(r.xyY.X) ? "—" : r.xyY.X.ToString("F4", inv) + "/" + r.xyY.Y.ToString("F4", inv));
-            txtLiveDelta.Text = "ΔE " + r.Delta.ToString("F2", inv);
-            var dBrush = r.Delta <= (setup.Hdr ? 2.0 : 1.5) ? StudioTheme.Good : r.Delta <= (setup.Hdr ? 4.0 : 3.0) ? StudioTheme.Warn : StudioTheme.Bad;
+            txtLiveDelta.Text = double.IsNaN(r.Delta) ? "ΔE —" : "ΔE " + r.Delta.ToString("F2", inv);
+            var dBrush = double.IsNaN(r.Delta) ? StudioTheme.Warn : r.Delta <= (setup.Hdr ? 2.0 : 1.5) ? StudioTheme.Good : r.Delta <= (setup.Hdr ? 4.0 : 3.0) ? StudioTheme.Warn : StudioTheme.Bad;
             txtLiveDelta.Foreground = dBrush;
             liveDeltaBadge.BorderBrush = dBrush;
             txtLiveAdvice.Text = (r.Flag != "" ? "[" + r.Flag + "] " : "") + r.Advice;
 
-            if (r.P.Grey && r.XYZ.Y > 0.02) {
+            if (r.P.Grey && !double.IsNaN(r.Delta) && r.XYZ.Y > 0.02) {
                 liveBarR.SetPercent(r.Balance.X);
                 liveBarG.SetPercent(r.Balance.Y);
                 liveBarB.SetPercent(r.Balance.Z);
@@ -2261,12 +2389,16 @@ namespace D65Cal {
             // Page 2 & 3: Dynamic Range & FALD (photometric black/white/contrast includes DarkChromaUncertain!)
             dynGamma.SetData(active, null, setup);
             dynDe.SetData(active, null, setup);
-            var greys = active.Where(r => r.P.Grey && r.XYZ.Y >= 0 && r.Quality != ReadingQuality.Unstable).ToList();
+            var greys = active.Where(r => r.P.Grey && r.XYZ.Y >= 0 && (r.IsPhotometricValid || r.Quality == ReadingQuality.BelowMeterFloor)).ToList();
+            kpiDynBlack.Text = kpiDynWhite.Text = kpiDynContrast.Text = "—";
+            kpiDynContrast.ToolTip = null;
             if (greys.Count >= 2) {
                 double minY = greys.Min(r => r.XYZ.Y), maxY = greys.Max(r => r.XYZ.Y);
                 kpiDynBlack.Text = minY.ToString("F4", inv);
                 kpiDynWhite.Text = maxY.ToString("F1", inv);
-                kpiDynContrast.Text = minY > 1e-5 ? string.Format(inv, "{0:N0} : 1", maxY / minY) : "∞ : 1";
+                bool indicative = greys.Any(r => r.Quality == ReadingQuality.BelowMeterFloor);
+                kpiDynContrast.Text = minY > 0 ? string.Format(inv, "{0}{1:N0} : 1", indicative ? "≈ " : "", maxY / minY) : "N/D";
+                if (indicative) kpiDynContrast.ToolTip = "Contrasto indicativo. Nero sotto soglia, dipendente dal pattern e dal local dimming (FALD).";
             }
             faldEotf.SetData(active, null, setup);
             faldDe.SetData(active, null, setup);

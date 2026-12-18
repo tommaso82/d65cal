@@ -54,6 +54,8 @@ namespace D65Cal {
         public double CurrentRms;
     }
 
+    public enum BlackFailureAction { Abort, Retry, UseReference }
+
     public class Engine {
         public Setup C;
         public IMeter Meter;
@@ -64,6 +66,7 @@ namespace D65Cal {
         public Action<CalibrationProgress> Progress;
         public Action<ReplicaProgress> OnReplicaProgress;
         public Func<Patch, Reading, InstabilityAction> OnPersistentInstability;
+        public Func<string, BlackFailureAction> OnMissingBlack;
         public Func<string> CheckSignalHealth;
         public Func<string, string> CheckLutIntegrity;
         public int MaxInstabilityRetries = 2;
@@ -230,7 +233,7 @@ namespace D65Cal {
                 V[] cachedRaw;
                 if (anchorRawCache.TryGetValue(key, out cachedRaw) && cachedRaw != null && cachedRaw.Length > 0) {
                     var reused = new Reading(C, p, cachedRaw, phase);
-                    if (reused.IsPhotometricValid) {
+                    if (reused.IsPhotometricValid || reused.Quality == ReadingQuality.BelowMeterFloor) {
                         AnchorCacheHits++;
                         PatchReads++;
                         int patchIdx = CurrentPatchIndex > 0 ? CurrentPatchIndex : 1;
@@ -331,6 +334,11 @@ namespace D65Cal {
             if (C.Hdr || !C.RelativeSdr || Meter == null) return;
             Stop.ThrowIfCancellationRequested();
             ClearAnchorCache();
+            if (includeBlack) {
+                C.MeasuredBlack = double.NaN;
+                C.BlackFallback = false;
+                includeBlack = !C.OverrideSdrBlack;
+            }
 
             bool fast1x = !forceStrict && C.Strategy == AcquisitionStrategy.Fast1x;
             int nW = fast1x ? 1 : Math.Max(2, C.RepeatsFor(C.EffectiveWhite));
@@ -391,34 +399,56 @@ namespace D65Cal {
                     CurrentPatchIndex = 2;
                     int targetNB = fast1x ? 1 : C.RepeatsFor(0.0);
                     Patch blackPatch = Patterns.Gray(C, 0);
-                    if (Display != null) Display(blackPatch);
                     var bSamples = new List<V>();
-                    var bWatch = Stopwatch.StartNew();
-                    for (int i = 0; i < targetNB; i++) {
-                        Stop.ThrowIfCancellationRequested();
-                        double preMean, preSig;
-                        ComputeRunningYStats(bSamples, out preMean, out preSig);
-                        EmitReplica("Ancoraggio", "Nero 0%", 2, 2, i + 1, targetNB,
-                            bWatch.Elapsed.TotalSeconds, preMean, preSig, 0, 0);
-                        try {
-                            string bLbl = string.Format(CultureInfo.InvariantCulture, "replica {0}/{1} su Ancoraggio Nero 0%", i + 1, targetNB);
-                            V bx = ReadWithPatchBudget(blackPatch, bWatch, patchLimitMs, bLbl);
-                            if (!double.IsNaN(bx.Y) && !double.IsInfinity(bx.Y) && bx.Y >= 0.0 && bx.Y < C.EffectiveWhite * 0.15) {
-                                bSamples.Add(bx);
+                    while (true) {
+                        string failure = "XYZ non validi o luminanza del nero fuori intervallo.";
+                        if (Display != null) Display(blackPatch);
+                        var bWatch = Stopwatch.StartNew();
+                        for (int i = 0; i < targetNB; i++) {
+                            Stop.ThrowIfCancellationRequested();
+                            double preMean, preSig;
+                            ComputeRunningYStats(bSamples, out preMean, out preSig);
+                            EmitReplica("Ancoraggio", "Nero 0%", 2, 2, i + 1, targetNB,
+                                bWatch.Elapsed.TotalSeconds, preMean, preSig, 0, 0);
+                            try {
+                                string bLbl = string.Format(CultureInfo.InvariantCulture, "replica {0}/{1} su Ancoraggio Nero 0%", i + 1, targetNB);
+                                V bx = ReadWithPatchBudget(blackPatch, bWatch, patchLimitMs, bLbl);
+                                if (bx.Min >= 0 && !double.IsInfinity(bx.Max) && bx.Y < C.Ceiling && bx.Y < C.EffectiveWhite * 0.15) {
+                                    bSamples.Add(bx);
+                                    if (Log != null) Log(string.Format(CultureInfo.InvariantCulture,
+                                        "Nero 0% · replica {0} · XYZ {1:R} {2:R} {3:R}", i + 1, bx.X, bx.Y, bx.Z));
+                                }
+                            } catch (OperationCanceledException) {
+                                throw;
+                            } catch (InvalidOperationException) {
+                                // Never swallow confirmed LUT interference or hard safety abort!
+                                throw;
+                            } catch (TimeoutException ex) {
+                                failure = ex.Message;
+                                break;
+                            } catch (IOException ex) {
+                                failure = ex.Message;
+                            } catch (InvalidDataException ex) {
+                                failure = ex.Message;
                             }
-                        } catch (OperationCanceledException) {
-                            throw;
-                        } catch (InvalidOperationException) {
-                            // Never swallow confirmed LUT interference or hard safety abort!
-                            throw;
-                        } catch (TimeoutException) {
-                            if (bSamples.Count > 0) break; // Keep already-acquired valid black samples if timeout hits late
-                            throw;
-                        } catch { /* Keep remaining valid black samples */ }
-                        double curMean, curSig;
-                        ComputeRunningYStats(bSamples, out curMean, out curSig);
-                        EmitReplica("Ancoraggio", "Nero 0%", 2, 2, i + 1, targetNB,
-                            bWatch.Elapsed.TotalSeconds, curMean, curSig, 0, 0);
+                            double curMean, curSig;
+                            ComputeRunningYStats(bSamples, out curMean, out curSig);
+                            EmitReplica("Ancoraggio", "Nero 0%", 2, 2, i + 1, targetNB,
+                                bWatch.Elapsed.TotalSeconds, curMean, curSig, 0, 0);
+                        }
+                        Stop.ThrowIfCancellationRequested();
+                        if (bSamples.Count > 0) break;
+                        var choice = OnMissingBlack == null ? BlackFailureAction.Abort : OnMissingBlack(failure);
+                        Stop.ThrowIfCancellationRequested();
+                        if (choice == BlackFailureAction.Retry) continue;
+                        if (choice == BlackFailureAction.UseReference) {
+                            C.BlackFallback = true;
+                            if (Log != null) Log("Nero non acquisito. Sostituzione autorizzata · " + failure);
+                            break;
+                        }
+                        C.ClearSdrAnchor();
+                        ClearAnchorCache();
+                        throw new InvalidDataException("Nessuna lettura valida del nero. " + failure);
                     }
                     nB = bSamples.Count;
                     if (bSamples.Count > 0) {
@@ -435,21 +465,16 @@ namespace D65Cal {
                         }
                         if (!forceStrict) {
                             var bCheck = new Reading(C, blackPatch, bSamples.ToArray(), "Ancoraggio");
-                            if (bCheck.IsPhotometricValid) {
+                            if (bCheck.IsPhotometricValid || bCheck.Quality == ReadingQuality.BelowMeterFloor) {
                                 anchorCacheGamma = C.EffectiveGamma;
                                 anchorRawCache[AnchorCacheKey(blackPatch)] = bSamples.ToArray();
                             }
                         }
-                    } else {
-                        // Never silently retain a stale MeasuredBlack from a previous session if all new reads failed!
-                        C.MeasuredBlack = double.NaN;
-                        if (Log != null) {
-                            Log(string.Format(CultureInfo.InvariantCulture,
-                                "ATTENZIONE · tutte le {0} letture Nero 0% non valide: ripristino nero nominale {1:F4} nit", targetNB, C.Black));
-                        }
                     }
                 }
                 if (Log != null) {
+                    Log("Riferimento nero SDR · " + C.BlackReferenceLabel +
+                        (C.MeasuredBlack < C.Floor ? " · Y misurata sotto soglia. Contrasto indicativo, dipendente dal pattern e dal FALD." : ""));
                     string bSigTxt = double.IsNaN(bSigma) ? "" : (", σ=" + bSigma.ToString("F4", CultureInfo.InvariantCulture));
                     Log(string.Format(CultureInfo.InvariantCulture,
                         "Ancoraggio SDR Relative Y · Bianco = {0:F2} nit ({1}x, σ={2:F3}) · Nero = {3:F4} nit ({4}x{5})",
