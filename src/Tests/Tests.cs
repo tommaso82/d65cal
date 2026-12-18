@@ -4073,6 +4073,269 @@ namespace D65Cal {
             }
         }
 
+        sealed class SyntheticLinearEvaluator : IAdioWb2Evaluator {
+            public AdioWb2State Current;
+            public double[,] J80; // 3x6: u'(milli), v'(milli), dY(%)
+            public double[,] J30;
+            public double[] BaseRes80; // [u, v, eYRef]
+            public double[] BaseRes30;
+            public double BaseW100 = 123.0;
+            public double TargetY80 = 71.0;
+            public double TargetY30 = 6.85;
+            public int DropCandidateAtCall = -1;
+            public int CandidateCallCount;
+            public Action<int> OnMeasureHook;
+
+            public void ApplyState(AdioWb2State state) {
+                for (int i = 0; i < 6; i++) {
+                    if (state[i] < state.MinBound(i) || state[i] > state.MaxBound(i))
+                        throw new ArgumentOutOfRangeException("state");
+                }
+                Current = state;
+            }
+
+            public AdioObservation MeasureGray(AdioWb2State curState, double ire, string phase, double baselineYPre, bool isCandidateProbe) {
+                if (isCandidateProbe) {
+                    CandidateCallCount++;
+                    if (OnMeasureHook != null) OnMeasureHook(CandidateCallCount);
+                    if (CandidateCallCount == DropCandidateAtCall) return null;
+                }
+                bool hi = ire >= 50.0;
+                var j = hi ? J80 : J30;
+                var b = hi ? BaseRes80 : BaseRes30;
+                double targetY = hi ? TargetY80 : TargetY30;
+                double ru = b[0], rv = b[1], dyPct = b[2];
+                for (int c = 0; c < 6; c++) {
+                    ru += j[0, c] * curState[c];
+                    rv += j[1, c] * curState[c];
+                    dyPct += j[2, c] * curState[c];
+                }
+                V d65Uv = Science.UV(Science.D65);
+                double u = d65Uv.X + ru / 1000.0;
+                double v = d65Uv.Y + rv / 1000.0;
+                double y = targetY * (1.0 + dyPct / 100.0);
+                double denom = 6.0 * u - 16.0 * v + 12.0;
+                double x = 9.0 * u / denom;
+                double yy = 4.0 * v / denom;
+                V xyz = new V(x, yy, y).ToXYZ();
+                V bal = Science.From709.Apply(xyz) * (100.0 / Math.Max(1e-6, xyz.Y));
+                return AdioObservation.FromRawReplicas(curState, ire, 0, new[] { xyz, xyz, xyz }, targetY, d65Uv, 0.0, bal, baselineYPre);
+            }
+
+            public double MeasureWhite100(AdioWb2State curState, string phase) {
+                double dyPct = BaseRes80[2];
+                for (int c = 0; c < 6; c++) dyPct += J80[2, c] * curState[c];
+                return BaseW100 * (1.0 + dyPct / 100.0);
+            }
+
+            public void ReportProgress(string detail, double currentUvMilli, int physicalMoves, int patchReads) { }
+            public void Log(string message) { }
+        }
+
+        static double MaxAbsDiffMat(double[,] a, double[,] b) {
+            double max = 0.0;
+            for (int i = 0; i < a.GetLength(0); i++)
+                for (int j = 0; j < a.GetLength(1); j++)
+                    max = Math.Max(max, Math.Abs(a[i, j] - b[i, j]));
+            return max;
+        }
+
+        static double MaxOrthoErr(double[,] q) {
+            int m = q.GetLength(0), n = q.GetLength(1);
+            double max = 0.0;
+            for (int i = 0; i < n; i++) {
+                for (int j = 0; j < n; j++) {
+                    double dot = 0.0;
+                    for (int r = 0; r < m; r++) dot += q[r, i] * q[r, j];
+                    max = Math.Max(max, Math.Abs(dot - (i == j ? 1.0 : 0.0)));
+                }
+            }
+            return max;
+        }
+
+        static void AdioMathUnitTests() {
+            // 1. Exact analytical XYZ -> (u', v') covariance propagation verified against central finite differences
+            {
+                V mean = Science.D65 * 71.08 + new V(1.2, -0.4, -2.1);
+                double[,] covXyz = {
+                    { 0.040, 0.012, -0.005 },
+                    { 0.012, 0.030,  0.008 },
+                    { -0.005, 0.008, 0.055 }
+                };
+                var analytical = AdioObservation.PropagateXyzCovarianceToUv(mean, covXyz);
+                double h = 1e-6;
+                var gNum = new double[2, 3];
+                V[] eps = { new V(h, 0, 0), new V(0, h, 0), new V(0, 0, h) };
+                for (int k = 0; k < 3; k++) {
+                    V uvP = Science.UV(mean + eps[k]);
+                    V uvM = Science.UV(mean - eps[k]);
+                    gNum[0, k] = (uvP.X - uvM.X) / (2.0 * h);
+                    gNum[1, k] = (uvP.Y - uvM.Y) / (2.0 * h);
+                }
+                var numCov = new double[2, 2];
+                for (int i = 0; i < 2; i++)
+                    for (int j = 0; j < 2; j++)
+                        for (int p = 0; p < 3; p++)
+                            for (int q = 0; q < 3; q++)
+                                numCov[i, j] += gNum[i, p] * covXyz[p, q] * gNum[j, q];
+                Assert(MaxAbsDiffMat(analytical, numCov) < 1e-12, "C1 analytical XYZ->uv covariance matches finite differences (<1e-12)");
+            }
+
+            // 2. Pure-C# Jacobi SVD on 2x2, 3x3 (cond=100), 3x2 tall, 2x3 wide, and rank-1 collinear matrices
+            {
+                double[][,] mats = {
+                    new double[,] { { 3.0, 0.0 }, { 0.0, 1.5 } },
+                    new double[,] { { 0.495939, -0.044168 }, { -0.014747, -0.843516 } },
+                    new double[,] { { 10.0, 2.0, -1.0 }, { 2.0, 1.0, 0.3 }, { -1.0, 0.3, 0.15 } },
+                    new double[,] { { 1.0, 2.0 }, { 3.0, 4.0 }, { 5.0, 7.0 } },
+                    new double[,] { { 0.50, -0.55, -0.04 }, { -0.01, 0.65, -0.84 } }
+                };
+                for (int mi = 0; mi < mats.Length; mi++) {
+                    var svd = SmallLinearAlgebra.ComputeSvd(mats[mi]);
+                    Assert(MaxAbsDiffMat(svd.Reconstruct(), mats[mi]) < 1e-12, "C1 SVD reconstruction matrix #" + mi);
+                    Assert(MaxOrthoErr(svd.U) < 1e-12, "C1 SVD U orthonormal #" + mi);
+                    Assert(MaxOrthoErr(svd.V) < 1e-12, "C1 SVD V orthonormal #" + mi);
+                    Assert(svd.NumericalRank == svd.K, "C1 SVD full rank #" + mi);
+                }
+                // Exact cond=100 matrix via orthogonal rotation
+                double th = 0.7;
+                double c = Math.Cos(th), s = Math.Sin(th);
+                double[,] cond100 = {
+                    { c * c * 100.0 + s * s * 1.0, c * s * (100.0 - 1.0) },
+                    { c * s * (100.0 - 1.0), s * s * 100.0 + c * c * 1.0 }
+                };
+                var svd100 = SmallLinearAlgebra.ComputeSvd(cond100);
+                Near(svd100.ConditionNumber, 100.0, 1e-9);
+
+                // Rank-1 collinear 3x2 matrix
+                double[,] rank1 = { { 2.0, 4.0 }, { -1.0, -2.0 }, { 3.0, 6.0 } };
+                var svdR1 = SmallLinearAlgebra.ComputeSvd(rank1);
+                Assert(svdR1.NumericalRank == 1 && double.IsInfinity(svdR1.ConditionNumber), "C1 SVD detects rank-1 collinearity");
+                Assert(MaxAbsDiffMat(svdR1.Reconstruct(), rank1) < 1e-12 && MaxOrthoErr(svdR1.U) < 1e-12, "C1 rank-1 SVD orthonormal");
+            }
+
+            // 3. AdioLocalModel: exact linear recovery, strict unobserved-column exclusion, collinear detection, local downweight
+            {
+                var minB = new[] { -50, -50, -50, -50, -50, -50 };
+                var maxB = new[] { 50, 50, 50, 50, 50, 50 };
+                var ev = new SyntheticLinearEvaluator {
+                    J80 = new double[,] {
+                        {  0.50, -0.55, -0.04, 0, 0, 0 },
+                        { -0.02,  0.65, -0.84, 0, 0, 0 },
+                        { -0.45,  0.75,  0.06, 0, 0, 0 }
+                    },
+                    J30 = new double[3, 6],
+                    BaseRes80 = new[] { -3.0, 2.5, 0.0 },
+                    BaseRes30 = new[] { 0.0, 0.0, 0.0 }
+                };
+                var model = new AdioLocalModel();
+                var s0 = new AdioWb2State(new[] { 0, 0, 0, 0, 0, 0 }, minB, maxB);
+                var o0 = ev.MeasureGray(s0, 80, "Base", double.NaN, false); o0.SequenceIndex = 1;
+                double baseY = o0.MeanXyz.Y;
+                model.AddObservation(o0);
+
+                // Move ONLY R -> B MUST remain Observed=false (no hallucinated zeros!)
+                var sR = s0.WithSingle(0, 2);
+                var oR = ev.MeasureGray(sR, 80, "R", baseY, false); oR.SequenceIndex = 2;
+                model.AddObservation(oR);
+                var fitOnlyR = model.FitBlock(oR, new[] { 0, 2 });
+                Assert(fitOnlyR.IsControlObserved(0) && !fitOnlyR.IsControlObserved(2), "C1 unobserved B control stays marked unobserved");
+                Assert(!fitOnlyR.HasFullChromaticRank(new[] { 0, 2 }), "C1 partial subspace does not claim full rank");
+
+                // Add orthogonal B probe -> exact Jacobian recovery
+                var sRB = sR.WithSingle(2, -2);
+                var oRB = ev.MeasureGray(sRB, 80, "B", baseY, false); oRB.SequenceIndex = 3;
+                model.AddObservation(oRB);
+                var fitRB = model.FitBlock(oRB, new[] { 0, 2 });
+                Assert(fitRB.HasFullChromaticRank(new[] { 0, 2 }), "C1 R+B probes yield full rank 2");
+                Near(fitRB.J[0, 0], 0.50, 0.01);
+                Near(fitRB.J[1, 2], -0.84, 0.01);
+                Near(fitRB.J[2, 0], -0.45, 0.01);
+
+                // Collinear probes only: (dR, dB) = (2, 2) and (4, 4) -> DesignRank == 1!
+                var colModel = new AdioLocalModel();
+                colModel.AddObservation(o0);
+                var sC1 = new AdioWb2State(new[] { 2, 0, 2, 0, 0, 0 }, minB, maxB);
+                var oC1 = ev.MeasureGray(sC1, 80, "C1", baseY, false); oC1.SequenceIndex = 2;
+                colModel.AddObservation(oC1);
+                var sC2 = new AdioWb2State(new[] { 4, 0, 4, 0, 0, 0 }, minB, maxB);
+                var oC2 = ev.MeasureGray(sC2, 80, "C2", baseY, false); oC2.SequenceIndex = 3;
+                colModel.AddObservation(oC2);
+                var fitCol = colModel.FitBlock(oC2, new[] { 0, 2 });
+                Assert(fitCol.DesignRank == 1 && !fitCol.HasFullChromaticRank(new[] { 0, 2 }), "C1 collinear R/B design rejected as rank-1");
+            }
+
+            // 4. Determinism, asymmetric bounds, single unstable drop resilience, and conditional G triggers
+            {
+                var minB = new[] { -2, -10, -15, -10, -10, -10 };
+                var maxB = new[] {  1,  10,   3,  10,  10,  10 }; // Asymmetric! R saturates at +1
+                Func<int, SyntheticLinearEvaluator> mkSat = dropAt => new SyntheticLinearEvaluator {
+                    J80 = new double[,] {
+                        {  0.50, -0.50, -0.02, 0, 0, 0 },
+                        { -0.01,  0.50, -0.80, 0, 0, 0 },
+                        {  0.02,  0.10,  0.01, 0, 0, 0 } // Low Y coupling so bound saturation triggers G cleanly
+                    },
+                    J30 = new double[,] {
+                        { 0, 0, 0,  0.50, -0.45, -0.02 },
+                        { 0, 0, 0, -0.02,  0.45, -0.75 },
+                        { 0, 0, 0,  0.05,  0.15,  0.02 }
+                    },
+                    BaseRes80 = new[] { -2.8, 1.6, 0.0 }, // Needs R ~ +5.6 -> blocked at R=+1 -> triggers G saturation!
+                    BaseRes30 = new[] { -1.5, 1.8, 0.0 },
+                    DropCandidateAtCall = dropAt
+                };
+                var init = new AdioWb2State(new[] { 0, 0, 0, 0, 0, 0 }, minB, maxB);
+                var r1 = new AdioWb2Optimizer(mkSat(-1), AdioGuards.PreRegisteredSdrV1()).Run(init, 80, 30, 123.0, CancellationToken.None);
+                var r2 = new AdioWb2Optimizer(mkSat(-1), AdioGuards.PreRegisteredSdrV1()).Run(init, 80, 30, 123.0, CancellationToken.None);
+                Assert(r1.FinalState.SameAs(r2.FinalState) && r1.Telemetry.Moves.Count == r2.Telemetry.Moves.Count,
+                    "C1 ADIO v1 is bit-deterministic");
+                Assert(r1.Telemetry.HighGreenActivated && r1.Telemetry.HighGreenTrigger == AdioGreenTrigger.RegisterBoundSaturation,
+                    "C1 R bound saturation triggers conditional G (got " + r1.Telemetry.HighGreenTrigger + ")");
+                Assert(r1.Telemetry.FinalUv80Milli < 1.2 && r1.Telemetry.FinalUv30Milli < 2.0,
+                    "C1 ADIO converged with asymmetric bounds & G compensation");
+
+                // Resilient single unstable candidate drop
+                var rDrop = new AdioWb2Optimizer(mkSat(2), AdioGuards.PreRegisteredSdrV1()).Run(init, 80, 30, 123.0, CancellationToken.None);
+                Assert(rDrop.Telemetry.UnstableDrops == 1 && rDrop.Telemetry.FinalUv80Milli < 1.2,
+                    "C1 ADIO survives single unstable drop and still converges");
+            }
+
+            // 5. Explicit PhotometricGuardLimit stop on physically impossible panel + CancellationToken handling
+            {
+                var minB = new[] { -50, -50, -50, -50, -50, -50 };
+                var maxB = new[] { 50, 50, 50, 50, 50, 50 };
+                // Impossible panel: R reduces u' error but drops Y by -2.0%/step; G has zero effect on Y (cannot compensate!)
+                var evImp = new SyntheticLinearEvaluator {
+                    J80 = new double[,] {
+                        {  0.50,  0.00,  0.00, 0, 0, 0 },
+                        {  0.00,  0.05, -0.80, 0, 0, 0 },
+                        { -2.00,  0.00,  0.00, 0, 0, 0 }
+                    },
+                    J30 = new double[,] {
+                        { 0, 0, 0, 0.50, 0, 0 },
+                        { 0, 0, 0, 0, 0, -0.80 },
+                        { 0, 0, 0, 0, 0, 0 }
+                    },
+                    BaseRes80 = new[] { -4.0, 0.0, 0.0 },
+                    BaseRes30 = new[] { 0.0, 0.0, 0.0 }
+                };
+                var init = new AdioWb2State(new[] { 0, 0, 0, 0, 0, 0 }, minB, maxB);
+                var resImp = new AdioWb2Optimizer(evImp, AdioGuards.PreRegisteredSdrV1()).Run(init, 80, 30, 123.0, CancellationToken.None);
+                Assert(resImp.Telemetry.HighStopReason == AdioStopReason.PhotometricGuardLimit
+                    && resImp.Telemetry.OverallStopReason == AdioStopReason.PhotometricGuardLimit,
+                    "C1 impossible panel terminates explicitly with PhotometricGuardLimit (got " + resImp.Telemetry.HighStopReason + ")");
+                Assert(Math.Abs(resImp.Telemetry.FinalDriftY80Pct) <= 2.5, "C1 PhotometricGuardLimit never violates delta_Y,80");
+
+                // CancellationToken test
+                var cts = new CancellationTokenSource();
+                var evCancel = new SyntheticLinearEvaluator {
+                    J80 = evImp.J80, J30 = evImp.J30, BaseRes80 = new[] { -3.0, 2.0, 0.0 }, BaseRes30 = new[] { 0.0, 0.0, 0.0 },
+                    OnMeasureHook = n => { if (n == 2) cts.Cancel(); }
+                };
+                Throws<OperationCanceledException>(() => new AdioWb2Optimizer(evCancel, AdioGuards.PreRegisteredSdrV1()).Run(init, 80, 30, 123.0, cts.Token));
+            }
+        }
+
         [STAThread]
         public static int Main(string[] args) {
             Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
@@ -4120,6 +4383,7 @@ namespace D65Cal {
                 FaseA1Tests();
                 FaseA2Tests();
                 FaseA3Tests();
+                AdioMathUnitTests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
                     foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {
