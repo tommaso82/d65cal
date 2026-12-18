@@ -3801,6 +3801,129 @@ namespace D65Cal {
             }
         }
 
+        sealed class SpikingMeter : IMeter {
+            readonly IMeter inner;
+            readonly Func<Patch, int, V, V> tamper;
+            int readIndex;
+            public SpikingMeter(IMeter inner, Func<Patch, int, V, V> tamper) {
+                this.inner = inner;
+                this.tamper = tamper;
+            }
+            public V Read(Patch p, CancellationToken cancel) {
+                readIndex++;
+                V v = inner.Read(p, cancel);
+                return tamper == null ? v : tamper(p, readIndex, v);
+            }
+            public void Dispose() { }
+        }
+
+        static void FaseA1Tests() {
+            // 1. Single unstable candidate probe during WB2 AutoCal is discarded (rolled back) without aborting the session
+            {
+                var cfg = new Setup { Hdr = false, RelativeSdr = true, Limit = 60, Repeat = 3, DarkRepeat = 3, Meter = "SIM" };
+                var tv = new VirtualTv(cfg);
+                int spikeWindowStart = -1;
+                int probeReads = 0;
+                int anchorUpdatedCalls = 0;
+                double anchoredWhiteSeen = double.NaN;
+                // Spike ONLY the first candidate probe on 80% IRE (during all 3 attempts: initial + 2 auto retries -> 9 reads)
+                var meter = new SpikingMeter(tv, (p, idx, v) => {
+                    if (p.Grey && Math.Abs(p.Ire - 80.0) < 0.1) {
+                        probeReads++;
+                        // First 3 reads are "Base" for WB2; reads 4..12 are the 1st candidate probe (3 reps x 3 attempts)
+                        if (probeReads == 4) spikeWindowStart = probeReads;
+                        if (spikeWindowStart > 0 && probeReads >= spikeWindowStart && probeReads < spikeWindowStart + 9) {
+                            return (probeReads % 2 == 0) ? v * 1.45 : v * 0.65;
+                        }
+                    }
+                    return v;
+                });
+                using (var rep = new Report(cfg, "Test A1 Single Unstable Candidate Drop")) {
+                    var eng = new Engine {
+                        C = cfg,
+                        Meter = meter,
+                        AbortOnInstability = true,
+                        MaxInstabilityRetries = 2,
+                        MaxConsecutiveCandidateDrops = 3,
+                        Log = rep.Log,
+                        Record = rep.Record,
+                        OnAnchorUpdated = s => { anchorUpdatedCalls++; anchoredWhiteSeen = s.EffectiveWhite; }
+                    };
+                    var opts = new CalibrationOptions { RunEotf = false, RunWb2 = true, RunWb20 = false, RunCms = false };
+                    eng.Auto(tv, rep.FileName("backup.json"), opts);
+                    Assert(anchorUpdatedCalls == 1 && anchoredWhiteSeen > 50.0, "A1 OnAnchorUpdated fired with real white");
+                    Assert(eng.UnstableCandidateDrops == 1, "A1 single unstable candidate probe dropped cleanly (got " + eng.UnstableCandidateDrops + ")");
+                    Assert(eng.Accepted && eng.After < eng.Before, "A1 session completed and accepted despite 1 unstable candidate");
+                    rep.Complete("OK");
+                }
+            }
+
+            // 2. Three consecutive unstable candidate probes abort safely and roll back to original TV state
+            {
+                var cfg = new Setup { Hdr = false, RelativeSdr = true, Limit = 60, Repeat = 3, DarkRepeat = 3, Meter = "SIM" };
+                var tv = new VirtualTv(cfg);
+                int[] orig = tv.Snapshot();
+                int probeReads = 0;
+                var meter = new SpikingMeter(tv, (p, idx, v) => {
+                    if (p.Grey && Math.Abs(p.Ire - 80.0) < 0.1) {
+                        probeReads++;
+                        if (probeReads >= 4) return (probeReads % 2 == 0) ? v * 1.50 : v * 0.60;
+                    }
+                    return v;
+                });
+                using (var rep = new Report(cfg, "Test A1 Consecutive Unstable Abort")) {
+                    var eng = new Engine {
+                        C = cfg,
+                        Meter = meter,
+                        AbortOnInstability = true,
+                        MaxInstabilityRetries = 1,
+                        MaxConsecutiveCandidateDrops = 3,
+                        Log = rep.Log,
+                        Record = rep.Record
+                    };
+                    var opts = new CalibrationOptions { RunEotf = false, RunWb2 = true, RunWb20 = false, RunCms = false };
+                    Throws<InvalidOperationException>(() => eng.Auto(tv, rep.FileName("backup.json"), opts));
+                    Assert(eng.UnstableCandidateDrops == 3, "A1 aborted exactly on 3rd consecutive unstable candidate");
+                    Assert(tv.Snapshot().SequenceEqual(orig), "A1 TV rolled back to original state after 3 consecutive drops");
+                    rep.Complete("ABORTED");
+                }
+            }
+
+            // 3. Strict critical verification phase invokes OnPersistentInstability (Retry recovers; Skip fails closed)
+            {
+                var cfg = new Setup { Hdr = false, RelativeSdr = true, Repeat = 3, DarkRepeat = 3, Meter = "SIM" };
+                var tv = new VirtualTv(cfg);
+                int calls = 0;
+                int promptCount = 0;
+                var meter = new SpikingMeter(tv, (p, idx, v) => {
+                    calls++;
+                    if (calls <= 6) return (calls % 2 == 0) ? v * 1.5 : v * 0.5;
+                    return v;
+                });
+                var eng = new Engine {
+                    C = cfg,
+                    Meter = meter,
+                    AbortOnInstability = true,
+                    MaxInstabilityRetries = 1,
+                    OnPersistentInstability = (p, r) => { promptCount++; return InstabilityAction.Retry; }
+                };
+                var ok = eng.SampleCore(Patterns.Gray(cfg, 80), "Prima", true, false, true, false);
+                Assert(promptCount == 1 && ok.IsAutoCalValid, "A1 strict critical phase retries via operator callback and recovers");
+
+                // Skip in strict critical phase MUST fail closed
+                int calls2 = 0;
+                var meter2 = new SpikingMeter(tv, (p, idx, v) => { calls2++; return (calls2 % 2 == 0) ? v * 1.5 : v * 0.5; });
+                var eng2 = new Engine {
+                    C = cfg,
+                    Meter = meter2,
+                    AbortOnInstability = true,
+                    MaxInstabilityRetries = 0,
+                    OnPersistentInstability = (p, r) => InstabilityAction.Skip
+                };
+                Throws<InvalidOperationException>(() => eng2.SampleCore(Patterns.Gray(cfg, 80), "Finale", true, false, true, false));
+            }
+        }
+
         [STAThread]
         public static int Main(string[] args) {
             Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
@@ -3845,6 +3968,7 @@ namespace D65Cal {
             AuditGridTests();
             Q90RegressionTests();
                 BlackReferenceTests();
+                FaseA1Tests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
                     foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {

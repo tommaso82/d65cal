@@ -104,12 +104,12 @@ namespace D65Cal {
         double preRefBlack = double.NaN;
         bool preBlackFallback, preBlackManual, preBelow;
         string preConditions, setupConditions;
-        Setup preSetup, postSetup;
+        Setup preSetup, postSetup, activeSessionSetup;
         bool lastHdr, lastMultipoint;
 
         void ClearPair() {
             preConditions = null;
-            preSetup = postSetup = null;
+            preSetup = postSetup = activeSessionSetup = null;
             preRefWhite = postRefWhite = preRefBlack = postRefBlack = double.NaN;
             preReadings.Clear(); postReadings.Clear();
         }
@@ -1980,6 +1980,20 @@ namespace D65Cal {
             });
         }
 
+        InstabilityAction PromptOnAutoCalInstability(Patch p, Reading r) {
+            return ShowSafeDialog(() => {
+                string msg = string.Format(CultureInfo.InvariantCulture,
+                    "Il patch critico di AutoCal \"{0}\" è rimasto INSTABILE dopo i tentativi automatici.\n" +
+                    "Deviazione Y: σ = {1:F4} nit · Rumore ΔE = {2:F2}\n\n" +
+                    "• Sì = Riprova questo patch ora (mantiene la sessione)\n" +
+                    "• No = Interrompi AutoCal e ripristina lo stato TV originale (fail-closed)",
+                    p.Name, r.Sigma, r.Noise);
+                var ans = MessageBox.Show(this, msg, "Letture Instabili · AutoCal",
+                    MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.Yes);
+                return ans == MessageBoxResult.Yes ? InstabilityAction.Retry : InstabilityAction.Abort;
+            });
+        }
+
         IMeter AcquireMeter(Setup cfg, CancellationToken ct, out bool owns) {
             if (!cfg.Hardware) { cfg.Meter = "VirtualTv"; owns = false; return sim; }
             if (cfg.PatternOnly) { cfg.Meter = "Solo Pattern"; owns = false; return null; }
@@ -2168,10 +2182,15 @@ namespace D65Cal {
                             } else if (!cfg.Hdr && cfg.RelativeSdr && !cfg.PatternOnly && (phase == "Prima" || phase == "Dopo" || kind == 1 || kind == 11 || !cfg.HasSdrAnchor)) {
                                 engine.AnchorSdr(true);
                                 Dispatcher.Invoke(() => {
+                                    activeSessionSetup = cfg.Clone();
+                                    if (phase == "Prima") preSetup = cfg.Clone();
+                                    else if (phase == "Dopo") postSetup = cfg.Clone();
                                     setup.CopySdrAnchor(cfg);
                                     RebuildActivePatch();
                                     drawer.UpdateAnchorLabel();
                                 });
+                            } else {
+                                Dispatcher.Invoke(() => { activeSessionSetup = cfg.Clone(); });
                             }
                             if (phase == "Prima") {
                                 preRefWhite = cfg.EffectiveWhite; preRefBlack = cfg.EffectiveBlack;
@@ -2310,6 +2329,19 @@ namespace D65Cal {
                         });
                         var engine = BuildEngine(cfg, meter, report, ct, lutGuard);
                         engine.AbortOnInstability = true;
+                        engine.OnPersistentInstability = PromptOnAutoCalInstability;
+                        engine.OnAnchorUpdated = anchored => Dispatcher.Invoke(() => {
+                            activeSessionSetup = anchored.Clone();
+                            preSetup = anchored.Clone();
+                            preRefWhite = anchored.EffectiveWhite;
+                            preRefBlack = anchored.EffectiveBlack;
+                            if (anchored.Hardware == setup.Hardware && !setup.PatternOnly) {
+                                setup.CopySdrAnchor(anchored);
+                                RebuildActivePatch();
+                            }
+                            drawer.UpdateAnchorLabel();
+                        });
+                        Dispatcher.Invoke(() => { activeSessionSetup = cfg.Clone(); });
                         if (realTv && baselineAudit != null) {
                             engine.CheckSignalHealth = () => SignalAudit.DetectDrift(baselineAudit, SignalAudit.Inspect(cfg.Panel, cfg.Hdr));
                         }
@@ -2333,7 +2365,7 @@ namespace D65Cal {
                             report.PostRefBlack = postRefBlack;
                             finalStatus = engine.Accepted ? "Completata · accettata" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato");
                             Dispatcher.Invoke(() => {
-                                preSetup = postSetup = cfg.Clone();
+                                preSetup = postSetup = activeSessionSetup = cfg.Clone();
                                 if (cfg.Hardware == setup.Hardware && !setup.PatternOnly) {
                                     setup.CopySdrAnchor(cfg);
                                     RebuildActivePatch();
@@ -2483,12 +2515,14 @@ namespace D65Cal {
         void RefreshAllCharts() {
             var inv = CultureInfo.InvariantCulture;
             var active = liveReadings.Count > 0 ? liveReadings : (postReadings.Count > 0 ? postReadings : preReadings);
+            var preChartSetup = preSetup ?? activeSessionSetup ?? setup;
+            var liveChartSetup = postSetup ?? activeSessionSetup ?? preSetup ?? setup;
 
             // Page 1: Pre-Cal
-            preCie.SetData(preReadings, null, setup);
-            preRgb.SetData(preReadings, null, setup);
-            preGamma.SetData(preReadings, null, setup);
-            preDe.SetData(preReadings, null, setup);
+            preCie.SetData(preReadings, null, preChartSetup);
+            preRgb.SetData(preReadings, null, preChartSetup);
+            preGamma.SetData(preReadings, null, preChartSetup);
+            preDe.SetData(preReadings, null, preChartSetup);
             if (preReadings.Count > 0) {
                 var ps = Metrics.Summarize(preReadings);
                 if (ps.HasData) {
@@ -2505,13 +2539,13 @@ namespace D65Cal {
             }
 
             // Page 2 & 3: Dynamic Range & FALD (photometric black/white/contrast includes DarkChromaUncertain!)
-            dynGamma.SetData(active, null, setup);
-            dynDe.SetData(active, null, setup);
+            dynGamma.SetData(active, null, liveChartSetup);
+            dynDe.SetData(active, null, liveChartSetup);
             var greys = active.Where(r => r.P.Grey && r.XYZ.Y >= 0 && (r.IsPhotometricValid || r.Quality == ReadingQuality.BelowMeterFloor)).ToList();
             kpiDynBlack.Text = kpiDynWhite.Text = kpiDynContrast.Text = "—";
             kpiDynContrast.ToolTip = null;
-            var dark = greys.LastOrDefault(r => r.P.Codes.Max == setup.Code(0));
-            var white = greys.LastOrDefault(r => r.IsPhotometricValid && r.P.Codes.Min == setup.Code(1));
+            var dark = greys.LastOrDefault(r => r.P.Codes.Max == liveChartSetup.Code(0));
+            var white = greys.LastOrDefault(r => r.IsPhotometricValid && r.P.Codes.Min == liveChartSetup.Code(1));
             if (dark != null && white != null && dark.P.Area == white.P.Area && dark.P.Back == white.P.Back) {
                 double minY = dark.XYZ.Y, maxY = white.XYZ.Y;
                 kpiDynBlack.Text = minY.ToString("F4", inv);
@@ -2520,45 +2554,45 @@ namespace D65Cal {
                 kpiDynContrast.Text = minY > 0 ? string.Format(inv, "{0}{1:N0} : 1", indicative ? "≈ " : "", maxY / minY) : "N/D";
                 if (indicative) kpiDynContrast.ToolTip = "Contrasto indicativo. Nero sotto soglia, dipendente dal pattern e dal local dimming (FALD).";
             }
-            faldEotf.SetData(active, null, setup);
-            faldDe.SetData(active, null, setup);
+            faldEotf.SetData(active, null, liveChartSetup);
+            faldDe.SetData(active, null, liveChartSetup);
 
             // Page 4 & 5: Luminance & Grayscale
-            lumGamma.SetData(active, null, setup);
-            lumRgb.SetData(active, null, setup);
-            gsRgb.SetData(active, null, setup);
-            gsGamma.SetData(active, null, setup);
-            gsDe.SetData(active, null, setup);
+            lumGamma.SetData(active, null, liveChartSetup);
+            lumRgb.SetData(active, null, liveChartSetup);
+            gsRgb.SetData(active, null, liveChartSetup);
+            gsGamma.SetData(active, null, liveChartSetup);
+            gsDe.SetData(active, null, liveChartSetup);
 
             // Page 6: Color & CMS
             cmsCie.UseUv = chkCmsUv.IsChecked == true;
             cmsCie.ZoomD65 = chkCmsZoom.IsChecked == true;
-            cmsCie.SetData(active, null, setup);
-            cmsSat.SetData(active, null, setup);
+            cmsCie.SetData(active, null, liveChartSetup);
+            cmsSat.SetData(active, null, liveChartSetup);
 
             // Page 7: Staged Calibration
             var autoMain = postReadings.Count > 0 ? postReadings : active;
             var autoPre = preReadings.Count > 0 && autoMain != preReadings ? preReadings : null;
-            autoCie.SetData(autoMain, autoPre, setup);
-            autoRgb.SetData(autoMain, autoPre, setup);
-            autoGamma.SetData(autoMain, autoPre, setup);
-            autoDe.SetData(autoMain, autoPre, setup);
+            autoCie.SetData(autoMain, autoPre, liveChartSetup);
+            autoRgb.SetData(autoMain, autoPre, liveChartSetup);
+            autoGamma.SetData(autoMain, autoPre, liveChartSetup);
+            autoDe.SetData(autoMain, autoPre, liveChartSetup);
 
             // Page 8: ColorChecker 24
             var ccSrc = ccReadings.Count > 0 ? ccReadings : active.Where(r => r.P.Name.StartsWith("CC ", StringComparison.OrdinalIgnoreCase)).ToList();
-            ccGrid.SetData(ccSrc, null, setup);
-            ccCie.SetData(ccSrc, null, setup);
-            ccDe.SetData(ccSrc, null, setup);
+            ccGrid.SetData(ccSrc, null, liveChartSetup);
+            ccCie.SetData(ccSrc, null, liveChartSetup);
+            ccDe.SetData(ccSrc, null, liveChartSetup);
 
             // Page 9: Post-Cal & Pre/Post Report
             var resData = postReadings.Count > 0 ? postReadings : active;
             var overlay = chkPostOverlay.IsChecked == true && preReadings.Count > 0 && resData != preReadings && Metrics.ComparePaired(preReadings, resData).Comparable ? preReadings : null;
             postCie.UseUv = chkPostUv.IsChecked == true;
             postCie.ZoomD65 = chkPostZoom.IsChecked == true;
-            postCie.SetData(resData, overlay, setup);
-            postRgb.SetData(resData, overlay, setup);
-            postGamma.SetData(resData, overlay, setup);
-            postDe.SetData(resData, overlay, setup);
+            postCie.SetData(resData, overlay, liveChartSetup);
+            postRgb.SetData(resData, overlay, liveChartSetup);
+            postGamma.SetData(resData, overlay, liveChartSetup);
+            postDe.SetData(resData, overlay, liveChartSetup);
 
             if (postReadings.Count > 0) {
                 PairedComparison postCmp = null;

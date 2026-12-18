@@ -69,7 +69,9 @@ namespace D65Cal {
         public Func<string, BlackFailureAction> OnMissingBlack;
         public Func<string> CheckSignalHealth;
         public Func<string, string> CheckLutIntegrity;
+        public Action<Setup> OnAnchorUpdated;
         public int MaxInstabilityRetries = 2;
+        public int MaxConsecutiveCandidateDrops = 3;
         public bool AbortOnInstability;
         public CancellationToken Stop;
         public int CurrentPatchIndex;
@@ -80,12 +82,14 @@ namespace D65Cal {
         public int Trials;
         public int PatchReads;
         public int InstabilityRetries;
+        public int UnstableCandidateDrops;
         public int AnchorCacheHits;
         public double Before;
         public double After;
         public bool Accepted;
 
         double floor;
+        int consecutiveCandidateDrops;
         double anchorCacheGamma = double.NaN;
         readonly Dictionary<string, V[]> anchorRawCache = new Dictionary<string, V[]>(StringComparer.OrdinalIgnoreCase);
 
@@ -222,6 +226,11 @@ namespace D65Cal {
         }
 
         public Reading Sample(Patch p, string phase, bool forceStrict, bool allowAnchorReuse) {
+            return SampleCore(p, phase, forceStrict, allowAnchorReuse, false, false);
+        }
+
+        internal Reading SampleCore(Patch p, string phase, bool forceStrict, bool allowAnchorReuse,
+            bool allowOperatorPromptInStrict, bool allowCandidateDrop) {
             Stop.ThrowIfCancellationRequested();
 
             // Safe anchor reuse: ONLY in non-AutoCal series when physical PatchKey + gamma + context + meter + CCSS + signal fingerprint match!
@@ -285,7 +294,7 @@ namespace D65Cal {
                     continue;
                 }
 
-                if (!forceStrict && allowRetry && OnPersistentInstability != null) {
+                if ((!forceStrict || allowOperatorPromptInStrict) && !allowCandidateDrop && allowRetry && OnPersistentInstability != null) {
                     var action = OnPersistentInstability(p, r);
                     if (action == InstabilityAction.Retry) {
                         InstabilityRetries++;
@@ -295,11 +304,15 @@ namespace D65Cal {
                         }
                         continue;
                     }
-                    if (action == InstabilityAction.Abort) {
+                    if (action == InstabilityAction.Abort || (forceStrict && action == InstabilityAction.Skip)) {
                         throw new InvalidOperationException("Serie interrotta per letture instabili su " + p.Name +
                             " (σ=" + r.Sigma.ToString("F3", CultureInfo.InvariantCulture) + " nit, ΔE noise=" + r.Noise.ToString("F2", CultureInfo.InvariantCulture) + ").");
                     }
-                    break; // Skip: keep flagged reading for diagnostic transparency, excluded from stats
+                    break; // Skip (non-strict series only): keep flagged reading for diagnostic transparency, excluded from stats
+                }
+
+                if (allowCandidateDrop) {
+                    break; // Caller discards only this candidate probe and tracks consecutive drops.
                 }
 
                 if (AbortOnInstability) {
@@ -520,7 +533,7 @@ namespace D65Cal {
                     throw new InvalidOperationException("Fuori regione PQ operativa (>" + hdrMaxOp.ToString("0", CultureInfo.InvariantCulture) + " nit)");
                 }
                 // AutoCal ALWAYS forces strict multi-sample verification (never Fast1x, never anchor cache reuse!)
-                var r = Sample(p, phase, true, false);
+                var r = SampleCore(p, phase, true, false, true, false);
                 if (!r.IsAutoCalValid) {
                     string reason = !string.IsNullOrEmpty(r.Flag) ? r.Flag : r.Quality.ToString();
                     throw new InvalidDataException(reason + " · correzione annullata");
@@ -531,6 +544,49 @@ namespace D65Cal {
             }
             floor = Math.Max(C.Hdr ? 0.04 : 0.015, Math.Sqrt(noise / seq.Count) * 0.55);
             return Math.Sqrt(cost / seq.Count);
+        }
+
+        internal bool TryScoreCandidate(List<Patch> seq, string phase, out double score, out List<Reading> readings) {
+            score = double.NaN;
+            readings = new List<Reading>(seq.Count);
+            double cost = 0.0;
+            double noise = 0.0;
+            double hdrMaxOp = Math.Max(205.0, Math.Min(C.Ceiling * 1.05, Math.Max(C.HdrLinearPeak, C.HdrDiffuseWhite * 1.05)));
+            TotalPatchCount = seq.Count;
+            for (int i = 0; i < seq.Count; i++) {
+                Patch p = seq[i];
+                CurrentPatchIndex = i + 1;
+                if (C.Hdr && p.Linear.Max > hdrMaxOp) {
+                    throw new InvalidOperationException("Fuori regione PQ operativa (>" + hdrMaxOp.ToString("0", CultureInfo.InvariantCulture) + " nit)");
+                }
+                var r = SampleCore(p, phase, true, false, false, true);
+                if (r.Quality == ReadingQuality.Unstable) {
+                    UnstableCandidateDrops++;
+                    consecutiveCandidateDrops++;
+                    if (Log != null) {
+                        Log(string.Format(CultureInfo.InvariantCulture,
+                            "Prova candidata scartata per lettura instabile su {0} (σ={1:F3} nit, noise={2:F2} ΔE · scarto consecutivo {3}/{4})",
+                            p.Name, r.Sigma, r.Noise, consecutiveCandidateDrops, Math.Max(1, MaxConsecutiveCandidateDrops)));
+                    }
+                    if (consecutiveCandidateDrops >= Math.Max(1, MaxConsecutiveCandidateDrops)) {
+                        throw new InvalidOperationException(string.Format(CultureInfo.InvariantCulture,
+                            "Troppi patch candidati consecutivamente instabili ({0}) su {1} (σ={2:F3} nit, noise={3:F2} ΔE). Verifica sonda/FALD o Attesa (ms).",
+                            consecutiveCandidateDrops, p.Name, r.Sigma, r.Noise));
+                    }
+                    return false;
+                }
+                if (!r.IsAutoCalValid) {
+                    string reason = !string.IsNullOrEmpty(r.Flag) ? r.Flag : r.Quality.ToString();
+                    throw new InvalidDataException(reason + " · correzione annullata");
+                }
+                readings.Add(r);
+                cost += r.Delta * r.Delta;
+                noise += r.Noise * r.Noise;
+            }
+            consecutiveCandidateDrops = 0;
+            floor = Math.Max(C.Hdr ? 0.04 : 0.015, Math.Sqrt(noise / seq.Count) * 0.55);
+            score = Math.Sqrt(cost / seq.Count);
+            return true;
         }
 
         double Score(List<Patch> seq, string phase) {
@@ -587,7 +643,13 @@ namespace D65Cal {
                     if (trial == start) continue;
                     tx.Set(idx, trial);
                     applied = trial;
-                    double sc = Score(anchors, "Prova " + (++Trials));
+                    double sc;
+                    List<Reading> unusedCand;
+                    if (!TryScoreCandidate(anchors, "Prova " + (++Trials), out sc, out unusedCand)) {
+                        tx.Set(idx, start);
+                        applied = start;
+                        continue;
+                    }
                     if (Improves(baseline, baseFloor, sc, floor) && sc < bestTrialScore) {
                         bestTrialScore = sc;
                         bestFloor = floor;
@@ -648,6 +710,8 @@ namespace D65Cal {
 
             Trials = 0;
             PatchReads = 0;
+            UnstableCandidateDrops = 0;
+            consecutiveCandidateDrops = 0;
             Accepted = false;
             ClearAnchorCache(); // Never reuse pre-DDC cached readings during AutoCal!
 
@@ -657,6 +721,7 @@ namespace D65Cal {
                 EmitProgress("Ancoraggio SDR", "Misura bianco 100% e nero 0% reali (Relative Y)", 0, 5, 0);
                 AnchorSdr(true, true); // AutoCal always uses strict multi-sample anchor
                 C.ValidateSdrReference();
+                if (OnAnchorUpdated != null) OnAnchorUpdated(C.Clone());
             }
             var independent = Patterns.Fit(C, true);
             int[] state = tv.Snapshot();
