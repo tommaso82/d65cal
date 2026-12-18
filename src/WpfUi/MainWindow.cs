@@ -200,7 +200,7 @@ namespace D65Cal {
         CheckBox chkCmsStim75, chkCmsUv, chkCmsZoom;
 
         // Page 7: Staged Automatic Calibration
-        CheckBox chkStageEotf, chkStageWb2, chkStageWb20, chkStageCms, chkAutoRealTv;
+        CheckBox chkStageEotf, chkStageWb2, chkStageWb20, chkStageCms, chkAutoRealTv, chkAdioWb2, chkMeasurePostBlack;
         TextBlock txtAutoStage, txtAutoStats;
         ProgressBar pbAuto;
         CieChart autoCie; RgbBalanceChart autoRgb; GammaChart autoGamma; DeltaChart autoDe;
@@ -915,14 +915,27 @@ namespace D65Cal {
         UIElement BuildPage7StagedCal() {
             var dock = new DockPanel();
             var ctrl = new DockPanel();
-            var checks = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            chkStageEotf = new CheckBox { Content = "1 · EOTF/Ombre", IsChecked = true, Margin = new Thickness(0, 0, 12, 0) };
-            chkStageWb2 = new CheckBox { Content = "2 · WB 2pt", IsChecked = true, Margin = new Thickness(0, 0, 12, 0) };
-            chkStageWb20 = new CheckBox { Content = "3 · WB 20pt", IsChecked = false, Margin = new Thickness(0, 0, 12, 0) };
-            chkStageCms = new CheckBox { Content = "4 · CMS 6 Assi", IsChecked = true, Margin = new Thickness(0, 0, 14, 0) };
-            chkAutoRealTv = new CheckBox { Content = "Samsung TV Reale", IsEnabled = false };
+            var checks = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            chkStageEotf = new CheckBox { Content = "1 · EOTF/Ombre", IsChecked = true, Margin = new Thickness(0, 0, 12, 2) };
+            chkStageWb2 = new CheckBox { Content = "2 · WB 2pt", IsChecked = true, Margin = new Thickness(0, 0, 12, 2) };
+            chkStageWb20 = new CheckBox { Content = "3 · WB 20pt", IsChecked = false, Margin = new Thickness(0, 0, 12, 2) };
+            chkStageCms = new CheckBox { Content = "4 · CMS 6 Assi", IsChecked = true, Margin = new Thickness(0, 0, 14, 2) };
+            chkAdioWb2 = new CheckBox {
+                Content = "ADIO v1 WB2 (SDR sperim.)",
+                IsChecked = false,
+                Margin = new Thickness(0, 0, 14, 2),
+                ToolTip = "Motore inverso discreto sperimentale per WB 2pt SDR con guardie fotometriche pre-registrate (δ_Y,tot +0,5 pp, δ_W -2,0%)."
+            };
+            chkMeasurePostBlack = new CheckBox {
+                Content = "Ri-misura B_post 0%",
+                IsChecked = false,
+                Margin = new Thickness(0, 0, 14, 2),
+                ToolTip = "Opzionale: ri-misura il nero 0% IRE a fine calibrazione SDR per la decomposizione fotometrica (altrimenti eredita B_0 e lo dichiara)."
+            };
+            chkAutoRealTv = new CheckBox { Content = "Samsung TV Reale", IsEnabled = false, Margin = new Thickness(0, 0, 8, 2) };
             checks.Children.Add(chkStageEotf); checks.Children.Add(chkStageWb2); checks.Children.Add(chkStageWb20);
-            checks.Children.Add(chkStageCms); checks.Children.Add(chkAutoRealTv);
+            checks.Children.Add(chkStageCms); checks.Children.Add(chkAdioWb2); checks.Children.Add(chkMeasurePostBlack);
+            checks.Children.Add(chkAutoRealTv);
 
             var btns = new StackPanel { Orientation = Orientation.Horizontal };
             var bDry = new Button { Content = "Dry-Run (ripristina)", Margin = new Thickness(0, 0, 6, 0) };
@@ -1201,6 +1214,14 @@ namespace D65Cal {
             bool canRealAuto = setup.Hardware && !setup.PatternOnly && unlocked;
             chkAutoRealTv.IsEnabled = canRealAuto;
             if (!canRealAuto) chkAutoRealTv.IsChecked = false;
+            if (chkAdioWb2 != null) {
+                chkAdioWb2.IsEnabled = !setup.Hdr;
+                if (setup.Hdr) chkAdioWb2.IsChecked = false;
+            }
+            if (chkMeasurePostBlack != null) {
+                chkMeasurePostBlack.IsEnabled = !setup.Hdr && setup.RelativeSdr;
+                if (setup.Hdr || !setup.RelativeSdr) chkMeasurePostBlack.IsChecked = false;
+            }
 
             if (modePill != null && txtModePill != null) {
                 if (!setup.Hardware) {
@@ -2283,6 +2304,8 @@ namespace D65Cal {
                 RunWb2 = chkStageWb2.IsChecked == true,
                 RunWb20 = chkStageWb20.IsChecked == true,
                 RunCms = chkStageCms.IsChecked == true,
+                UseAdioWb2 = !cfg.Hdr && chkAdioWb2 != null && chkAdioWb2.IsChecked == true,
+                MeasurePostBlack = !cfg.Hdr && cfg.RelativeSdr && chkMeasurePostBlack != null && chkMeasurePostBlack.IsChecked == true,
                 DryRun = dryRun
             };
             if (opts.RunWb20) {
@@ -2347,8 +2370,12 @@ namespace D65Cal {
                         }
                         engine.Progress = prog => Dispatcher.BeginInvoke(new Action(() => {
                             txtAutoStage.Text = prog.Stage + " · " + prog.Detail;
-                            txtAutoStats.Text = string.Format(CultureInfo.InvariantCulture, "Fase {0}/{1} · {2} prove ({3} patch) · RMS {4:F3} → {5:F3}",
-                                prog.StageIndex, prog.StageCount, prog.Trials, prog.PatchReads, prog.BeforeRms, prog.CurrentRms);
+                            string mLbl = string.IsNullOrEmpty(prog.CurrentMetricLabel) ? "RMS" : prog.CurrentMetricLabel;
+                            txtAutoStats.Text = mLbl == "RMS"
+                                ? string.Format(CultureInfo.InvariantCulture, "Fase {0}/{1} · {2} prove ({3} patch) · RMS {4:F3} → {5:F3}",
+                                    prog.StageIndex, prog.StageCount, prog.Trials, prog.PatchReads, prog.BeforeRms, prog.CurrentRms)
+                                : string.Format(CultureInfo.InvariantCulture, "Fase {0}/{1} · {2} mosse ({3} patch) · Pre RMS {4:F3} · Locale {5:F2} {6}",
+                                    prog.StageIndex, prog.StageCount, prog.Trials, prog.PatchReads, prog.BeforeRms, prog.CurrentRms, mLbl);
                             pbAuto.Value = prog.StageCount > 0 ? Math.Min(100, 100.0 * prog.StageIndex / prog.StageCount) : 0;
                         }));
                         string finalStatus = "Ripristinato";
@@ -2364,6 +2391,7 @@ namespace D65Cal {
                             report.PreRefBlack = preRefBlack;
                             report.PostRefBlack = postRefBlack;
                             report.DomainVerification = engine.LastDomainVerification;
+                            report.AdioTelemetry = engine.LastAdioTelemetry;
                             finalStatus = engine.Accepted ? "Completata · accettata" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato");
                             Dispatcher.Invoke(() => {
                                 preSetup = postSetup = activeSessionSetup = cfg.Clone();

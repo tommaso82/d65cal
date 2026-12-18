@@ -14,11 +14,13 @@ namespace D65Cal {
         public bool RunWb20;
         public bool RunCms;
         public bool DryRun;
+        public bool UseAdioWb2;
         public double Wb2HighIreSdr;
         public double Wb2LowIreSdr;
         public bool MeasurePostBlack;
         public bool EnforceDomainGate;
         public DomainGateCriteria DomainGate;
+        public AdioGuards AdioGuards;
 
         public CalibrationOptions() {
             RunEotf = true;
@@ -26,11 +28,13 @@ namespace D65Cal {
             RunWb20 = false;
             RunCms = true;
             DryRun = false;
+            UseAdioWb2 = false;
             Wb2HighIreSdr = 80.0;
             Wb2LowIreSdr = 30.0;
             MeasurePostBlack = false;
             EnforceDomainGate = false;
             DomainGate = null;
+            AdioGuards = null;
         }
     }
 
@@ -62,6 +66,7 @@ namespace D65Cal {
         public int PatchReads;
         public double BeforeRms;
         public double CurrentRms;
+        public string CurrentMetricLabel;
     }
 
     public enum BlackFailureAction { Abort, Retry, UseReference }
@@ -101,6 +106,7 @@ namespace D65Cal {
         public PhotometricAnchor PostAnchor { get; private set; }
         public PhotometricDecomposition LastPhotometricDecomposition { get; private set; }
         public DomainVerificationResult LastDomainVerification { get; private set; }
+        public AdioTelemetry LastAdioTelemetry { get; private set; }
 
         double floor;
         int consecutiveCandidateDrops;
@@ -608,7 +614,7 @@ namespace D65Cal {
             return Score(seq, phase, out unused);
         }
 
-        void EmitProgress(string stage, string detail, int sIdx, int sCount, double currentRms) {
+        void EmitProgress(string stage, string detail, int sIdx, int sCount, double currentRms, string metricLabel = "RMS") {
             if (Progress == null) return;
             Progress(new CalibrationProgress {
                 Stage = stage,
@@ -619,7 +625,8 @@ namespace D65Cal {
                 Limit = C.Limit,
                 PatchReads = PatchReads,
                 BeforeRms = Before,
-                CurrentRms = currentRms
+                CurrentRms = currentRms,
+                CurrentMetricLabel = metricLabel
             });
         }
 
@@ -752,7 +759,7 @@ namespace D65Cal {
                     state[idx] = bestVal;
                     best = bestTrialScore;
                     preferredSign = move;
-                    EmitProgress(stageName, VirtualTv.Label(idx) + " = " + bestVal + " (EOTF " + best.ToString("F2", CultureInfo.InvariantCulture) + "%)", stageIdx, stageCount, best);
+                    EmitProgress(stageName, VirtualTv.Label(idx) + " = " + bestVal + " (EOTF " + best.ToString("F2", CultureInfo.InvariantCulture) + "%)", stageIdx, stageCount, best, "EOTF%");
                     if (lastDir != 0 && move * lastDir < 0) step = Math.Max(1, step / 2);
                     lastDir = move;
                 } else {
@@ -824,6 +831,59 @@ namespace D65Cal {
             };
         }
 
+        sealed class EngineAdioEvaluator : IAdioWb2Evaluator {
+            readonly Engine eng;
+            readonly Transaction tx;
+            readonly int[] state;
+            readonly int stageIdx;
+            readonly int stageCount;
+
+            public EngineAdioEvaluator(Engine eng, Transaction tx, int[] state, int stageIdx, int stageCount) {
+                this.eng = eng;
+                this.tx = tx;
+                this.state = state;
+                this.stageIdx = stageIdx;
+                this.stageCount = stageCount;
+            }
+
+            public void ApplyState(AdioWb2State target) {
+                for (int i = 0; i < 6; i++) {
+                    if (state[i] != target[i]) {
+                        tx.Set(i, target[i]);
+                        state[i] = target[i];
+                    }
+                }
+            }
+
+            public AdioObservation MeasureGray(AdioWb2State curState, double ire, string phase, double baselineYPre, bool isCandidateProbe) {
+                var p = Patterns.Gray(eng.C, ire);
+                var seq = new List<Patch> { p };
+                List<Reading> reads;
+                if (isCandidateProbe) {
+                    eng.Trials++;
+                    double unusedDe;
+                    if (!eng.TryScoreCandidate(seq, phase, out unusedDe, out reads)) return null;
+                } else {
+                    eng.Score(seq, phase, out reads);
+                }
+                return AdioObservation.FromReading(curState, ire, 0, reads[0], baselineYPre);
+            }
+
+            public double MeasureWhite100(AdioWb2State curState, string phase) {
+                var wPatch = Patterns.Gray(eng.C, 100);
+                var r = eng.SampleCore(wPatch, phase, true, false, true, false);
+                return r.IsPhotometricValid ? r.XYZ.Y : double.NaN;
+            }
+
+            public void ReportProgress(string detail, double currentUvMilli, int physicalMoves, int patchReads) {
+                eng.EmitProgress("Fase · WB 2 Punti (ADIO v1)", detail, stageIdx, stageCount, currentUvMilli, "m-u'v'");
+            }
+
+            public void Log(string message) {
+                if (eng.Log != null) eng.Log(message);
+            }
+        }
+
         // Convenience overload for simulator tests
         public void Auto(VirtualTv tv, string file, bool dry) {
             var opts = new CalibrationOptions {
@@ -862,6 +922,7 @@ namespace D65Cal {
             PostAnchor = null;
             LastPhotometricDecomposition = null;
             LastDomainVerification = null;
+            LastAdioTelemetry = null;
             ClearAnchorCache(); // Never reuse pre-DDC cached readings during AutoCal!
 
             string expectedContext = tv.IsRealHardware ? tv.Context : C.Context;
@@ -910,7 +971,7 @@ namespace D65Cal {
                     // Positive meanRel (too bright) -> increase gamma (+1), decrease shadow detail (-1); negative (too dark) -> opposite
                     int gammaHint = meanRel >= 0.0 ? 1 : -1;
                     int shadowHint = lowRel >= 0.0 ? -1 : 1;
-                    EmitProgress("Fase · EOTF e Ombre", "Calibrazione fotometrica EOTF", currentStage, totalStages, eotfScore);
+                    EmitProgress("Fase · EOTF e Ombre", "Calibrazione fotometrica EOTF", currentStage, totalStages, eotfScore, "EOTF%");
                     eotfScore = OptimizeControlPhotometric(tx, tv, state, 6, eotfAnchors, 2, gammaHint,
                         "Fase · EOTF e Ombre", currentStage, totalStages, eotfScore, eotfFloor, eotfBaseUv, lim);
                     // Refresh photometric baseline before shadow detail control
@@ -929,28 +990,66 @@ namespace D65Cal {
                     int lim = (!opts.RunCms && !doWb20) ? C.Limit : capWb2;
                     double hiIre = opts.Wb2HighIreSdr > 0.0 ? opts.Wb2HighIreSdr : 80.0;
                     double loIre = opts.Wb2LowIreSdr > 0.0 ? opts.Wb2LowIreSdr : 30.0;
-                    var highPatch = new List<Patch> { C.Hdr ? Patterns.Gray(C, 100) : Patterns.Gray(C, hiIre) };
-                    var lowPatch = new List<Patch> { C.Hdr ? Patterns.Gray(C, 10) : Patterns.Gray(C, loIre) };
 
-                    for (int pass = 0; pass < 2 && Trials < lim; pass++) {
-                        List<Reading> hiRead;
-                        double hiScore = Score(highPatch, "Base", out hiRead);
-                        EmitProgress("Fase · WB 2 Punti (Gain)", "Passata " + (pass + 1), currentStage, totalStages, hiScore);
-                        V hiBal = hiRead[0].Balance;
-                        int[] gainHints = { hiBal.X > 100 ? -1 : 1, hiBal.Y > 100 ? -1 : 1, hiBal.Z > 100 ? -1 : 1 };
-                        for (int ch = 0; ch < 3 && Trials < lim; ch++) {
-                            hiScore = OptimizeControl(tx, tv, state, ch, highPatch, pass == 0 ? 4 : 1, gainHints[ch],
-                                "Fase · WB 2 Punti (Gain)", currentStage, totalStages, hiScore, lim);
+                    if (!C.Hdr && opts.UseAdioWb2) {
+                        var guards = opts.AdioGuards ?? AdioGuards.PreRegisteredSdrV1();
+                        var initVals = new int[6];
+                        var minB = new int[6];
+                        var maxB = new int[6];
+                        for (int i = 0; i < 6; i++) {
+                            initVals[i] = state[i];
+                            minB[i] = tv.MinBound(i);
+                            maxB[i] = tv.MaxBound(i);
                         }
+                        var initWb2 = new AdioWb2State(initVals, minB, maxB);
+                        // Respect overall stage trial cap inside ADIO budget without relaxing photometric guards
+                        var scopedGuards = new AdioGuards {
+                            MaxLocalY80DriftPct = guards.MaxLocalY80DriftPct,
+                            MaxLocalY30DriftPct = guards.MaxLocalY30DriftPct,
+                            MaxWhiteLossPct = guards.MaxWhiteLossPct,
+                            MaxPureEotfRegressionPp = guards.MaxPureEotfRegressionPp,
+                            MaxTotalYRegressionPp = guards.MaxTotalYRegressionPp,
+                            ProactiveGTriggerTotalYDeltaPp = guards.ProactiveGTriggerTotalYDeltaPp,
+                            TargetUv80Milli = guards.TargetUv80Milli,
+                            TargetUv30Milli = guards.TargetUv30Milli,
+                            NoiseStopMultiplier = guards.NoiseStopMultiplier,
+                            InitialTrustRadius = guards.InitialTrustRadius,
+                            MaxTrustRadius = guards.MaxTrustRadius,
+                            BootstrapStep = guards.BootstrapStep,
+                            MaxConditionNumber = guards.MaxConditionNumber,
+                            MaxPhysicalMoves = Math.Min(guards.MaxPhysicalMoves, Math.Max(4, lim - Trials)),
+                            MaxPatchReads = guards.MaxPatchReads,
+                            MaxRefinementMoves = guards.MaxRefinementMoves
+                        };
+                        EmitProgress("Fase · WB 2 Punti (ADIO v1)", "Ottimizzazione inversa discreta SDR", currentStage, totalStages, 0, "m-u'v'");
+                        var eval = new EngineAdioEvaluator(this, tx, state, currentStage, totalStages);
+                        var solver = new AdioWb2Optimizer(eval, scopedGuards);
+                        var adioRes = solver.Run(initWb2, hiIre, loIre, PreAnchor != null ? PreAnchor.White : C.EffectiveWhite, Stop);
+                        LastAdioTelemetry = adioRes.Telemetry;
+                    } else {
+                        var highPatch = new List<Patch> { C.Hdr ? Patterns.Gray(C, 100) : Patterns.Gray(C, hiIre) };
+                        var lowPatch = new List<Patch> { C.Hdr ? Patterns.Gray(C, 10) : Patterns.Gray(C, loIre) };
 
-                        List<Reading> loRead;
-                        double loScore = Score(lowPatch, "Base", out loRead);
-                        EmitProgress("Fase · WB 2 Punti (Offset)", "Passata " + (pass + 1), currentStage, totalStages, loScore);
-                        V loBal = loRead[0].Balance;
-                        int[] offHints = { loBal.X > 100 ? -1 : 1, loBal.Y > 100 ? -1 : 1, loBal.Z > 100 ? -1 : 1 };
-                        for (int ch = 0; ch < 3 && Trials < lim; ch++) {
-                            loScore = OptimizeControl(tx, tv, state, 3 + ch, lowPatch, pass == 0 ? 4 : 1, offHints[ch],
-                                "Fase · WB 2 Punti (Offset)", currentStage, totalStages, loScore, lim);
+                        for (int pass = 0; pass < 2 && Trials < lim; pass++) {
+                            List<Reading> hiRead;
+                            double hiScore = Score(highPatch, "Base", out hiRead);
+                            EmitProgress("Fase · WB 2 Punti (Gain)", "Passata " + (pass + 1), currentStage, totalStages, hiScore);
+                            V hiBal = hiRead[0].Balance;
+                            int[] gainHints = { hiBal.X > 100 ? -1 : 1, hiBal.Y > 100 ? -1 : 1, hiBal.Z > 100 ? -1 : 1 };
+                            for (int ch = 0; ch < 3 && Trials < lim; ch++) {
+                                hiScore = OptimizeControl(tx, tv, state, ch, highPatch, pass == 0 ? 4 : 1, gainHints[ch],
+                                    "Fase · WB 2 Punti (Gain)", currentStage, totalStages, hiScore, lim);
+                            }
+
+                            List<Reading> loRead;
+                            double loScore = Score(lowPatch, "Base", out loRead);
+                            EmitProgress("Fase · WB 2 Punti (Offset)", "Passata " + (pass + 1), currentStage, totalStages, loScore);
+                            V loBal = loRead[0].Balance;
+                            int[] offHints = { loBal.X > 100 ? -1 : 1, loBal.Y > 100 ? -1 : 1, loBal.Z > 100 ? -1 : 1 };
+                            for (int ch = 0; ch < 3 && Trials < lim; ch++) {
+                                loScore = OptimizeControl(tx, tv, state, 3 + ch, lowPatch, pass == 0 ? 4 : 1, offHints[ch],
+                                    "Fase · WB 2 Punti (Offset)", currentStage, totalStages, loScore, lim);
+                            }
                         }
                     }
                 }
@@ -1034,8 +1133,8 @@ namespace D65Cal {
                 Stop.ThrowIfCancellationRequested();
 
                 PostAnchor = MeasurePostAnchor(PreAnchor, opts.MeasurePostBlack);
-                bool useDomainGate = opts.EnforceDomainGate || opts.DomainGate != null;
-                var gateCriteria = opts.DomainGate ?? DomainGateCriteria.AdioSdrV1PreRegistered();
+                bool useDomainGate = opts.EnforceDomainGate || opts.DomainGate != null || (!C.Hdr && opts.UseAdioWb2);
+                var gateCriteria = opts.DomainGate ?? (opts.AdioGuards != null ? opts.AdioGuards.ToDomainGateCriteria() : DomainGateCriteria.AdioSdrV1PreRegistered());
                 LastDomainVerification = Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, candIndep, gateCriteria);
                 LastPhotometricDecomposition = LastDomainVerification.Photometry;
 

@@ -25,6 +25,7 @@ namespace D65Cal {
         public double PostRefBlack = double.NaN;
         public SignalAuditResult SignalCheck;
         public DomainVerificationResult DomainVerification;
+        public AdioTelemetry AdioTelemetry;
         public string LutSessionSummary = "";
         int id;
 
@@ -96,7 +97,7 @@ namespace D65Cal {
                 r.Quality.ToString(), r.IsPhotometricValid ? 1 : 0, r.IsChromaticValid ? 1 : 0,
                 c.Hdr ? "PQ" : (c.IsBt1886 ? "BT.1886" : c.EffectiveGamma.ToString("F2", CultureInfo.InvariantCulture)), r.AboveMaxCLL, r.BlackSource));
 
-            if (phase.StartsWith("Prova") || phase == "Base" || phase == "Conferma") return;
+            if (phase.StartsWith("Prova") || phase == "Base" || phase == "Conferma" || phase.StartsWith("ADIO ") || phase == "Ancoraggio Post") return;
             if (!series.ContainsKey(phase)) series[phase] = new List<Reading>();
             series[phase].Add(r);
             if (Notify != null) Notify(phase, r);
@@ -130,6 +131,12 @@ namespace D65Cal {
                 try {
                     Local.VerifiedOverwrite(FileName("domain-verification.json"),
                         new JavaScriptSerializer().Serialize(DomainVerification.ToDto()));
+                } catch { }
+            }
+            if (AdioTelemetry != null) {
+                try {
+                    Local.VerifiedOverwrite(FileName("adio-telemetry.json"),
+                        new JavaScriptSerializer().Serialize(AdioTelemetry.ToDto()));
                 } catch { }
             }
             var inv = CultureInfo.InvariantCulture;
@@ -272,6 +279,42 @@ namespace D65Cal {
                     foreach (var lv in ph.Levels) {
                         b.AppendFormat(inv, "<tr><td>{0}</td><td>{1:F3}</td><td>{2:F3}</td><td>{3:F3}</td><td>{4:+0.00;-0.00;0.00}%</td><td>{5:+0.00;-0.00;0.00}%</td><td>{6:+0.00;-0.00;0.00}%</td></tr>",
                             Html(lv.Name), lv.TargetY0, lv.MeasuredYPre, lv.MeasuredYPost, lv.TotalErrPrePct, lv.TotalErrPostPct, lv.PureEotfErrPostPct);
+                    }
+                    b.Append("</table>");
+                }
+                b.Append("</div>");
+            }
+
+            if (AdioTelemetry != null) {
+                var at = AdioTelemetry;
+                b.Append("<div class='card'><h2>Telemetria " + Html(at.Algorithm) + " · Stop: <span class='badge'>" + Html(at.OverallStopReason.ToString()) + "</span></h2>");
+                b.Append("<div class='kpis'>");
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Mosse Fisiche (Acc/Rif/Drop)</div><div class='val'>{0} ({1}/{2}/{3})</div></div>",
+                    at.PhysicalMoves, at.AcceptedMoves, at.RejectedMoves, at.UnstableDrops);
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Letture Patch ADIO</div><div class='val'>{0}</div></div>", at.PatchReads);
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>{0:0}% IRE · Δu'v' (m-u'v') / ΔY</div><div class='val'>{1:F2} → {2:F2} ({3:+0.00;-0.00;0.00}%)</div></div>",
+                    at.HighIre, at.InitialUv80Milli, at.FinalUv80Milli, at.FinalDriftY80Pct);
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>{0:0}% IRE · Δu'v' (m-u'v') / ΔY</div><div class='val'>{1:F2} → {2:F2} ({3:+0.00;-0.00;0.00}%)</div></div>",
+                    at.LowIre, at.InitialUv30Milli, at.FinalUv30Milli, at.FinalDriftY30Pct);
+                b.Append("</div>");
+                b.AppendFormat(inv, "<p style='color:#95aac0;font-size:12px;margin:4px 0 8px'>Verde condizionale High: <strong>{0}</strong> ({1}) · Low: <strong>{2}</strong> ({3}) · Secante fallback: <strong>{4}</strong></p>",
+                    at.HighGreenActivated ? "ATTIVO" : "no", Html(at.HighGreenTrigger.ToString()),
+                    at.LowGreenActivated ? "ATTIVO" : "no", Html(at.LowGreenTrigger.ToString()),
+                    at.UsedSecantFallback ? "sì" : "no");
+                if (at.Moves != null && at.Moves.Count > 0) {
+                    b.Append("<table><tr><th>#</th><th>Fase</th><th>Tipo</th><th>Candidato</th><th>u'v' Prima</th><th>Predetto</th><th>Osservato</th><th>ΔY Oss.</th><th>ρ</th><th>Δ</th><th>Esito</th></tr>");
+                    foreach (var m in at.Moves) {
+                        string st = m.StateCandidate != null && m.StateCandidate.Length == 6
+                            ? string.Format(inv, "G({0},{1},{2}) O({3},{4},{5})", m.StateCandidate[0], m.StateCandidate[1], m.StateCandidate[2], m.StateCandidate[3], m.StateCandidate[4], m.StateCandidate[5])
+                            : "—";
+                        b.AppendFormat(inv, "<tr><td>{0}</td><td>{1}</td><td>{2}</td><td style='text-align:left'>{3}</td><td>{4:F2}</td><td>{5}</td><td>{6}</td><td>{7}</td><td>{8}</td><td>{9}</td><td style='text-align:left' class='{10}'>{11}</td></tr>",
+                            m.MoveIndex, Html(m.Phase), Html(m.Kind), Html(st), m.BeforeUvMilli,
+                            double.IsNaN(m.PredictedUvMilli) ? "—" : m.PredictedUvMilli.ToString("F2", inv),
+                            double.IsNaN(m.ObservedUvMilli) ? "—" : m.ObservedUvMilli.ToString("F2", inv),
+                            double.IsNaN(m.ObservedDriftYPct) ? "—" : m.ObservedDriftYPct.ToString("+0.00;-0.00;0.00", inv) + "%",
+                            double.IsNaN(m.TrustRatioRho) ? "—" : m.TrustRatioRho.ToString("F2", inv),
+                            m.TrustRadiusDelta,
+                            m.Accepted ? "good" : "warn", Html(m.Reason));
                     }
                     b.Append("</table>");
                 }
