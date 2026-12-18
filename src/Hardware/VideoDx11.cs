@@ -547,6 +547,12 @@ namespace D65Cal {
 
         internal void InterruptBlack() { blackSince = -1; }
 
+        internal void EnterBlackStandby(long now) {
+            hotSince = -1;
+            blackSince = now;
+            Due = 0;
+        }
+
         internal static int TimeoutMs(Setup cfg, Patch p) {
             if (!p.Hot(cfg)) return Math.Max(120000, (Math.Max(30, cfg.PatchTimeoutSec) + 30) * 1000);
             // Allow 12 s per requested integration, plus the display delay and 4 s of overhead.
@@ -578,6 +584,14 @@ namespace D65Cal {
                 if (due == 0 || due > t) due = deadline;
                 Monitor.Pulse(gate);
                 return due == 0 || due > t;
+            }
+        }
+
+        internal void Pause() {
+            lock (gate) {
+                if (closed || fired) return;
+                due = 0;
+                Monitor.Pulse(gate);
             }
         }
 
@@ -740,6 +754,24 @@ namespace D65Cal {
             CheckDeadline();
             if (displayed == null || suspendedForDialog) return;
             ArmPatch(displayed);
+        }
+
+        // Safely blanks screen to 100% black and pauses the pattern watchdog during long TV RPC I/O
+        // (e.g. integral rollback & verification), re-arming automatically on the next PaintPatch().
+        public void EnterTvIoStandby() {
+            if (finished || expired || IsDisposed) return;
+            try {
+                if (dx != null) {
+                    var black = c.Clone();
+                    black.Constant = false;
+                    black.Area = 100;
+                    black.Background = 0;
+                    dx.Draw(new Patch(black, "Standby TV I/O", V.Grey(black.Code(0))));
+                }
+            } catch { }
+            displayed = null;
+            exposure.EnterBlackStandby(clock.ElapsedMilliseconds);
+            watchdog.Pause();
         }
 
         void ArmPatch(Patch p) {

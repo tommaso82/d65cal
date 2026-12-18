@@ -609,11 +609,16 @@ namespace D65Cal {
             return restoreMs;
         }
 
-        public static int ComputeVerifyPhaseTimeoutMs(int baseControlCount, int wb20NodeCount, int cmsAxisCount) {
+        public static int ComputeVerifyPhaseTimeoutMs(int baseControlCount, int wb20NodeCount, int cmsAxisCount, int observedFullCaptureMs = 0) {
             int b = Math.Max(0, baseControlCount);
             int w = Math.Max(0, wb20NodeCount);
             int c = Math.Max(0, cmsAxisCount);
-            int verifyMs = 15000 + b * 800 + w * 2500 + c * 2500;
+            // Calibrated against real QE65Q90T LAN HTTPS latency (~6-7s per WB20/CMS node with context+cursor+RGB verification).
+            int verifyMs = 15000 + b * 1000 + w * 8500 + c * 8500;
+            if (observedFullCaptureMs > 0) {
+                long adaptive = (long)Math.Ceiling(observedFullCaptureMs * 1.6) + 30000L;
+                if (adaptive > verifyMs) verifyMs = (int)Math.Min(MaxRestoreTimeoutMs, adaptive);
+            }
             if (verifyMs < MinVerifyPhaseTimeoutMs) verifyMs = MinVerifyPhaseTimeoutMs;
             if (verifyMs > MaxRestoreTimeoutMs) verifyMs = MaxRestoreTimeoutMs;
             return verifyMs;
@@ -622,11 +627,8 @@ namespace D65Cal {
         // Computes an overall rollback/restore + certification timeout proportional to the actual number of
         // base controls, WB20 nodes, and CMS axes (while each individual HTTP RPC enforces PerOperationTimeoutMs = 7s).
         public static int ComputeRestoreTimeoutMs(int baseControlCount, int wb20NodeCount, int cmsAxisCount, bool includeVerification = true) {
-            int b = Math.Max(0, baseControlCount);
-            int w = Math.Max(0, wb20NodeCount);
-            int c = Math.Max(0, cmsAxisCount);
-            int restoreMs = 25000 + b * 2000 + w * 4500 + c * 4500;
-            int verifyMs = includeVerification ? (15000 + b * 800 + w * 2500 + c * 2500) : 0;
+            int restoreMs = ComputeRestorePhaseTimeoutMs(baseControlCount, wb20NodeCount, cmsAxisCount);
+            int verifyMs = includeVerification ? ComputeVerifyPhaseTimeoutMs(baseControlCount, wb20NodeCount, cmsAxisCount) : 0;
             int total = restoreMs + verifyMs;
             if (total < MinRestoreTimeoutMs) total = MinRestoreTimeoutMs;
             if (total > MaxRestoreTimeoutMs) total = MaxRestoreTimeoutMs;
@@ -2851,6 +2853,7 @@ namespace D65Cal {
         string contextBackupPath = "";
         TvBackupRecord verifiedPreCalBackup;
         bool backupIsComplete;
+        int observedFullCaptureMs;
 
         string initialColorSpace = "";
         string initialCmsAxis = "";
@@ -3200,7 +3203,10 @@ namespace D65Cal {
             // Step 1-4: CaptureFullWithGrids saves & verifies pre-probe to journalPath FIRST (before any TV toggle!),
             // then acquires active + inactive grids, then restores & verifies original toggles/selectors in finally!
             string preProbeTarget = !string.IsNullOrEmpty(journalPath) ? journalPath : null;
+            var captureWatch = System.Diagnostics.Stopwatch.StartNew();
             var fullSnap = tv.CaptureFullWithGrids(true, true, preProbeTarget, ct, null, log, readWb20, readCms);
+            captureWatch.Stop();
+            observedFullCaptureMs = (int)Math.Min(SamsungClient.MaxRestoreTimeoutMs, captureWatch.ElapsedMilliseconds);
             if (!fullSnap.ContextVerified || !string.Equals(fullSnap.Context, tvContext, StringComparison.OrdinalIgnoreCase)) {
                 throw new IOException("Contesto TV instabile durante il backup integrale pre-AutoCal.");
             }
@@ -3642,9 +3648,10 @@ namespace D65Cal {
             int verifyWb20 = (verifiedPreCalBackup != null && verifiedPreCalBackup.Wb20Grid != null) ? verifiedPreCalBackup.Wb20Grid.Count : 0;
             int verifyCms = (verifiedPreCalBackup != null && verifiedPreCalBackup.CmsGrid != null) ? verifiedPreCalBackup.CmsGrid.Count : 0;
 
-            // Operation-sized independent budgets: restore writes sized on touched items, verify sized on full backup inventory.
+            // Operation-sized independent budgets: restore writes sized on touched items, verify sized on full backup inventory
+            // and auto-adapted to the actual CaptureFullWithGrids duration measured on this TV/LAN.
             int restoreBudgetMs = OverrideRestoreBudgetMs ?? SamsungClient.ComputeRestorePhaseTimeoutMs(touchedBase, touchedWb20Nodes, touchedCmsAxes);
-            int verifyBudgetMs = OverrideVerifyBudgetMs ?? SamsungClient.ComputeVerifyPhaseTimeoutMs(verifyBase, verifyWb20, verifyCms);
+            int verifyBudgetMs = OverrideVerifyBudgetMs ?? SamsungClient.ComputeVerifyPhaseTimeoutMs(verifyBase, verifyWb20, verifyCms, observedFullCaptureMs);
 
             var errors = new List<string>();
             var notAttempted = new List<string>();

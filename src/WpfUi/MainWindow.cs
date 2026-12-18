@@ -125,6 +125,8 @@ namespace D65Cal {
                 suppressingWorkflowEvent = true;
                 try { cbWorkflow.SelectedIndex = setup.Hdr ? 1 : 0; }
                 finally { suppressingWorkflowEvent = false; }
+            } else if (sim != null) {
+                sim.Context = setup.Context;
             }
             setup.ClearSdrAnchor();
             drawer.UpdateAnchorLabel();
@@ -924,8 +926,10 @@ namespace D65Cal {
                 Content = "ADIO v1 WB2 (SDR sperim.)",
                 IsChecked = false,
                 Margin = new Thickness(0, 0, 14, 2),
-                ToolTip = "Motore inverso discreto sperimentale per WB 2pt SDR con guardie fotometriche pre-registrate (δ_Y,tot +0,5 pp, δ_W -2,0%)."
+                ToolTip = "Motore inverso discreto sperimentale per WB 2pt SDR con guardie fotometriche pre-registrate (δ_Y,tot +0,5 pp, δ_W -2,0%). Seleziona automaticamente 2 · WB 2pt."
             };
+            chkAdioWb2.Checked += (s, e) => { if (chkStageWb2 != null) chkStageWb2.IsChecked = true; };
+            chkStageWb2.Unchecked += (s, e) => { if (chkAdioWb2 != null) chkAdioWb2.IsChecked = false; };
             chkMeasurePostBlack = new CheckBox {
                 Content = "Ri-misura B_post 0%",
                 IsChecked = false,
@@ -1939,7 +1943,9 @@ namespace D65Cal {
             UpdateHardwareLeds();
             if (!isBusy && patternExpired) {
                 patternExpired = false;
-                status = "Watchdog scaduto. Pattern spento per timeout o limite di esposizione HDR (45 s).";
+                status = setup.Hdr
+                    ? "Watchdog scaduto. Pattern HDR spento per timeout o limite di esposizione (45 s)."
+                    : "Watchdog scaduto. Pattern SDR spento per timeout di inattività.";
                 if (!closeAfterRun) MessageBox.Show(this, status, "Protezione pattern", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             if (status != null) txtLiveAdvice.Text = status;
@@ -2301,17 +2307,22 @@ namespace D65Cal {
             cfg.RetryOnInstability = true;
             var opts = new CalibrationOptions {
                 RunEotf = chkStageEotf.IsChecked == true,
-                RunWb2 = chkStageWb2.IsChecked == true,
+                RunWb2 = chkStageWb2.IsChecked == true || (!cfg.Hdr && chkAdioWb2 != null && chkAdioWb2.IsChecked == true),
                 RunWb20 = chkStageWb20.IsChecked == true,
                 RunCms = chkStageCms.IsChecked == true,
                 UseAdioWb2 = !cfg.Hdr && chkAdioWb2 != null && chkAdioWb2.IsChecked == true,
                 MeasurePostBlack = !cfg.Hdr && cfg.RelativeSdr && chkMeasurePostBlack != null && chkMeasurePostBlack.IsChecked == true,
                 DryRun = dryRun
             };
+            if (!opts.RunEotf && !opts.RunWb2 && !opts.RunWb20 && !opts.RunCms) {
+                MessageBox.Show(this, "Selezionare almeno uno stadio di calibrazione (EOTF, WB 2pt, WB 20pt o CMS) prima di avviare.", "Calibrazione");
+                return;
+            }
             if (opts.RunWb20) {
                 cfg.Multipoint = true;
                 if (!realTv && sim.Snapshot().Length <= 26) sim = new VirtualTv(cfg);
             }
+            if (!realTv && sim != null) sim.Context = cfg.Context;
             if (realTv && !ConfirmHardware(cfg)) return;
 
             running = new CancellationTokenSource();
@@ -2319,6 +2330,9 @@ namespace D65Cal {
             ClearPair(); liveReadings.Clear(); ccReadings.Clear(); allRows.Clear(); greyRows.Clear(); colorRows.Clear();
             pbAuto.Value = 0;
             SetBusy(true, (dryRun ? "Dry-Run Calibrazione" : "Calibrazione a Stadi") + "…");
+            txtAutoStage.Text = realTv
+                ? "Preparazione Q90T · acquisizione backup integrale pre-AutoCal (base + WB20 + CMS, ~2–3 min)…"
+                : "Avvio calibrazione simulata…";
             IMeter meter = null; bool owns = false; GpuLutGuard lutGuard = null;
             try {
                 await Task.Run(() => {
@@ -2353,6 +2367,10 @@ namespace D65Cal {
                         var engine = BuildEngine(cfg, meter, report, ct, lutGuard);
                         engine.AbortOnInstability = true;
                         engine.OnPersistentInstability = PromptOnAutoCalInstability;
+                        engine.OnEnterTvIoStandby = () => {
+                            if (!cfg.Hardware) return;
+                            Dispatcher.Invoke(() => { if (surface != null) surface.EnterTvIoStandby(); });
+                        };
                         engine.OnAnchorUpdated = anchored => Dispatcher.Invoke(() => {
                             activeSessionSetup = anchored.Clone();
                             preSetup = anchored.Clone();

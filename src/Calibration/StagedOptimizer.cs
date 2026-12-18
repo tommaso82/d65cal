@@ -85,6 +85,7 @@ namespace D65Cal {
         public Func<string> CheckSignalHealth;
         public Func<string, string> CheckLutIntegrity;
         public Action<Setup> OnAnchorUpdated;
+        public Action OnEnterTvIoStandby;
         public int MaxInstabilityRetries = 2;
         public int MaxConsecutiveCandidateDrops = 3;
         public bool AbortOnInstability;
@@ -947,6 +948,7 @@ namespace D65Cal {
             int capWb2  = Math.Min(C.Limit, capEotf + Math.Max(22, (int)(C.Limit * (doWb20 ? 0.22 : 0.34))));
             int capWb20 = doWb20 ? Math.Min(C.Limit, capWb2 + Math.Max(30, (int)(C.Limit * 0.30))) : capWb2;
 
+            bool restoreFailedInTry = false;
             try {
                 EmitProgress("Pre-Calibrazione", "Misura serie indipendente iniziale", 0, totalStages, 0);
                 List<Reading> preIndep;
@@ -1151,7 +1153,12 @@ namespace D65Cal {
                 bool keep = !opts.DryRun && (useDomainGate
                     ? LastDomainVerification.Passed
                     : Improves(Before, preFloor, After, candFloor));
-                if (!keep) tx.Restore(tx.Original);
+                if (!keep) {
+                    EmitProgress("Ripristino TV", "Ripristino e verifica integrale dei parametri originali…", currentStage, totalStages, After);
+                    if (OnEnterTvIoStandby != null) OnEnterTvIoStandby();
+                    try { tx.Restore(tx.Original); }
+                    catch { restoreFailedInTry = true; throw; }
+                }
                 if (Log != null) {
                     string gateMsg = keep
                         ? (tv.IsRealHardware ? "accettata su TV" : "accettata SIM")
@@ -1180,7 +1187,10 @@ namespace D65Cal {
                     }
                 }
                 if (keep && !confirmOk) {
-                    tx.Restore(tx.Original);
+                    EmitProgress("Ripristino TV", "Conferma finale insufficiente · ripristino stato originale…", currentStage, totalStages, finalScore);
+                    if (OnEnterTvIoStandby != null) OnEnterTvIoStandby();
+                    try { tx.Restore(tx.Original); }
+                    catch { restoreFailedInTry = true; throw; }
                     keep = false;
                     if (Log != null) Log("Conferma finale insufficiente · ripristino eseguito");
                     finalScore = Score(independent, "Ripristino");
@@ -1192,7 +1202,12 @@ namespace D65Cal {
                 if (Log != null) {
                     try { Log("AutoCal interrotta · " + failure.Message); } catch (IOException) { }
                 }
-                tx.TryRestoreSafe(tx.Original);
+                if (!restoreFailedInTry) {
+                    if (OnEnterTvIoStandby != null) {
+                        try { OnEnterTvIoStandby(); } catch { }
+                    }
+                    tx.TryRestoreSafe(tx.Original);
+                }
                 if (tv.IsRealHardware && !tx.LastRestoreCertified)
                     throw new IOException("Rollback NON certificato. Verificare contesto, registro e tv-journal.json prima di continuare.");
                 throw;

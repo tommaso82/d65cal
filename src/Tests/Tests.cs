@@ -4379,6 +4379,50 @@ namespace D65Cal {
             }
         }
 
+        static void BenchHardeningQ90tLiveTests() {
+            // 1. Adaptive verify phase budget scaled for real Q90T full-grid latency (189s observed)
+            int vFormula = SamsungClient.ComputeVerifyPhaseTimeoutMs(34, 20, 6);
+            int vAdapted = SamsungClient.ComputeVerifyPhaseTimeoutMs(34, 20, 6, 189000);
+            int vCapped = SamsungClient.ComputeVerifyPhaseTimeoutMs(34, 20, 6, 500000);
+            Assert(vFormula >= 260000, "Q90T verify budget baseline >= 260s (got " + vFormula + ")");
+            Assert(vAdapted >= 330000 && vAdapted > vFormula, "Q90T adaptive verify budget >= 330s on 189s capture (got " + vAdapted + ")");
+            Assert(vCapped == SamsungClient.MaxRestoreTimeoutMs, "Q90T adaptive verify budget respects MaxRestoreTimeoutMs");
+
+            // 2. ExposureBudget + ExposureGuard standby pause prevents false watchdog expiry during TV I/O
+            long fakeNow = 1000;
+            var budget = new ExposureBudget();
+            budget.Arm(fakeNow, false, false, 120000);
+            Assert(budget.Due == 121000, "SDR watchdog armed at +120s");
+            bool expiredFired = false;
+            using (var guard = new ExposureGuard(() => fakeNow, () => { expiredFired = true; })) {
+                Assert(guard.Schedule(budget.Due), "Guard accepts armed deadline");
+                fakeNow = 50000;
+                budget.EnterBlackStandby(fakeNow);
+                Assert(budget.Due == 0, "EnterBlackStandby clears deadline");
+                guard.Pause();
+                fakeNow = 500000; // Simulate 450s of TV restore I/O — must NEVER fire watchdog!
+                Thread.Sleep(40);
+                Assert(!expiredFired, "Paused watchdog never expires during TV I/O standby");
+                Assert(guard.Schedule(budget.Due), "CheckDeadline schedule(0) stays valid after long standby");
+                budget.Arm(fakeNow, false, false, 120000);
+                Assert(guard.Schedule(budget.Due), "Guard cleanly re-arms on next patch after standby");
+            }
+
+            // 3. Engine invokes OnEnterTvIoStandby before restore on DryRun
+            var cfg = new Setup { Hdr = false, RelativeSdr = true, Limit = 20, Repeat = 2, DarkRepeat = 2, Meter = "SIM" };
+            var tv = new VirtualTv(cfg);
+            int standbyCalls = 0;
+            using (var rep = new Report(cfg, "Test OnEnterTvIoStandby")) {
+                var eng = new Engine {
+                    C = cfg, Meter = tv, Log = rep.Log, Record = rep.Record,
+                    OnEnterTvIoStandby = () => { standbyCalls++; }
+                };
+                eng.Auto(tv, rep.FileName("backup.json"), new CalibrationOptions { RunEotf = false, RunWb2 = true, RunWb20 = false, RunCms = false, DryRun = true });
+                Assert(standbyCalls >= 1, "OnEnterTvIoStandby invoked before restore");
+                rep.Complete("OK");
+            }
+        }
+
         [STAThread]
         public static int Main(string[] args) {
             Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
@@ -4427,6 +4471,7 @@ namespace D65Cal {
                 FaseA2Tests();
                 FaseA3Tests();
                 AdioMathUnitTests();
+                BenchHardeningQ90tLiveTests();
                 AdioBenchmark.RunAll(Assert);
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
