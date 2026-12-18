@@ -109,8 +109,9 @@ namespace D65Cal {
             var real = tv as SamsungTvControls;
             last = (int[])(real == null ? tv.Snapshot() : real.RestoredSnapshot).Clone();
             var cert = real != null ? real.LastRestoreVerification : null;
-            LastRestoreLevel = cert != null ? cert.Level : RestoreCertificationLevel.FullCertified;
-            LastRestoreCertified = LastRestoreLevel != RestoreCertificationLevel.NotCertified;
+            LastRestoreLevel = cert != null ? cert.Level : RestoreCertificationLevel.NotCertified;
+            LastRestoreCertified = LastRestoreLevel == RestoreCertificationLevel.FullCertified;
+            if (!LastRestoreCertified) throw new IOException("Rollback hardware senza verifica integrale.");
         }
 
         // Safe restore for catch blocks: uses hardware-safe fresh token and logs errors without masking root exception.

@@ -801,8 +801,13 @@ namespace D65Cal {
                 After = finalScore;
                 Accepted = keep;
                 EmitProgress("Completata", keep ? "Calibrazione accettata" : "Stato originale ripristinato", totalStages, totalStages, keep ? finalScore : Before);
-            } catch {
+            } catch (Exception failure) {
+                if (Log != null) {
+                    try { Log("AutoCal interrotta · " + failure.Message); } catch (IOException) { }
+                }
                 tx.TryRestoreSafe(tx.Original);
+                if (tv.IsRealHardware && !tx.LastRestoreCertified)
+                    throw new IOException("Rollback NON certificato. Verificare contesto, registro e tv-journal.json prima di continuare.");
                 throw;
             }
         }

@@ -2007,6 +2007,42 @@ namespace D65Cal {
             }
         }
 
+        static void AuditBackupTests() {
+            var ct = CancellationToken.None;
+            var m = new FaultableMockQ90T();
+            var tv = new SamsungClient(m.Handle, "mock_secret");
+            tv.SetWriteUnlocked(true);
+            using (var rep = new Report(new Setup(), "Validazione ripristino")) {
+                string path = rep.FileName("audit.json");
+                var record = tv.SaveBackup(path, ct);
+                string original = File.ReadAllText(path);
+                Assert(record.IsComplete, "Backup completo iniziale");
+                record.SignalMode = "HLG";
+                Assert(SamsungClient.ComputeMissingExpectedControls(record).Any(x => x.Contains("contesto")), "Contesto gamma incoerente");
+                record.SignalMode = "SDR";
+                m.Store.Remove("sharpness");
+                Throws<IOException>(() => tv.SaveBackup(path, ct));
+                Assert(File.ReadAllText(path) == original, "Backup completo precedente preservato byte per byte");
+                m.Store["sharpness"] = 0;
+                Assert(tv.VerifyRestoredState(record, ct, null).FullCertified, "Controllo positivo certificazione");
+                m.Store["inputSource"] = "HDMI2";
+                Throws<IOException>(() => tv.VerifyRestoredState(record, ct, null));
+                Assert(tv.LastRestoreVerification == null, "Nessuna certificazione residua dopo errore");
+                m.Store["inputSource"] = "HDMI1";
+                m.Store["WB20PointMode"] = "On";
+                m.Store["WB20P.Interval"] = "15%";
+                int writes = m.WriteCount;
+                Throws<IOException>(() => tv.WriteVerified("WB20P.Red", 10, record.Context, ct, "10%"));
+                Assert(m.WriteCount == writes, "Nodo WB20 esterno non sovrascritto");
+                m.Store["WB20PointMode"] = "Off";
+                m.OnBeforeCall = (method, param, write) => method == "WB20P.IntervalControl" && !write ? new Fields() : null;
+                Throws<IOException>(() => tv.CaptureFullWithGrids(true, ct, null));
+                Assert((string)m.Store["WB20PointMode"] == "Off" && (string)m.Store["WB20P.Interval"] == "15%", "Nessuna navigazione senza cursore iniziale");
+            }
+            Throws<InvalidOperationException>(() => SamsungClient.ValidateSignalForCalibration("", true));
+            Throws<InvalidOperationException>(() => SamsungClient.ValidateSignalForCalibration("unknown", false));
+        }
+
         static void RealTvSafetyHardeningTests() {
             const string tok = "q90t_safety_token";
 
@@ -2810,6 +2846,7 @@ namespace D65Cal {
             PartialAnchorTests();
             AuditPairTests();
             AuditRpcTests();
+            AuditBackupTests();
             Q90RegressionTests();
                 BlackReferenceTests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");

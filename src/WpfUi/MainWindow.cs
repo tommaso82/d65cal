@@ -2164,7 +2164,7 @@ namespace D65Cal {
                             ct.ThrowIfCancellationRequested();
                             if (phase == "Prima" && !cfg.PatternOnly) preConditions = conditions;
                         } catch (Exception ex) {
-                            finalStatus = ct.IsCancellationRequested ? "Interrotta" : "Errore · " + ex.GetBaseException().Message;
+                            finalStatus = ct.IsCancellationRequested && !ex.Message.Contains("NON certificato") ? "Interrotta" : "Errore · " + ex.GetBaseException().Message;
                             throw;
                         } finally {
                             CloseSurface();
@@ -2283,7 +2283,7 @@ namespace D65Cal {
                                 pbAuto.Value = 100;
                             });
                         } catch (Exception ex) {
-                            finalStatus = ct.IsCancellationRequested ? "Interrotta" : "Errore · " + ex.GetBaseException().Message;
+                            finalStatus = ct.IsCancellationRequested && !ex.Message.Contains("NON certificato") ? "Interrotta" : "Errore · " + ex.GetBaseException().Message;
                             throw;
                         } finally {
                             CloseSurface();
@@ -2302,7 +2302,8 @@ namespace D65Cal {
             } catch (Exception ex) {
                 ClearPair();
                 CloseSurface();
-                if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Calibrazione");
+                if (!ct.IsCancellationRequested || ex.Message.Contains("NON certificato"))
+                    MessageBox.Show(this, ex.GetBaseException().Message, "Calibrazione");
             } finally {
                 if (owns && meter != null) try { meter.Dispose(); } catch { }
                 if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
