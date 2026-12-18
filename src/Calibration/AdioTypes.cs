@@ -168,6 +168,7 @@ namespace D65Cal {
                 { "bootstrapStep", BootstrapStep },
                 { "maxConditionNumber", MaxConditionNumber },
                 { "maxPhysicalMoves", MaxPhysicalMoves },
+                { "maxRefinementMoves", MaxRefinementMoves },
                 { "maxPatchReads", MaxPatchReads }
             };
         }
@@ -407,6 +408,8 @@ namespace D65Cal {
         public int[] StateCandidate;
         public bool Accepted;
         public string Reason;
+        public double WhiteNit = double.NaN;
+        public double JointUvMilli = double.NaN;
         public double BeforeUvMilli;
         public double PredictedUvMilli;
         public double ObservedUvMilli;
@@ -460,6 +463,8 @@ namespace D65Cal {
                 { "stateCandidate", StateCandidate },
                 { "accepted", Accepted },
                 { "reason", Reason },
+                { "whiteNit", Clean(WhiteNit) },
+                { "jointUvMilli", Clean(JointUvMilli) },
                 { "beforeUvMilli", Clean(BeforeUvMilli) },
                 { "predictedUvMilli", Clean(PredictedUvMilli) },
                 { "observedUvMilli", Clean(ObservedUvMilli) },
@@ -484,7 +489,7 @@ namespace D65Cal {
     }
 
     public sealed class AdioTelemetry {
-        public string Algorithm = "ADIO-v1.1-WB2-SDR";
+        public string Algorithm = "ADIO-v1.2-WB2-SDR";
         public double HighIre;
         public double LowIre;
         public AdioGuards Guards;
@@ -508,6 +513,11 @@ namespace D65Cal {
         public int CandidateProbes;
         public int BaselineAndCrossReads;
         public int White100Reads;
+        public int Cycles;
+        public int WhiteRejections;
+        public int Recoveries;
+        public int WarmProbes;
+        public int WarmFallbacks;
         public int ActualRegisterWrites;
         public double InitialUv80Milli = double.NaN;
         public double FinalUv80Milli = double.NaN;
@@ -554,6 +564,11 @@ namespace D65Cal {
                 { "candidateProbes", CandidateProbes },
                 { "baselineAndCrossReads", BaselineAndCrossReads },
                 { "white100Reads", White100Reads },
+                { "cycles", Cycles },
+                { "whiteRejections", WhiteRejections },
+                { "recoveries", Recoveries },
+                { "warmProbes", WarmProbes },
+                { "warmFallbacks", WarmFallbacks },
                 { "actualRegisterWrites", ActualRegisterWrites },
                 { "initialUv80Milli", Clean(InitialUv80Milli) },
                 { "finalUv80Milli", Clean(FinalUv80Milli) },

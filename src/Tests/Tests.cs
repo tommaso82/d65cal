@@ -4122,6 +4122,9 @@ namespace D65Cal {
             public double[,] J30;
             public double[] BaseRes80; // [u, v, eYRef]
             public double[] BaseRes30;
+            public Func<AdioWb2State, string, double> WhiteResponse;
+            public int RecoveryGrays;
+            public bool ReverseSlopeAfterOffset;
             public double BaseW100 = 123.0;
             public double TargetY80 = 71.0;
             public double TargetY30 = 6.85;
@@ -4146,6 +4149,7 @@ namespace D65Cal {
                     if (OnMeasureHook != null) OnMeasureHook(CandidateCallCount);
                     if (CandidateCallCount == DropCandidateAtCall) return null;
                 }
+                if (phase.StartsWith("ADIO Recovery")) RecoveryGrays++;
                 bool hi = ire >= 50.0;
                 var j = hi ? J80 : J30;
                 var b = hi ? BaseRes80 : BaseRes30;
@@ -4157,6 +4161,7 @@ namespace D65Cal {
                     dyPct += j[2, c] * curState[c];
                 }
                 V d65Uv = Science.UV(Science.D65);
+                if (ReverseSlopeAfterOffset && hi && curState[3] != 0) ru -= 2 * (curState[0] - 2);
                 double u = d65Uv.X + ru / 1000.0;
                 double v = d65Uv.Y + rv / 1000.0;
                 double y = targetY * (1.0 + dyPct / 100.0);
@@ -4169,6 +4174,7 @@ namespace D65Cal {
             }
 
             public double MeasureWhite100(AdioWb2State curState, string phase) {
+                if (WhiteResponse != null) return WhiteResponse(curState, phase);
                 double dyPct = BaseRes80[2];
                 for (int c = 0; c < 6; c++) dyPct += J80[2, c] * curState[c];
                 return BaseW100 * (1.0 + dyPct / 100.0);
@@ -4265,7 +4271,138 @@ namespace D65Cal {
                 "Recovery still enforces local drift");
         }
 
+        static void AdioIterationTests() {
+            var init = new AdioWb2State(new int[6], Enumerable.Repeat(-10, 6).ToArray(), Enumerable.Repeat(10, 6).ToArray());
+            const double w0 = 121.89915;
+            // Deliberately different 80% and peak responses. At R=4, Y80 shifts
+            // by -2.27% from a +1.95% target error, but W100 falls by 2.57%.
+            Func<SyntheticLinearEvaluator> panel = () => new SyntheticLinearEvaluator {
+                Current = init,
+                BaseRes80 = new[] { -4.0, 2.0, 1.95 }, BaseRes30 = new double[3],
+                J80 = new double[,] { { 1,0,0,0,0,0 }, { 0,0,-1,0,0,0 }, { -0.57857,0,0,0,0,0 } },
+                J30 = new double[3,6],
+                WhiteResponse = (state, phase) => w0 * (1 - 0.0257 * state[0] / 4)
+            };
+            var tv = panel();
+            var result = new AdioWb2Optimizer(tv).Run(init, 80, 30, w0, CancellationToken.None);
+            var t = result.Telemetry;
+            Assert(t.Moves.Any(m => m.Reason == "RejectedWhiteGuard" && m.StateCandidate[0] == 4
+                && Math.Abs(m.ObservedDriftYPct + 2.27) < 0.01 && m.WhiteNit < 0.98 * w0),
+                "Q90T-like W100 loss rejected despite compliant Y80");
+            Assert(t.WhiteRejections > 0 && result.FinalState[0] > 0 && result.FinalState[0] < 4
+                && t.DeltaWhitePct >= -2 && t.FinalUv80Milli < t.InitialUv80Milli && tv.Current.SameAs(result.FinalState),
+                "Retain a measured improvement after peak rejection");
+            Assert(t.Moves.Where(m => m.Accepted).All(m => m.WhiteNit >= 0.98 * w0),
+                "Every promoted state is physically checked at W100");
+
+            // Simulate drift after a previously successful peak check.
+            tv = panel();
+            tv.WhiteResponse = (state, phase) => phase == "ADIO Check W100" ? w0 * 0.97 : w0;
+            result = new AdioWb2Optimizer(tv).Run(init, 80, 30, w0, CancellationToken.None);
+            t = result.Telemetry;
+            Assert(t.Recoveries == 1 && tv.Current.SameAs(result.FinalState)
+                && result.FinalState.ToArray().SequenceEqual(t.Moves.Where(m => m.Accepted).Reverse().Skip(1).First().StateCandidate),
+                "On late drift restore all six registers of next best measured state");
+            Assert(tv.RecoveryGrays == 2 && t.FinalWhiteNit == w0 && t.FinalUv80Milli < t.InitialUv80Milli
+                && t.FinalUv80Milli > 1.2 && t.HighStopReason != AdioStopReason.TargetReached,
+                "Recheck both anchors and peak and recompute stop status after recovery");
+
+            tv = panel();
+            tv.WhiteResponse = (state, phase) => double.NaN;
+            Throws<InvalidOperationException>(() => new AdioWb2Optimizer(tv).Run(init, 80, 30, w0, CancellationToken.None));
+            tv = panel();
+            tv.WhiteResponse = (state, phase) => phase == "ADIO Candidate W100" ? w0 : 0.96 * w0;
+            Throws<InvalidOperationException>(() => new AdioWb2Optimizer(tv).Run(init, 80, 30, w0, CancellationToken.None));
+
+            // Offset reopens Gain, and that correction reopens Offset.
+            Func<SyntheticLinearEvaluator> coupled = () => new SyntheticLinearEvaluator {
+                Current = init, BaseRes80 = new[] { -2.0, 2.0, 0.0 }, BaseRes30 = new[] { -2.0, 0.0, 0.0 },
+                J80 = new double[,] { { 1,0,0,-0.85,0,0 }, { 0,0,-1,0,0,0 }, { 0,0,0,0,0,0 } },
+                J30 = new double[,] { { -0.7,0,0,1,0,0 }, { 0,0,0,0,0,-1 }, { 0,0,0,0,0,0 } },
+                WhiteResponse = (state, phase) => w0
+            };
+            tv = coupled();
+            result = new AdioWb2Optimizer(tv).Run(init, 80, 30, w0, CancellationToken.None);
+            t = result.Telemetry;
+            Assert(t.Cycles >= 2 && t.WarmProbes > 0 && t.Moves.Any(m => m.Phase == "Gain-Refine"
+                && m.Kind == "WarmRefine" && m.Accepted && m.TrustRatioRho > 0.9)
+                && t.Moves.Any(m => m.Phase == "Offset-Refine" && m.Accepted),
+                "A fresh cross-reading and transferred slope reopen both blocks");
+            Assert(!t.Moves.Any(m => m.Phase == "Gain-Refine" && m.Kind == "Bootstrap")
+                && t.FinalUv80Milli <= 1.2 && t.FinalUv30Milli <= 2,
+                "Stable transferred model avoids a redundant bootstrap");
+            tv = coupled();
+            tv.ReverseSlopeAfterOffset = true;
+            t = new AdioWb2Optimizer(tv).Run(init, 80, 30, w0, CancellationToken.None).Telemetry;
+            Assert(t.WarmFallbacks > 0 && t.Moves.Any(m => m.Kind == "WarmRefine" && !m.Accepted)
+                && t.Moves.Any(m => m.Phase == "Gain-Refine" && m.Kind == "Bootstrap"),
+                "Discard stale model after a change in response");
+
+            // An improving Offset can temporarily spoil Gain. If the run ends
+            // there, select the best joint score rather than the last state.
+            var shortRun = AdioGuards.PreRegisteredSdrV1();
+            shortRun.MaxPhysicalMoves = 5;
+            tv = coupled();
+            result = new AdioWb2Optimizer(tv, shortRun).Run(init, 80, 30, w0, CancellationToken.None);
+            t = result.Telemetry;
+            Assert(t.Recoveries == 1 && tv.RecoveryGrays == 2 && tv.Current.SameAs(result.FinalState)
+                && !result.FinalState.ToArray().SequenceEqual(t.Moves.Last(m => m.Accepted).StateCandidate)
+                && Math.Abs(t.FinalUv80Milli - 1.7) < 0.001 && Math.Abs(t.FinalUv30Milli - 1.4) < 0.001,
+                "Restore the best measured pair, not the last move");
+            tv = coupled();
+            tv.J30[2,0] = 4;
+            t = new AdioWb2Optimizer(tv).Run(init, 80, 30, w0, CancellationToken.None).Telemetry;
+            Assert(t.Moves.Any(m => m.Reason == "RejectedCrossGuard") && Math.Abs(t.FinalDriftY30Pct) <= 3.5,
+                "Reject a gain improvement that breaks the opposite anchor");
+
+            var cfg = new Setup { Hdr = false, RelativeSdr = true, Limit = 1, Repeat = 3, DarkRepeat = 3, Meter = "SIM" };
+            var simulator = new VirtualTv(cfg);
+            var original = simulator.Snapshot();
+            using (var report = new Report(cfg, "ADIO tiny budget")) {
+                var eng = new Engine { C = cfg, Meter = simulator, Record = report.Record, Log = report.Log };
+                eng.Auto(simulator, report.FileName("backup.json"), new CalibrationOptions {
+                    RunWb2 = true, UseAdioWb2 = true, RunCms = false, RunWb20 = false, RunEotf = false, DryRun = true
+                });
+                Assert(eng.Trials == 1 && eng.LastAdioTelemetry.PhysicalMoves == 1
+                    && !eng.Accepted && simulator.Snapshot().SequenceEqual(original),
+                    "ADIO respects one remaining trial and transaction dry-run rollback");
+                report.Complete("OK");
+            }
+
+            // End-to-end failure during a new checkpoint read must take the
+            // transaction rollback path even if the candidate is still applied.
+            cfg.Limit = 24;
+            using (var report = new Report(cfg, "ADIO interrupted checkpoint")) {
+                bool interrupted = false;
+                var eng = new Engine { C = cfg, Meter = simulator, Log = report.Log, Record = (phase, reading) => {
+                    if (phase == "ADIO Candidate W100") {
+                        interrupted = !simulator.Snapshot().SequenceEqual(original);
+                        throw new IOException("Simulated checkpoint failure");
+                    }
+                    report.Record(phase, reading);
+                } };
+                Throws<IOException>(() => eng.Auto(simulator, report.FileName("backup.json"), new CalibrationOptions {
+                    RunWb2 = true, UseAdioWb2 = true, RunCms = false, RunWb20 = false, RunEotf = false
+                }));
+                Assert(interrupted && !eng.Accepted && simulator.Snapshot().SequenceEqual(original),
+                    "Failed W100 read after writes restores the entire initial configuration");
+                report.Complete("OK");
+            }
+
+            foreach (int budget in new[] { 3, 8, 9, 12, 16, 24, 36 }) {
+                var guards = AdioGuards.PreRegisteredSdrV1();
+                guards.MaxPatchReads = budget;
+                guards.MaxPhysicalMoves = budget == 36 ? 1 : 24;
+                t = new AdioWb2Optimizer(coupled(), guards).Run(init, 80, 30, w0, CancellationToken.None).Telemetry;
+                Assert(t.PatchReads <= budget && t.PhysicalMoves <= guards.MaxPhysicalMoves
+                    && t.PatchReads == t.CandidateProbes + t.BaselineAndCrossReads + t.White100Reads
+                    && t.White100Reads >= 1 && t.CandidateProbes == t.AcceptedMoves + t.RejectedMoves,
+                    "Strict WB2 move and patch budgets including confirmations");
+            }
+        }
+
         static void AdioMathUnitTests() {
+            AdioIterationTests();
             // 1. Exact analytical XYZ -> (u', v') covariance propagation verified against central finite differences
             {
                 V mean = Science.D65 * 71.08 + new V(1.2, -0.4, -2.1);
@@ -4400,16 +4537,16 @@ namespace D65Cal {
                 var r1 = new AdioWb2Optimizer(mkSat(-1), AdioGuards.PreRegisteredSdrV1()).Run(init, 80, 30, 123.0, CancellationToken.None);
                 var r2 = new AdioWb2Optimizer(mkSat(-1), AdioGuards.PreRegisteredSdrV1()).Run(init, 80, 30, 123.0, CancellationToken.None);
                 Assert(r1.FinalState.SameAs(r2.FinalState) && r1.Telemetry.Moves.Count == r2.Telemetry.Moves.Count,
-                    "C1 ADIO v1 is bit-deterministic");
+                    "C1 ADIO is bit-deterministic");
                 Assert(r1.Telemetry.HighGreenActivated && r1.Telemetry.HighGreenTrigger == AdioGreenTrigger.RegisterBoundSaturation,
                     "C1 R bound saturation triggers conditional G (got " + r1.Telemetry.HighGreenTrigger + ")");
                 Assert(r1.Telemetry.FinalUv80Milli < 1.2 && r1.Telemetry.FinalUv30Milli < 2.0,
                     "C1 ADIO converged with asymmetric bounds & G compensation");
 
                 var telemetry = r1.Telemetry;
-                Assert(telemetry.White100Reads == 1 && telemetry.PatchReads ==
+                Assert(telemetry.White100Reads == 1 + telemetry.Moves.Count(m => !double.IsNaN(m.WhiteNit)) + telemetry.Recoveries && telemetry.PatchReads ==
                     telemetry.BaselineAndCrossReads + telemetry.CandidateProbes + telemetry.White100Reads,
-                    "Diagnostics need no additional probe reads");
+                    "White checkpoints and gray reads balance");
                 Assert(telemetry.Moves.Any(m => m.Kind == "AdioLattice" && !double.IsNaN(m.VectorCoherenceError)
                     && !double.IsNaN(m.CosineAlignment)), "Real model predictions reach move records");
                 Assert(telemetry.Moves.Where(m => m.Kind == "Bootstrap" || m.Kind == "GreenProbe")

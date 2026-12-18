@@ -10,7 +10,7 @@ namespace D65Cal {
     // Offline adversarial display simulators and paired A/B/C benchmark:
     //   A: Classic (Engine OptimizeControl)
     //   B: GuidedSecant1D (honest lightweight 1D secant competitor under identical guards)
-    //   C: ADIO v1 (Adaptive Discrete Inverse Optimizer)
+    //   C: ADIO v1.2 (Adaptive Discrete Inverse Optimizer)
     // Compiled ONLY into Test.exe (never bloats production D65Cal.exe).
     static class AdioBenchmark {
         public enum ModelKind {
@@ -340,7 +340,7 @@ namespace D65Cal {
                 var at = eng.LastAdioTelemetry;
                 return new BenchRunSummary {
                     Scenario = scenarioName,
-                    Algo = useAdio ? "ADIO v1" : "Classic",
+                    Algo = useAdio ? "ADIO v1.2" : "Classic",
                     Moves = useAdio && at != null ? at.PhysicalMoves : eng.Trials,
                     PatchReads = eng.PatchReads,
                     PreGrayUv = dv != null ? dv.PreGrayRmsUvMilli : double.NaN,

@@ -15,6 +15,14 @@ Read the [consolidation audit and Q90T test procedure](docs/AUDIT-2026-12-18.md)
 - The HDR software deadline runs independently of the main UI. Neither the compositor nor the physical display has been timed. Supervise real tests.
 - Recovery attempts use a separate cancellation budget. Keep the journal and check the reported verification level before making further changes.
 
+### ADIO v1.2 · experimental SDR WB2
+
+Enable **ADIO v1.2 WB2** with two-point white balance. The optimizer alternates Gain and Offset when either correction disturbs the other anchor. It stops on target or noise floor, lack of progress, or the existing limits of 24 candidate probes and 36 WB2 patch reads. Each refinement block can use up to four probes. The remaining stage budget still takes precedence.
+
+After a locally promising move, ADIO measures peak white against the frozen W0 and checks the other gray anchor before retaining the six-register state. It ranks eligible states by equal-weight RMS chromatic error at the two WB2 anchors. A restored state requires fresh measurements of both anchors and W100. If no state can be confirmed, the engine rolls back. The independent verification series is reserved for the existing final gate. The original protocol and its benchmark above describe v1, not a hardware validation of v1.2.
+
+The HTML report and `adio-telemetry.json` track cycles, W100 rejections, model reuse, recovery and reading costs. Additional checks can increase patch count even when the candidate count falls. A checkpoint is local to this WB2 run and does not replace the original TV backup.
+
 ## Key Features
 
 ### Metrology & Color Science (`src/Core/ColorScience.cs`)

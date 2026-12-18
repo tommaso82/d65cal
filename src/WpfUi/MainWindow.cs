@@ -923,10 +923,10 @@ namespace D65Cal {
             chkStageWb20 = new CheckBox { Content = "3 · WB 20pt", IsChecked = false, Margin = new Thickness(0, 0, 12, 2) };
             chkStageCms = new CheckBox { Content = "4 · CMS 6 Assi", IsChecked = true, Margin = new Thickness(0, 0, 14, 2) };
             chkAdioWb2 = new CheckBox {
-                Content = "ADIO v1 WB2 (SDR sperim.)",
+                Content = "ADIO v1.2 WB2 (SDR sperim.)",
                 IsChecked = false,
                 Margin = new Thickness(0, 0, 14, 2),
-                ToolTip = "Motore inverso discreto sperimentale per WB 2pt SDR con guardie fotometriche pre-registrate (δ_Y,tot +0,5 pp, δ_W -2,0%). Seleziona automaticamente 2 · WB 2pt."
+                ToolTip = "Cicli adattivi Gain/Offset, recupero del miglior stato verificato e guardie fotometriche pre-registrate (δ_Y,tot +0,5 pp, δ_W -2,0%). Seleziona automaticamente 2 · WB 2pt."
             };
             chkAdioWb2.Checked += (s, e) => { if (chkStageWb2 != null) chkStageWb2.IsChecked = true; };
             chkStageWb2.Unchecked += (s, e) => { if (chkAdioWb2 != null) chkAdioWb2.IsChecked = false; };

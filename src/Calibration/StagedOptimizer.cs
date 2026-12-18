@@ -880,7 +880,7 @@ namespace D65Cal {
             }
 
             public void ReportProgress(string detail, double currentUvMilli, int physicalMoves, int patchReads) {
-                eng.EmitProgress("Fase · WB 2 Punti (ADIO v1)", detail, stageIdx, stageCount, currentUvMilli, "m-u'v'");
+                eng.EmitProgress("Fase · WB 2 Punti (ADIO v1.2)", detail, stageIdx, stageCount, currentUvMilli, "m-u'v'");
             }
 
             public void Log(string message) {
@@ -1022,11 +1022,11 @@ namespace D65Cal {
                             MaxTrustRadius = guards.MaxTrustRadius,
                             BootstrapStep = guards.BootstrapStep,
                             MaxConditionNumber = guards.MaxConditionNumber,
-                            MaxPhysicalMoves = Math.Min(guards.MaxPhysicalMoves, Math.Max(4, lim - Trials)),
+                            MaxPhysicalMoves = Math.Min(guards.MaxPhysicalMoves, Math.Max(0, lim - Trials)),
                             MaxPatchReads = guards.MaxPatchReads,
                             MaxRefinementMoves = guards.MaxRefinementMoves
                         };
-                        EmitProgress("Fase · WB 2 Punti (ADIO v1)", "Ottimizzazione inversa discreta SDR", currentStage, totalStages, 0, "m-u'v'");
+                        EmitProgress("Fase · WB 2 Punti (ADIO v1.2)", "Ottimizzazione inversa discreta SDR", currentStage, totalStages, 0, "m-u'v'");
                         var eval = new EngineAdioEvaluator(this, tx, state, currentStage, totalStages);
                         var solver = new AdioWb2Optimizer(eval, scopedGuards);
                         var adioRes = solver.Run(initWb2, hiIre, loIre, PreAnchor != null ? PreAnchor.White : C.EffectiveWhite, Stop);

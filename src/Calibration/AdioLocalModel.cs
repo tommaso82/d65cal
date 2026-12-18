@@ -248,6 +248,14 @@ namespace D65Cal {
             return DesignRank >= requiredControls.Length && ChromaticRank >= needed && !double.IsInfinity(ChromaticCond);
         }
 
+        // Reuse a slope estimate without merging samples from different Offset/Gain settings.
+        internal AdioJacobianFit Reanchor(AdioObservation anchor) {
+            var fit = (AdioJacobianFit)MemberwiseClone();
+            fit.AnchorState = anchor.State;
+            fit.AnchorObs = anchor;
+            return fit;
+        }
+
         // Predicts [ResU_Milli, ResV_Milli, DriftYPrePct, ErrYRefPct] for a candidate state restricted to observed controls.
         public void Predict(AdioWb2State candidate, out double predU, out double predV, out double predDriftYPct, out double predErrYRefPct) {
             predU = AnchorObs.ResU_Milli;

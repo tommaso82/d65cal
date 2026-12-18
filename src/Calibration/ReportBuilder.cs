@@ -297,7 +297,11 @@ namespace D65Cal {
                     at.HighIre, at.InitialUv80Milli, at.FinalUv80Milli, at.FinalDriftY80Pct, Html(at.HighLocalGuardMode.ToString()), at.FinalErrYRef80Pct);
                 b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>{0:0}% IRE ({4}) · Δu'v' / ΔY_pre / eY_ref</div><div class='val'>{1:F2} → {2:F2} · {3:+0.00;-0.00;0.00}% / {5:+0.00;-0.00;0.00}%</div></div>",
                     at.LowIre, at.InitialUv30Milli, at.FinalUv30Milli, at.FinalDriftY30Pct, Html(at.LowLocalGuardMode.ToString()), at.FinalErrYRef30Pct);
-                // W100 is sampled at the end of WB2, never once for each candidate.
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Cicli Gain/Offset · Recuperi · Scarti W100</div><div class='val'>{0} · {1} · {2}</div></div>",
+                    at.Cycles, at.Recoveries, at.WhiteRejections);
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Prove con modello riutilizzato · Scarti modello</div><div class='val'>{0} · {1}</div></div>",
+                    at.WarmProbes, at.WarmFallbacks);
+                // Only the confirmed white belongs in the summary, including after recovery.
                 bool validWhite = at.White100Reads > 0 && at.InitialWhiteNit > 0 && at.FinalWhiteNit > 0
                     && !double.IsInfinity(at.InitialWhiteNit) && !double.IsInfinity(at.FinalWhiteNit)
                     && !double.IsNaN(at.DeltaWhitePct) && !double.IsInfinity(at.DeltaWhitePct);
@@ -313,12 +317,12 @@ namespace D65Cal {
                     at.UsedSecantFallback ? "sì" : "no");
                 if (at.Moves != null && at.Moves.Count > 0) {
                     b.Append("<p>Errore vettoriale in millesimi di u′v′ tra spostamento previsto e osservato. Allineamento +1 concorde, 0 ortogonale, −1 opposto. Il trattino indica un dato non calcolabile.</p>");
-                    b.Append("<div style='overflow-x:auto'><table><tr><th>#</th><th>Fase</th><th>Tipo</th><th>Candidato</th><th>u'v' Prima</th><th>Predetto</th><th>Osservato</th><th>ΔY_pre</th><th>eY_ref</th><th>Errore vett.</th><th>Allineamento</th><th>ρ</th><th>Δ</th><th>Esito</th></tr>");
+                    b.Append("<div style='overflow-x:auto'><table><tr><th>#</th><th>Fase</th><th>Tipo</th><th>Candidato</th><th>u'v' Prima</th><th>Predetto</th><th>Osservato</th><th>ΔY_pre</th><th>eY_ref</th><th>W100 nit</th><th>RMS WB2</th><th>Errore vett.</th><th>Allineamento</th><th>ρ</th><th>Δ</th><th>Esito</th></tr>");
                     foreach (var m in at.Moves) {
                         string st = m.StateCandidate != null && m.StateCandidate.Length == 6
                             ? string.Format(inv, "G({0},{1},{2}) O({3},{4},{5})", m.StateCandidate[0], m.StateCandidate[1], m.StateCandidate[2], m.StateCandidate[3], m.StateCandidate[4], m.StateCandidate[5])
                             : "—";
-                        b.AppendFormat(inv, "<tr><td>{0}</td><td>{1}</td><td>{2}</td><td style='text-align:left'>{3}</td><td>{4:F2}</td><td>{5}</td><td>{6}</td><td>{7}</td><td>{8}</td><td>{9}</td><td>{10}</td><td>{11}</td><td>{12}</td><td style='text-align:left' class='{13}'>{14}</td></tr>",
+                        b.AppendFormat(inv, "<tr><td>{0}</td><td>{1}</td><td>{2}</td><td style='text-align:left'>{3}</td><td>{4:F2}</td><td>{5}</td><td>{6}</td><td>{7}</td><td>{8}</td><td>{15}</td><td>{16}</td><td>{9}</td><td>{10}</td><td>{11}</td><td>{12}</td><td style='text-align:left' class='{13}'>{14}</td></tr>",
                             m.MoveIndex, Html(m.Phase), Html(m.Kind), Html(st), m.BeforeUvMilli,
                             double.IsNaN(m.PredictedUvMilli) ? "—" : m.PredictedUvMilli.ToString("F2", inv),
                             double.IsNaN(m.ObservedUvMilli) ? "—" : m.ObservedUvMilli.ToString("F2", inv),
@@ -328,7 +332,9 @@ namespace D65Cal {
                             double.IsNaN(m.CosineAlignment) ? "—" : m.CosineAlignment.ToString("+0.000;-0.000;0.000", inv),
                             double.IsNaN(m.TrustRatioRho) ? "—" : m.TrustRatioRho.ToString("F2", inv),
                             m.TrustRadiusDelta,
-                            m.Accepted ? "good" : "warn", Html(m.Reason));
+                            m.Accepted ? "good" : "warn", Html(m.Reason),
+                            double.IsNaN(m.WhiteNit) ? "—" : m.WhiteNit.ToString("F2", inv),
+                            double.IsNaN(m.JointUvMilli) ? "—" : m.JointUvMilli.ToString("F3", inv));
                     }
                     b.Append("</table></div>");
                 }

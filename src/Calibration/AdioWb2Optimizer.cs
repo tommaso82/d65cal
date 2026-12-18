@@ -21,7 +21,7 @@ namespace D65Cal {
         public AdioTelemetry Telemetry;
     }
 
-    // ADIO v1 (Adaptive Discrete Inverse Optimizer) for SDR 2-Point White Balance (WB2).
+    // ADIO v1.2 (Adaptive Discrete Inverse Optimizer) for SDR 2-Point White Balance (WB2).
     // Pure C# 5 deterministic optimizer with zero hardware/UI dependencies:
     //   1. Deterministic corrective bootstrap (kappa = 0, max 2 probes on R and B, keep valid moves).
     //   2. Local weighted affine Jacobian fit + Jacobi SVD rank/conditioning check.
@@ -63,6 +63,9 @@ namespace D65Cal {
             AdioWb2State initialState, double highIrePct, double lowIrePct,
             double initWhiteNit, CancellationToken ct) {
             if (initialState == null) throw new ArgumentNullException("initialState");
+            if (!(initWhiteNit > 0) || double.IsInfinity(initWhiteNit)) throw new ArgumentOutOfRangeException("initWhiteNit");
+            if (guards.MaxPatchReads < CheckpointReads) throw new ArgumentOutOfRangeException("MaxPatchReads");
+            cancellation = ct;
             highModel.Clear();
             lowModel.Clear();
             seqCounter = 0;
@@ -102,88 +105,56 @@ namespace D65Cal {
                 telemetry.LowLocalGuardMode = AdioGuards.DetermineLocalGuardMode(initLowErrYRefPct, guards.MaxLocalY30DriftPct);
 
                 eval.Log(string.Format(CultureInfo.InvariantCulture,
-                    "ADIO v1.1 WB2 SDR avviato · {0:0}%={1:F2} m-u'v' (Y={2:F2} nit, eY_ref={3:+0.00;-0.00;0.00}%, {4}) · {5:0}%={6:F2} m-u'v' (Y={7:F2} nit, eY_ref={8:+0.00;-0.00;0.00}%, {9})",
+                    "ADIO v1.2 WB2 SDR avviato · {0:0}%={1:F2} m-u'v' (Y={2:F2} nit, eY_ref={3:+0.00;-0.00;0.00}%, {4}) · {5:0}%={6:F2} m-u'v' (Y={7:F2} nit, eY_ref={8:+0.00;-0.00;0.00}%, {9})",
                     highIre, baseHigh.ResUvNorm_Milli, baseHigh.MeanXyz.Y, baseHigh.ErrYRefPct, telemetry.HighLocalGuardMode,
                     lowIre, baseLow.ResUvNorm_Milli, baseLow.MeanXyz.Y, baseLow.ErrYRefPct, telemetry.LowLocalGuardMode));
 
-                // ── Phase 1: High-level Gain optimization (80% IRE) ──
-                int highMoveCap = Math.Max(4, (int)Math.Round(guards.MaxPhysicalMoves * 0.55));
-                bool highGreen;
-                AdioGreenTrigger highTrigger;
-                AdioObservation highObs = baseHigh;
-                telemetry.HighStopReason = OptimizeLevel(
-                    "Gain", highModel, 0, 1, 2, highIre, true,
-                    guards.MaxLocalY80DriftPct, guards.TargetUv80Milli,
-                    baseHighYPre, initHighErrYRefPct, highMoveCap,
-                    ref highObs, out highGreen, out highTrigger, ct);
-                telemetry.HighGreenActivated = highGreen;
-                telemetry.HighGreenTrigger = highTrigger;
-
-                // ── Cross-check Low (30% IRE) after Gain before starting Offset ──
-                AdioObservation lowObs = baseLow;
-                if (!currentState.SameAs(initialState) && patchReads < guards.MaxPatchReads) {
+                // Each accepted state has both gray measurements and a measured W100.
+                highNow = baseHigh;
+                lowNow = baseLow;
+                visited.Clear();
+                visited.Add(StateKey(initialState));
+                checkpoints.Clear();
+                AdioJacobianFit gainPrior = null, offsetPrior = null;
+                int total = guards.MaxPhysicalMoves;
+                int stalledCycles = 0;
+                int refine = Math.Max(1, guards.MaxRefinementMoves);
+                do {
                     ct.ThrowIfCancellationRequested();
-                    lowObs = MeasureAndRecord(lowModel, lowIre, "ADIO Cross Low", baseLowYPre, false);
-                }
+                    bool first = telemetry.Cycles == 0;
+                    telemetry.Cycles++;
+                    int start = physicalMoves;
+                    eval.Log("ADIO · ciclo Gain/Offset " + telemetry.Cycles);
+                    int saved = checkpoints.Count;
+                    double beforeCycle = JointError(highNow, lowNow);
+                    // Leave room for two fully checked Offset probes if needed.
+                    reservedForOffset = AtTarget(lowNow, false) ? 0 : Math.Min(2 * CheckpointReads,
+                        Math.Max(0, guards.MaxPatchReads - patchReads - ProbeAndReserve));
+                    int highCap = first ? Math.Min(total, Math.Max(1, (int)Math.Round(total * 0.55)))
+                                        : Math.Min(total, start + refine);
+                    RunBlock(true, first ? "Gain" : "Gain-Refine", highCap, ref gainPrior, ct);
+                    int highEnd = highNow.SequenceIndex;
+                    reservedForOffset = 0;
+                    int lowCap = first ? Math.Min(total, Math.Max(highCap + 2, total - refine))
+                                       : Math.Min(total, physicalMoves + refine);
+                    RunBlock(false, first ? "Offset" : "Offset-Refine", lowCap, ref offsetPrior, ct);
 
-                // ── Phase 2: Low-level Offset optimization (30% IRE) ──
-                int lowMoveCap = Math.Max(highMoveCap + 2, guards.MaxPhysicalMoves - guards.MaxRefinementMoves);
-                bool lowGreen;
-                AdioGreenTrigger lowTrigger;
-                telemetry.LowStopReason = OptimizeLevel(
-                    "Offset", lowModel, 3, 4, 5, lowIre, false,
-                    guards.MaxLocalY30DriftPct, guards.TargetUv30Milli,
-                    baseLowYPre, initLowErrYRefPct, lowMoveCap,
-                    ref lowObs, out lowGreen, out lowTrigger, ct);
-                telemetry.LowGreenActivated = lowGreen;
-                telemetry.LowGreenTrigger = lowTrigger;
+                    if (AtTarget(highNow, true) && AtTarget(lowNow, false)) break;
+                    double uncertainty = Math.Max(highNow.SigmaUvMilli, lowNow.SigmaUvMilli);
+                    if (checkpoints.Count == saved) break;
+                    stalledCycles = beforeCycle - JointError(highNow, lowNow) > Math.Max(0.05, uncertainty) ? 0 : stalledCycles + 1;
+                    if (stalledCycles >= 2) break;
+                    // Reopen a block only after cross-talk or a productive pass cut short by its cap.
+                    if (!CanProbe(total) ||
+                        (highNow.SequenceIndex == highEnd && telemetry.HighStopReason != AdioStopReason.BudgetExhausted
+                         && telemetry.LowStopReason != AdioStopReason.BudgetExhausted)) break;
+                } while (true);
 
-                // ── Cross-check High (80% IRE) & optional 1-pass warm refinement ──
-                bool offsetMoved = false;
-                for (int c = 3; c < 6; c++) if (currentState[c] != initialState[c]) offsetMoved = true;
-
-                if (offsetMoved && patchReads < guards.MaxPatchReads) {
-                    ct.ThrowIfCancellationRequested();
-                    highObs = MeasureAndRecord(highModel, highIre, "ADIO Cross High", baseHighYPre, false);
-                    double hiStopTol = StopTolerance(highObs, guards.TargetUv80Milli);
-                    if (highObs.ResUvNorm_Milli > hiStopTol && physicalMoves < guards.MaxPhysicalMoves && patchReads < guards.MaxPatchReads) {
-                        bool refGreen = highGreen;
-                        AdioGreenTrigger refTrig = highTrigger;
-                        var refStop = OptimizeLevel(
-                            "Gain-Refine", highModel, 0, 1, 2, highIre, true,
-                            guards.MaxLocalY80DriftPct, guards.TargetUv80Milli,
-                            baseHighYPre, initHighErrYRefPct, guards.MaxPhysicalMoves,
-                            ref highObs, out refGreen, out refTrig, ct);
-                        if (refGreen && !telemetry.HighGreenActivated) {
-                            telemetry.HighGreenActivated = true;
-                            telemetry.HighGreenTrigger = refTrig;
-                        }
-                        if (refStop == AdioStopReason.TargetReached || refStop == AdioStopReason.PhotometricGuardLimit) {
-                            telemetry.HighStopReason = refStop;
-                        }
-                        if (patchReads < guards.MaxPatchReads) {
-                            lowObs = MeasureAndRecord(lowModel, lowIre, "ADIO Cross Low Final", baseLowYPre, false);
-                        }
-                    }
-                }
-
-                // ── Cross-check Peak White (100% IRE) vs delta_W ──
-                if (initialWhiteNit > 5.0 && !double.IsNaN(initialWhiteNit)) {
-                    ct.ThrowIfCancellationRequested();
-                    double finalW = eval.MeasureWhite100(currentState, "ADIO Check W100");
-                    white100Reads++;
-                    patchReads++;
-                    telemetry.FinalWhiteNit = finalW;
-                    if (!double.IsNaN(finalW) && finalW > 0.0) {
-                        telemetry.DeltaWhitePct = 100.0 * (finalW / initialWhiteNit - 1.0);
-                        if (telemetry.DeltaWhitePct < -guards.MaxWhiteLossPct - 1e-9) {
-                            eval.Log(string.Format(CultureInfo.InvariantCulture,
-                                "ADIO v1.1 · guardia δ_W superata a fine WB2 (ΔW = {0:+0.00;-0.00;0.00}% < -{1:0.0}%): segnalato PhotometricGuardLimit.",
-                                telemetry.DeltaWhitePct, guards.MaxWhiteLossPct));
-                            telemetry.OverallStopReason = AdioStopReason.PhotometricGuardLimit;
-                        }
-                    }
-                }
+                ConfirmBest(baseHigh, baseLow, ct);
+                var highObs = highNow;
+                var lowObs = lowNow;
+                telemetry.HighStopReason = FinalReason(highObs, true, telemetry.HighStopReason);
+                telemetry.LowStopReason = FinalReason(lowObs, false, telemetry.LowStopReason);
 
                 telemetry.FinalState = currentState.ToArray();
                 telemetry.PhysicalMoves = physicalMoves;
@@ -210,12 +181,12 @@ namespace D65Cal {
                     } else if (telemetry.HighStopReason == AdioStopReason.BudgetExhausted || telemetry.LowStopReason == AdioStopReason.BudgetExhausted) {
                         telemetry.OverallStopReason = AdioStopReason.BudgetExhausted;
                     } else {
-                        telemetry.OverallStopReason = telemetry.HighStopReason != AdioStopReason.None ? telemetry.HighStopReason : telemetry.LowStopReason;
+                        telemetry.OverallStopReason = AtTarget(highNow, true) ? telemetry.LowStopReason : telemetry.HighStopReason;
                     }
                 }
 
                 eval.Log(string.Format(CultureInfo.InvariantCulture,
-                    "ADIO v1.1 completato · stop={0} · {1} prove ({2} acc., {3} rif.), {4} W100, {5} scritture, {6} patch · {7:0}% {8:F2}→{9:F2} m-u'v' (ΔY_pre {10:+0.00;-0.00;0.00}%, eY_ref {11:+0.00;-0.00;0.00}%) · {12:0}% {13:F2}→{14:F2} m-u'v' (ΔY_pre {15:+0.00;-0.00;0.00}%, eY_ref {16:+0.00;-0.00;0.00}%)",
+                    "ADIO v1.2 completato · stop={0} · {1} prove ({2} acc., {3} rif.), {4} W100, {5} scritture, {6} patch · {7:0}% {8:F2}→{9:F2} m-u'v' (ΔY_pre {10:+0.00;-0.00;0.00}%, eY_ref {11:+0.00;-0.00;0.00}%) · {12:0}% {13:F2}→{14:F2} m-u'v' (ΔY_pre {15:+0.00;-0.00;0.00}%, eY_ref {16:+0.00;-0.00;0.00}%)",
                     telemetry.OverallStopReason, telemetry.CandidateProbes, telemetry.AcceptedMoves, telemetry.RejectedMoves,
                     telemetry.White100Reads, telemetry.ActualRegisterWrites, telemetry.PatchReads,
                     highIre, telemetry.InitialUv80Milli, telemetry.FinalUv80Milli, telemetry.FinalDriftY80Pct, telemetry.FinalErrYRef80Pct,
@@ -233,6 +204,130 @@ namespace D65Cal {
             }
 
             return new AdioWb2Result { FinalState = currentState, Telemetry = telemetry };
+        }
+
+        // Maximum cost in patch reads: gray + W100 + opposite gray, followed
+        // by final white and room for one complete checkpoint restoration.
+        const int CheckpointReads = 3;
+        const int ConfirmationReserve = 1 + CheckpointReads;
+        const int ProbeAndReserve = CheckpointReads + ConfirmationReserve;
+        readonly HashSet<string> visited = new HashSet<string>();
+        sealed class Checkpoint {
+            public AdioWb2State State;
+            public double Error;
+        }
+        readonly List<Checkpoint> checkpoints = new List<Checkpoint>();
+        AdioObservation highNow, lowNow;
+        int reservedForOffset;
+        CancellationToken cancellation;
+
+        bool CanProbe(int cap) {
+            return physicalMoves < Math.Min(cap, guards.MaxPhysicalMoves)
+                && patchReads <= guards.MaxPatchReads - ProbeAndReserve - reservedForOffset;
+        }
+
+        bool AtTarget(AdioObservation obs, bool high) {
+            return obs.ResUvNorm_Milli <= StopTolerance(obs, high ? guards.TargetUv80Milli : guards.TargetUv30Milli);
+        }
+
+        AdioStopReason FinalReason(AdioObservation obs, bool high, AdioStopReason reason) {
+            if (AtTarget(obs, high))
+                return obs.ResUvNorm_Milli <= (high ? guards.TargetUv80Milli : guards.TargetUv30Milli)
+                    ? AdioStopReason.TargetReached : AdioStopReason.NoiseLimited;
+            if (reason == AdioStopReason.PhotometricGuardLimit) return reason;
+            if (!CanProbe(guards.MaxPhysicalMoves)) return AdioStopReason.BudgetExhausted;
+            if (reason == AdioStopReason.TargetReached || reason == AdioStopReason.NoiseLimited)
+                return AdioStopReason.LatticeStalled;
+            return reason;
+        }
+
+        static double JointError(AdioObservation hi, AdioObservation lo) {
+            double h = hi.ResUvNorm_Milli, l = lo.ResUvNorm_Milli;
+            return Math.Sqrt((h * h + l * l) / 2.0);
+        }
+
+        bool ValidGray(AdioObservation obs, bool high) {
+            return IsMeasuredPhotometricallyAcceptable(obs, high ? initHighErrYRefPct : initLowErrYRefPct,
+                high ? guards.MaxLocalY80DriftPct : guards.MaxLocalY30DriftPct, high, true);
+        }
+
+        double ReadWhite(string phase) {
+            cancellation.ThrowIfCancellationRequested();
+            double w = eval.MeasureWhite100(currentState, phase);
+            white100Reads++;
+            patchReads++;
+            if (!(w > 0) || double.IsInfinity(w))
+                throw new InvalidOperationException("ADIO · lettura W100 non valida.");
+            return w;
+        }
+
+        bool WhiteOk(double w) {
+            return 100 * (w / initialWhiteNit - 1) >= -guards.MaxWhiteLossPct - 1e-9;
+        }
+
+        void ConfirmBest(AdioObservation baseHigh, AdioObservation baseLow, CancellationToken ct) {
+            // Search can temporarily trade one anchor for the other. Rank only
+            // complete, physically measured states. Never consult held-out patches.
+            double baseline = JointError(baseHigh, baseLow);
+            var ranked = checkpoints.Where(c => c.Error < baseline)
+                .OrderBy(c => c.Error).Select(c => c.State).Concat(new[] { baseHigh.State });
+            foreach (var state in ranked) {
+                ct.ThrowIfCancellationRequested();
+                bool restore = !state.SameAs(currentState);
+                if (restore) {
+                    if (patchReads > guards.MaxPatchReads - CheckpointReads) break;
+                    ApplyStateTracked(state);
+                    telemetry.Recoveries++;
+                    highNow = MeasureAndRecord(highModel, highIre, "ADIO Recovery High", baseHighYPre, false);
+                    lowNow = MeasureAndRecord(lowModel, lowIre, "ADIO Recovery Low", baseLowYPre, false);
+                }
+                double w = ReadWhite(restore ? "ADIO Recovery W100" : "ADIO Check W100");
+                if (WhiteOk(w) && ValidGray(highNow, true) && ValidGray(lowNow, false)
+                    && (state.SameAs(baseHigh.State) || JointError(highNow, lowNow) < baseline)) {
+                    telemetry.FinalWhiteNit = w;
+                    telemetry.DeltaWhitePct = 100 * (w / initialWhiteNit - 1);
+                    if (restore) eval.Log("ADIO · recuperato e rimisurato " + state);
+                    return;
+                }
+                telemetry.OverallStopReason = AdioStopReason.PhotometricGuardLimit;
+                eval.Log("ADIO · conferma WB2 fallita, scarto " + state);
+            }
+            // Let the parent transaction perform its certified rollback.
+            throw new InvalidOperationException("ADIO · nessuno stato WB2 riconfermato.");
+        }
+
+        void RunBlock(bool high, string phase, int cap, ref AdioJacobianFit prior, CancellationToken ct) {
+            var model = high ? highModel : lowModel;
+            int r = high ? 0 : 3;
+            var obs = high ? highNow : lowNow;
+            bool green;
+            AdioGreenTrigger trigger;
+            var stop = OptimizeLevel(phase, model, r, r + 1, r + 2, obs.Ire, high,
+                high ? guards.MaxLocalY80DriftPct : guards.MaxLocalY30DriftPct,
+                high ? guards.TargetUv80Milli : guards.TargetUv30Milli,
+                high ? baseHighYPre : baseLowYPre, high ? initHighErrYRefPct : initLowErrYRefPct,
+                cap, ref obs, out green, out trigger, ref prior, ct);
+            if (high) {
+                telemetry.HighStopReason = stop;
+                if (green) { telemetry.HighGreenActivated = true; telemetry.HighGreenTrigger = trigger; }
+            } else {
+                telemetry.LowStopReason = stop;
+                if (green) { telemetry.LowGreenActivated = true; telemetry.LowGreenTrigger = trigger; }
+            }
+            // Only transfer observed, well-conditioned slopes. FitBlock still excludes
+            // all raw samples from different inactive-register settings.
+            // A fallback may since have moved the block away from the validated point.
+            if (prior != null && !prior.AnchorState.SameAs(obs.State)) prior = null;
+            // Green may have been probed but never identifiable. Fall back to
+            // R/B if those two columns alone have independent observations.
+            var rgb = green ? TransferableFit(model, obs, new[] { r, r + 1, r + 2 }) : null;
+            prior = rgb ?? TransferableFit(model, obs, new[] { r, r + 2 }) ?? prior;
+        }
+
+        AdioJacobianFit TransferableFit(AdioLocalModel model, AdioObservation obs, int[] columns) {
+            var fit = model.FitBlock(obs, columns);
+            return fit.HasFullChromaticRank(columns) && fit.ChromaticCond <= guards.MaxConditionNumber
+                && fit.DesignCond <= guards.MaxConditionNumber ? fit : null;
         }
 
         double StopTolerance(AdioObservation obs, double targetUvMilli) {
@@ -266,17 +361,27 @@ namespace D65Cal {
         }
 
         AdioObservation MeasureAndRecord(AdioLocalModel model, double ire, string phase, double baselineYPre, bool isCandidate) {
+            cancellation.ThrowIfCancellationRequested();
             var obs = eval.MeasureGray(currentState, ire, phase, baselineYPre, isCandidate);
             patchReads++;
             if (isCandidate) candidateProbes++;
             else baselineAndCrossReads++;
             if (obs == null) {
+                if (!isCandidate) throw new InvalidOperationException("ADIO · lettura di controllo mancante.");
                 telemetry.UnstableDrops++;
                 return null;
             }
+            if (!currentState.SameAs(obs.State) || Math.Abs(ire - obs.Ire) > 1e-6)
+                throw new InvalidOperationException("ADIO · misura non coerente con lo stato WB2.");
             obs.SequenceIndex = ++seqCounter;
             model.AddObservation(obs);
             return obs;
+        }
+
+        static bool ReliableTransfer(AdioMoveRecord move, AdioObservation probe) {
+            return move.Accepted && move.TrustRatioRho >= 0.25 && move.TrustRatioRho <= 2
+                && move.CosineAlignment > 0.5
+                && Math.Abs(move.ObservedDriftYPct - move.PredictedDriftYPct) <= Math.Max(0.5, 2 * probe.SigmaYPct);
         }
 
         AdioStopReason OptimizeLevel(
@@ -284,7 +389,7 @@ namespace D65Cal {
             double ire, bool isHigh, double localYGuardPct, double targetUvMilli,
             double baselineYPre, double initErrYRefPct, int moveCap,
             ref AdioObservation curObs, out bool greenActive, out AdioGreenTrigger greenTrigger,
-            CancellationToken ct) {
+            ref AdioJacobianFit warm, CancellationToken ct) {
 
             greenActive = false;
             greenTrigger = AdioGreenTrigger.None;
@@ -294,14 +399,38 @@ namespace D65Cal {
                 return curObs.ResUvNorm_Milli <= targetUvMilli ? AdioStopReason.TargetReached : AdioStopReason.NoiseLimited;
             }
 
-            // ── 1. Deterministic corrective bootstrap on R and B (kappa = 0, max 2 probes) ──
-            var visited = new HashSet<string>();
-            visited.Add(StateKey(currentState));
-
+            // Reanchor the observed slopes on the new cross-reading. Continue with
+            // single-tick steps only as long as each prediction is corroborated.
+            // If inconsistent, continue with the normal, same-regime identification.
             int[] bootCtrls = { rIdx, bIdx };
+            bool transferred = warm != null && !warm.AnchorState.SameAs(currentState);
+            while (transferred && warm != null && CanProbe(moveCap) && !AtTarget(curObs, isHigh)) {
+                var fit = warm.Reanchor(curObs);
+                warm = null;
+                LatticeCandidate step, unconstrained;
+                bool bound;
+                EnumerateLattice(fit, fit.ActiveControls, 1, visited, localYGuardPct, isHigh, initErrYRefPct,
+                    curObs.SigmaUvMilli, out step, out unconstrained, out bound);
+                if (step != null && step.PredUvMilli < curObs.ResUvNorm_Milli - 0.05) {
+                    telemetry.WarmProbes++;
+                    var probe = ExecuteCandidateProbe(phaseTag, "WarmRefine", model, ire, baselineYPre, step.State,
+                        curObs, step, 1, fit.ChromaticCond, fit.ChromaticRank, fit.IsControlObserved(gIdx), AdioGreenTrigger.None,
+                        localYGuardPct, initErrYRefPct, isHigh, true, visited);
+                    if (probe != null) {
+                        var move = telemetry.Moves.Last();
+                        move.TrustRatioRho = (move.BeforeUvMilli - move.ObservedUvMilli) /
+                            (move.BeforeUvMilli - move.PredictedUvMilli);
+                        if (move.Accepted) curObs = probe;
+                        if (ReliableTransfer(move, probe))
+                            warm = fit.Reanchor(probe);
+                    }
+                    if (warm == null) telemetry.WarmFallbacks++;
+                }
+            }
+
             for (int bi = 0; bi < bootCtrls.Length; bi++) {
                 ct.ThrowIfCancellationRequested();
-                if (physicalMoves >= moveCap || patchReads >= guards.MaxPatchReads) return AdioStopReason.BudgetExhausted;
+                if (!CanProbe(moveCap)) return AdioStopReason.BudgetExhausted;
                 double curTol = StopTolerance(curObs, targetUvMilli);
                 if (curObs.ResUvNorm_Milli <= curTol) {
                     return curObs.ResUvNorm_Milli <= targetUvMilli ? AdioStopReason.TargetReached : AdioStopReason.NoiseLimited;
@@ -322,6 +451,7 @@ namespace D65Cal {
                     if (cand.SameAs(currentState)) continue;
                 }
 
+                if (visited.Contains(StateKey(cand))) continue;
                 AdioObservation obsCand = ExecuteCandidateProbe(
                     phaseTag, "Bootstrap", model, ire, baselineYPre, cand, curObs,
                     null, 0, double.PositiveInfinity, 0,
@@ -337,7 +467,7 @@ namespace D65Cal {
             int consecutiveBadModel = 0;
             AdioJacobianFit priorFit = null;
 
-            while (physicalMoves < moveCap && patchReads < guards.MaxPatchReads) {
+            while (CanProbe(moveCap)) {
                 ct.ThrowIfCancellationRequested();
                 double stopTol = StopTolerance(curObs, targetUvMilli);
                 if (curObs.ResUvNorm_Milli <= stopTol) {
@@ -355,7 +485,7 @@ namespace D65Cal {
                         greenActive = true;
                         greenTrigger = AdioGreenTrigger.RegisterBoundSaturation;
                         ProbeGreenControl(phaseTag, model, gIdx, ire, baselineYPre, initErrYRefPct,
-                            localYGuardPct, isHigh, +1, ref curObs, visited, ct);
+                            localYGuardPct, isHigh, +1, ref curObs, visited, moveCap, ct);
                         continue;
                     }
                     // Otherwise delegate to regularized 1D secant fallback
@@ -392,10 +522,10 @@ namespace D65Cal {
                         if (bestUnconstrained != null && bestUnconstrained.PredDriftYPct > curObs.DriftYPrePct + 0.15) gSign = -1;
                         else if (bestUnconstrained == null && curObs.DriftYPrePct > 0.25) gSign = -1;
                         eval.Log(string.Format(CultureInfo.InvariantCulture,
-                            "ADIO v1.1 ({0}) · attivazione condizionale Verde (trigger={1}, dir={2:+0;-0})",
+                            "ADIO v1.2 ({0}) · attivazione condizionale Verde (trigger={1}, dir={2:+0;-0})",
                             phaseTag, trig, gSign));
                         ProbeGreenControl(phaseTag, model, gIdx, ire, baselineYPre, initErrYRefPct,
-                            localYGuardPct, isHigh, gSign, ref curObs, visited, ct);
+                            localYGuardPct, isHigh, gSign, ref curObs, visited, moveCap, ct);
                         continue;
                     }
                 }
@@ -435,6 +565,12 @@ namespace D65Cal {
                 if (accepted) {
                     curObs = obsCand;
                     priorFit = fit;
+                    // The last step may move far from the original observations.
+                    // Keep the last well-conditioned model validated by that step
+                    // if the end-of-block fit loses its independent directions.
+                    var acceptedMove = telemetry.Moves.Last();
+                    warm = fit.DesignCond <= guards.MaxConditionNumber && ReliableTransfer(acceptedMove, obsCand)
+                        ? fit.Reanchor(obsCand) : null;
                     if (rho >= 0.75) {
                         trustRadius = Math.Min(guards.MaxTrustRadius, trustRadius + 1);
                         consecutiveBadModel = 0;
@@ -447,16 +583,18 @@ namespace D65Cal {
                 } else {
                     trustRadius = Math.Max(1, trustRadius / 2);
                     model.DownweightOlderThan(obsCand.SequenceIndex - 2, 0.4);
-                    bool photoFailed = !IsMeasuredPhotometricallyAcceptable(obsCand, initErrYRefPct, localYGuardPct, isHigh, true);
+                    bool photoFailed = telemetry.Moves.Last().Reason == "RejectedWhiteGuard" ||
+                        telemetry.Moves.Last().Reason == "RejectedCrossGuard" ||
+                        !IsMeasuredPhotometricallyAcceptable(obsCand, initErrYRefPct, localYGuardPct, isHigh, true);
                     if (photoFailed && !greenActive) {
                         greenActive = true;
                         greenTrigger = AdioGreenTrigger.PhotometricGuardPressure;
                         int gSign = obsCand.DriftYPrePct < curObs.DriftYPrePct ? 1 : -1;
                         eval.Log(string.Format(CultureInfo.InvariantCulture,
-                            "ADIO v1.1 ({0}) · mossa rifiutata per guardia fotometrica (ΔY_pre={1:+0.00;-0.00;0.00}%, eY_ref={2:+0.00;-0.00;0.00}%) → attivazione Verde (dir={3:+0;-0})",
+                            "ADIO v1.2 ({0}) · mossa rifiutata per guardia fotometrica (ΔY_pre={1:+0.00;-0.00;0.00}%, eY_ref={2:+0.00;-0.00;0.00}%) → attivazione Verde (dir={3:+0;-0})",
                             phaseTag, obsCand.DriftYPrePct, obsCand.ErrYRefPct, gSign));
                         ProbeGreenControl(phaseTag, model, gIdx, ire, baselineYPre, initErrYRefPct,
-                            localYGuardPct, isHigh, gSign, ref curObs, visited, ct);
+                            localYGuardPct, isHigh, gSign, ref curObs, visited, moveCap, ct);
                         continue;
                     }
                     if (rho < 0.15) consecutiveBadModel++;
@@ -474,9 +612,9 @@ namespace D65Cal {
         void ProbeGreenControl(
             string phaseTag, AdioLocalModel model, int gIdx, double ire,
             double baselineYPre, double initErrYRefPct, double localYGuardPct, bool isHigh,
-            int preferredSign, ref AdioObservation curObs, HashSet<string> visited, CancellationToken ct) {
+            int preferredSign, ref AdioObservation curObs, HashSet<string> visited, int moveCap, CancellationToken ct) {
             ct.ThrowIfCancellationRequested();
-            if (physicalMoves >= guards.MaxPhysicalMoves || patchReads >= guards.MaxPatchReads) return;
+            if (!CanProbe(moveCap)) return;
             var check = model.FitBlock(curObs, new[] { gIdx });
             if (check.IsControlObserved(gIdx)) return;
 
@@ -485,6 +623,7 @@ namespace D65Cal {
             if (cand.SameAs(currentState)) cand = currentState.WithSingle(gIdx, currentState[gIdx] - preferredSign * step);
             if (cand.SameAs(currentState)) return;
 
+            if (visited.Contains(StateKey(cand))) return;
             AdioObservation obsG = ExecuteCandidateProbe(
                 phaseTag, "GreenProbe", model, ire, baselineYPre, cand, curObs,
                 null, 1, double.PositiveInfinity, 0,
@@ -555,6 +694,36 @@ namespace D65Cal {
             string reason = accepted ? "Accepted"
                 : (!photoOk ? "RejectedPhotometricGuard" : "RejectedNoChromaGain");
 
+            double white = double.NaN, joint = double.NaN;
+            if (accepted) {
+                // Only a locally improving candidate merits these extra readings.
+                // Neither Y80 nor a panel-specific ratio can certify W100.
+                white = ReadWhite("ADIO Candidate W100");
+                if (!WhiteOk(white)) {
+                    accepted = false;
+                    reason = "RejectedWhiteGuard";
+                    telemetry.WhiteRejections++;
+                    eval.Log(string.Format(CultureInfo.InvariantCulture,
+                        "ADIO · W100 {0:F2} nit ({1:+0.00;-0.00;0.00}%) · scarto {2}",
+                        white, 100 * (white / initialWhiteNit - 1), candidate));
+                } else {
+                    var cross = isHigh
+                        ? MeasureAndRecord(lowModel, lowIre, "ADIO Cross Low", baseLowYPre, false)
+                        : MeasureAndRecord(highModel, highIre, "ADIO Cross High", baseHighYPre, false);
+                    var hi = isHigh ? obsCand : cross;
+                    var lo = isHigh ? cross : obsCand;
+                    if (!ValidGray(cross, !isHigh)) {
+                        accepted = false;
+                        reason = "RejectedCrossGuard";
+                    } else {
+                        highNow = hi;
+                        lowNow = lo;
+                        joint = JointError(hi, lo);
+                        checkpoints.Add(new Checkpoint { State = candidate, Error = joint });
+                    }
+                }
+            }
+
             if (accepted) {
                 telemetry.AcceptedMoves++;
                 eval.ReportProgress(
@@ -575,6 +744,8 @@ namespace D65Cal {
                 StateCandidate = candidate.ToArray(),
                 Accepted = accepted,
                 Reason = reason,
+                WhiteNit = white,
+                JointUvMilli = joint,
                 BeforeUvMilli = curObs.ResUvNorm_Milli,
                 PredictedUvMilli = predUvMilli,
                 ObservedUvMilli = obsCand.ResUvNorm_Milli,
@@ -727,11 +898,11 @@ namespace D65Cal {
             bool anyProgress = true;
             bool hitPhotometricLimit = false;
 
-            while (anyProgress && physicalMoves < moveCap && patchReads < guards.MaxPatchReads) {
+            while (anyProgress && CanProbe(moveCap)) {
                 anyProgress = false;
                 for (int ci = 0; ci < channels.Length; ci++) {
                     ct.ThrowIfCancellationRequested();
-                    if (physicalMoves >= moveCap || patchReads >= guards.MaxPatchReads) return AdioStopReason.BudgetExhausted;
+                    if (!CanProbe(moveCap)) return AdioStopReason.BudgetExhausted;
                     double stopTol = StopTolerance(curObs, targetUvMilli);
                     if (curObs.ResUvNorm_Milli <= stopTol) {
                         return curObs.ResUvNorm_Milli <= targetUvMilli ? AdioStopReason.TargetReached : AdioStopReason.NoiseLimited;
