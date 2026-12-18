@@ -14,6 +14,11 @@ namespace D65Cal {
         public bool RunWb20;
         public bool RunCms;
         public bool DryRun;
+        public double Wb2HighIreSdr;
+        public double Wb2LowIreSdr;
+        public bool MeasurePostBlack;
+        public bool EnforceDomainGate;
+        public DomainGateCriteria DomainGate;
 
         public CalibrationOptions() {
             RunEotf = true;
@@ -21,6 +26,11 @@ namespace D65Cal {
             RunWb20 = false;
             RunCms = true;
             DryRun = false;
+            Wb2HighIreSdr = 80.0;
+            Wb2LowIreSdr = 30.0;
+            MeasurePostBlack = false;
+            EnforceDomainGate = false;
+            DomainGate = null;
         }
     }
 
@@ -87,6 +97,10 @@ namespace D65Cal {
         public double Before;
         public double After;
         public bool Accepted;
+        public PhotometricAnchor PreAnchor { get; private set; }
+        public PhotometricAnchor PostAnchor { get; private set; }
+        public PhotometricDecomposition LastPhotometricDecomposition { get; private set; }
+        public DomainVerificationResult LastDomainVerification { get; private set; }
 
         double floor;
         int consecutiveCandidateDrops;
@@ -679,6 +693,137 @@ namespace D65Cal {
             return best;
         }
 
+        double OptimizeControlPhotometric(
+            Transaction tx, IControls tv, int[] state, int idx,
+            List<Patch> anchors, int initialStep, int preferredSign,
+            string stageName, int stageIdx, int stageCount, double currentPhotoPct, double currentPhotoFloor,
+            double baselineMaxUvMilli, int stageLimit) {
+
+            int step = Math.Min(initialStep, Math.Max(1, (tv.MaxBound(idx) - tv.MinBound(idx)) / 2));
+            double best = currentPhotoPct;
+            double curFloor = currentPhotoFloor;
+            int minB = tv.MinBound(idx);
+            int maxB = tv.MaxBound(idx);
+            int lastDir = 0;
+            double stopTol = C.Hdr ? 1.0 : 0.45; // % RMS luminance error
+
+            while (step >= 1 && Trials < stageLimit && Trials < C.Limit && best > stopTol) {
+                Stop.ThrowIfCancellationRequested();
+                int start = state[idx];
+                double baseline = best;
+                double baseFloor = curFloor, bestFloor = curFloor;
+                int bestVal = start;
+                double bestTrialScore = baseline;
+                int applied = start;
+                int[] signs = preferredSign < 0 ? new[] { -1, 1 } : new[] { 1, -1 };
+
+                foreach (int sign in signs) {
+                    if (Trials >= stageLimit || Trials >= C.Limit) break;
+                    int trial = (int)Science.Clamp(start + sign * step, minB, maxB);
+                    if (trial == start) continue;
+                    tx.Set(idx, trial);
+                    applied = trial;
+                    double unusedDe;
+                    List<Reading> candReads;
+                    if (!TryScoreCandidate(anchors, "Prova " + (++Trials), out unusedDe, out candReads)) {
+                        tx.Set(idx, start);
+                        applied = start;
+                        continue;
+                    }
+                    double trialPhotoFloor;
+                    double trialMaxUv;
+                    double trialPhoto = EvaluatePhotometricScore(candReads, out trialPhotoFloor, out trialMaxUv);
+                    // Pure photometric EOTF objective with chromaticity sanity veto (never trade tint for Y)
+                    bool chromaSafe = double.IsNaN(trialMaxUv) || double.IsNaN(baselineMaxUvMilli) || trialMaxUv <= Math.Max(baselineMaxUvMilli + 3.0, 5.0);
+                    if (chromaSafe && Improves(baseline, baseFloor, trialPhoto, trialPhotoFloor) && trialPhoto < bestTrialScore) {
+                        bestTrialScore = trialPhoto;
+                        bestFloor = trialPhotoFloor;
+                        bestVal = trial;
+                    }
+                    if (bestVal == trial && bestTrialScore < baseline * 0.90) break;
+                    tx.Set(idx, start);
+                    applied = start;
+                }
+
+                curFloor = bestFloor;
+                int move = Math.Sign(bestVal - start);
+                if (move != 0) {
+                    if (applied != bestVal) tx.Set(idx, bestVal);
+                    state[idx] = bestVal;
+                    best = bestTrialScore;
+                    preferredSign = move;
+                    EmitProgress(stageName, VirtualTv.Label(idx) + " = " + bestVal + " (EOTF " + best.ToString("F2", CultureInfo.InvariantCulture) + "%)", stageIdx, stageCount, best);
+                    if (lastDir != 0 && move * lastDir < 0) step = Math.Max(1, step / 2);
+                    lastDir = move;
+                } else {
+                    if (step == 1) break;
+                    step = Math.Max(1, step / 2);
+                }
+            }
+            return best;
+        }
+
+        static double EvaluatePhotometricScore(List<Reading> reads, out double photoFloorPct, out double maxUvMilli) {
+            double sqErr = 0.0;
+            double sqNoise = 0.0;
+            maxUvMilli = 0.0;
+            int n = 0;
+            foreach (var r in reads) {
+                if (r == null || double.IsNaN(r.Relative)) continue;
+                sqErr += r.Relative * r.Relative;
+                double relSig = r.P.Target.Y > 0.0 ? 100.0 * r.Sigma / r.P.Target.Y : 0.0;
+                sqNoise += relSig * relSig;
+                if (!double.IsNaN(r.UV.X) && !double.IsNaN(r.TargetUV.X)) {
+                    double uv = 1000.0 * (r.UV - r.TargetUV).Norm;
+                    if (uv > maxUvMilli) maxUvMilli = uv;
+                }
+                n++;
+            }
+            if (n == 0) {
+                photoFloorPct = 0.5;
+                maxUvMilli = double.NaN;
+                return double.NaN;
+            }
+            photoFloorPct = Math.Max(0.25, Math.Sqrt(sqNoise / n) * 1.15);
+            return Math.Sqrt(sqErr / n);
+        }
+
+        PhotometricAnchor MeasurePostAnchor(PhotometricAnchor preAnchor, bool measurePostBlack) {
+            if (C.Hdr || !C.RelativeSdr || Meter == null) {
+                return PhotometricAnchor.FromSetup(C, false);
+            }
+            // Measure W_post (100% IRE) strictly WITHOUT mutating frozen C.MeasuredWhite (W_0)!
+            var whitePatch = Patterns.Gray(C, 100);
+            var wRead = SampleCore(whitePatch, "Ancoraggio Post", true, false, true, false);
+            if (!wRead.IsPhotometricValid || wRead.XYZ.Y <= 5.0 || double.IsNaN(wRead.XYZ.Y)) {
+                throw new InvalidDataException("Ri-ancoraggio Bianco 100% post-calibrazione non valido (" + wRead.Flag + ").");
+            }
+            double postWhite = wRead.XYZ.Y;
+            double postBlack = preAnchor != null ? preAnchor.Black : C.EffectiveBlack;
+            bool blackMeasured = false;
+            bool blackBelow = preAnchor != null && preAnchor.BlackBelowFloor;
+            bool blackFallback = preAnchor != null && preAnchor.BlackFallback;
+
+            if (measurePostBlack && !C.OverrideSdrBlack && !C.BlackFallback) {
+                var blackPatch = Patterns.Gray(C, 0);
+                var bRead = SampleCore(blackPatch, "Ancoraggio Post", true, false, true, false);
+                if ((bRead.IsPhotometricValid || bRead.Quality == ReadingQuality.BelowMeterFloor)
+                    && bRead.XYZ.Y >= 0.0 && bRead.XYZ.Y < postWhite * 0.15) {
+                    postBlack = bRead.XYZ.Y;
+                    blackMeasured = true;
+                    blackBelow = bRead.Quality == ReadingQuality.BelowMeterFloor;
+                    blackFallback = false;
+                }
+            }
+            return new PhotometricAnchor {
+                White = postWhite,
+                Black = postBlack,
+                BlackMeasured = blackMeasured,
+                BlackBelowFloor = blackBelow,
+                BlackFallback = blackFallback
+            };
+        }
+
         // Convenience overload for simulator tests
         public void Auto(VirtualTv tv, string file, bool dry) {
             var opts = new CalibrationOptions {
@@ -713,6 +858,10 @@ namespace D65Cal {
             UnstableCandidateDrops = 0;
             consecutiveCandidateDrops = 0;
             Accepted = false;
+            PreAnchor = null;
+            PostAnchor = null;
+            LastPhotometricDecomposition = null;
+            LastDomainVerification = null;
             ClearAnchorCache(); // Never reuse pre-DDC cached readings during AutoCal!
 
             string expectedContext = tv.IsRealHardware ? tv.Context : C.Context;
@@ -723,6 +872,7 @@ namespace D65Cal {
                 C.ValidateSdrReference();
                 if (OnAnchorUpdated != null) OnAnchorUpdated(C.Clone());
             }
+            PreAnchor = PhotometricAnchor.FromSetup(C, !C.Hdr && C.RelativeSdr && !C.OverrideSdrBlack && !C.BlackFallback && !double.IsNaN(C.MeasuredBlack));
             var independent = Patterns.Fit(C, true);
             int[] state = tv.Snapshot();
             bool doWb20 = opts.RunWb20 && state.Length > 26;
@@ -738,11 +888,12 @@ namespace D65Cal {
 
             try {
                 EmitProgress("Pre-Calibrazione", "Misura serie indipendente iniziale", 0, totalStages, 0);
-                Before = Score(independent, "Prima");
+                List<Reading> preIndep;
+                Before = Score(independent, "Prima", out preIndep);
                 double preFloor = floor;
                 if (Log != null) Log(string.Format(CultureInfo.InvariantCulture, "Calibrazione a stadi avviata · RMS iniziale = {0:F4}", Before));
 
-                // ── STAGE 1: EOTF / Gamma & Shadow Detail ──
+                // ── STAGE 1: EOTF / Gamma & Shadow Detail (pure photometric objective + measured direction hint) ──
                 if (opts.RunEotf && Trials < C.Limit) {
                     VerifySignalBetweenStages("EOTF e Ombre");
                     currentStage++;
@@ -750,10 +901,25 @@ namespace D65Cal {
                     var eotfAnchors = C.Hdr
                         ? new List<Patch> { Patterns.Gray(C, 2), Patterns.Gray(C, 15), Patterns.Gray(C, 60), Patterns.Gray(C, 160) }
                         : new List<Patch> { Patterns.Gray(C, 10), Patterns.Gray(C, 30), Patterns.Gray(C, 60), Patterns.Gray(C, 90) };
-                    double sc = Score(eotfAnchors, "Base");
-                    EmitProgress("Fase · EOTF e Ombre", "Calibrazione curva di luminanza", currentStage, totalStages, sc);
-                    sc = OptimizeControl(tx, tv, state, 6, eotfAnchors, 2, -1, "Fase · EOTF e Ombre", currentStage, totalStages, sc, lim);
-                    sc = OptimizeControl(tx, tv, state, 7, eotfAnchors, 2, -1, "Fase · EOTF e Ombre", currentStage, totalStages, sc, lim);
+                    List<Reading> eotfBase;
+                    Score(eotfAnchors, "Base", out eotfBase);
+                    double eotfFloor, eotfBaseUv;
+                    double eotfScore = EvaluatePhotometricScore(eotfBase, out eotfFloor, out eotfBaseUv);
+                    double meanRel = eotfBase.Average(r => r.Relative);
+                    double lowRel = eotfBase.Take(2).Average(r => r.Relative);
+                    // Positive meanRel (too bright) -> increase gamma (+1), decrease shadow detail (-1); negative (too dark) -> opposite
+                    int gammaHint = meanRel >= 0.0 ? 1 : -1;
+                    int shadowHint = lowRel >= 0.0 ? -1 : 1;
+                    EmitProgress("Fase · EOTF e Ombre", "Calibrazione fotometrica EOTF", currentStage, totalStages, eotfScore);
+                    eotfScore = OptimizeControlPhotometric(tx, tv, state, 6, eotfAnchors, 2, gammaHint,
+                        "Fase · EOTF e Ombre", currentStage, totalStages, eotfScore, eotfFloor, eotfBaseUv, lim);
+                    // Refresh photometric baseline before shadow detail control
+                    Score(eotfAnchors, "Base", out eotfBase);
+                    eotfScore = EvaluatePhotometricScore(eotfBase, out eotfFloor, out eotfBaseUv);
+                    lowRel = eotfBase.Take(2).Average(r => r.Relative);
+                    shadowHint = lowRel >= 0.0 ? -1 : 1;
+                    OptimizeControlPhotometric(tx, tv, state, 7, eotfAnchors, 2, shadowHint,
+                        "Fase · EOTF e Ombre", currentStage, totalStages, eotfScore, eotfFloor, eotfBaseUv, lim);
                 }
 
                 // ── STAGE 2: 2-Point White Balance (High Gain / Low Offset) ──
@@ -761,8 +927,10 @@ namespace D65Cal {
                     VerifySignalBetweenStages("WB 2 Punti");
                     currentStage++;
                     int lim = (!opts.RunCms && !doWb20) ? C.Limit : capWb2;
-                    var highPatch = new List<Patch> { C.Hdr ? Patterns.Gray(C, 100) : Patterns.Gray(C, 80) };
-                    var lowPatch = new List<Patch> { C.Hdr ? Patterns.Gray(C, 10) : Patterns.Gray(C, 25) };
+                    double hiIre = opts.Wb2HighIreSdr > 0.0 ? opts.Wb2HighIreSdr : 80.0;
+                    double loIre = opts.Wb2LowIreSdr > 0.0 ? opts.Wb2LowIreSdr : 30.0;
+                    var highPatch = new List<Patch> { C.Hdr ? Patterns.Gray(C, 100) : Patterns.Gray(C, hiIre) };
+                    var lowPatch = new List<Patch> { C.Hdr ? Patterns.Gray(C, 10) : Patterns.Gray(C, loIre) };
 
                     for (int pass = 0; pass < 2 && Trials < lim; pass++) {
                         List<Reading> hiRead;
@@ -787,7 +955,7 @@ namespace D65Cal {
                     }
                 }
 
-                // ── STAGE 3: 20-Point White Balance (Node-by-Node Single-Patch, BEFORE CMS!) ──
+                // ── STAGE 3: 20-Point White Balance (Monotonic Sweep with Fresh Baseline, BEFORE CMS!) ──
                 if (doWb20 && Trials < C.Limit) {
                     VerifySignalBetweenStages("WB 20 Punti");
                     tx.PrepareStage(true, false);
@@ -808,18 +976,29 @@ namespace D65Cal {
                         Score(new List<Patch> { p }, "Base", out rd);
                         if (rd[0].Delta > tol) activeNodes.Add(Tuple.Create(node, p, rd[0]));
                     }
-                    foreach (var item in activeNodes.OrderByDescending(x => x.Item3.Delta)) {
+                    bool stateMutatedSinceSurvey = false;
+                    foreach (var item in activeNodes.OrderBy(x => x.Item1)) {
                         if (Trials >= lim) break;
                         int node = item.Item1;
                         var single = new List<Patch> { item.Item2 };
-                    double sc = item.Item3.Delta;
-                    floor = Math.Max(C.Hdr ? 0.04 : 0.015, item.Item3.Noise * 0.55);
+                        Reading baseReading = item.Item3;
+                        double sc = baseReading.Delta;
+                        if (stateMutatedSinceSurvey) {
+                            List<Reading> freshRd;
+                            sc = Score(single, "Base", out freshRd);
+                            baseReading = freshRd[0];
+                            if (sc <= tol) continue;
+                        } else {
+                            floor = Math.Max(C.Hdr ? 0.04 : 0.015, baseReading.Noise * 0.55);
+                        }
                         EmitProgress("Fase · WB 20 Punti", "Nodo " + ((node + 1) * 5) + "%", currentStage, totalStages, sc);
-                        V bal = item.Item3.Balance;
+                        V bal = baseReading.Balance;
                         int[] hints = { bal.X > 100 ? -1 : 1, bal.Y > 100 ? -1 : 1, bal.Z > 100 ? -1 : 1 };
                         for (int ch = 0; ch < 3 && Trials < lim; ch++) {
+                            int prevVal = state[26 + node * 3 + ch];
                             sc = OptimizeControl(tx, tv, state, 26 + node * 3 + ch, single, 2, hints[ch],
                                 "Fase · WB 20 Punti", currentStage, totalStages, sc, lim);
+                            if (state[26 + node * 3 + ch] != prevVal) stateMutatedSinceSurvey = true;
                         }
                     }
                 }
@@ -845,26 +1024,63 @@ namespace D65Cal {
                     }
                 }
 
-                // ── STAGE 5: Independent Verification & Rollback Gate ──
+                // ── STAGE 5: Independent Verification, Post-Anchor Decomposition & Rollback Gate ──
                 VerifySignalBetweenStages("Verifica Post-Calibrazione");
                 currentStage++;
-                EmitProgress("Verifica Post-Calibrazione", "Misura serie indipendente finale", currentStage, totalStages, 0);
-                After = Score(independent, "Candidata");
+                EmitProgress("Verifica Post-Calibrazione", "Misura serie indipendente finale e bianco post-cal", currentStage, totalStages, 0);
+                List<Reading> candIndep;
+                After = Score(independent, "Candidata", out candIndep);
+                double candFloor = floor;
                 Stop.ThrowIfCancellationRequested();
 
-                bool keep = !opts.DryRun && Improves(Before, preFloor, After, floor);
-                if (!keep) tx.Restore(tx.Original);
-                if (Log != null) {
+                PostAnchor = MeasurePostAnchor(PreAnchor, opts.MeasurePostBlack);
+                bool useDomainGate = opts.EnforceDomainGate || opts.DomainGate != null;
+                var gateCriteria = opts.DomainGate ?? DomainGateCriteria.AdioSdrV1PreRegistered();
+                LastDomainVerification = Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, candIndep, gateCriteria);
+                LastPhotometricDecomposition = LastDomainVerification.Photometry;
+
+                if (Log != null && LastPhotometricDecomposition != null && LastPhotometricDecomposition.HasData && !C.Hdr) {
+                    var pd = LastPhotometricDecomposition;
                     Log(string.Format(CultureInfo.InvariantCulture,
-                        "RMS indipendente {0:F4} → {1:F4} · {2} prove ({3} letture patch) · {4}",
-                        Before, After, Trials, PatchReads,
-                        keep ? (tv.IsRealHardware ? "accettata su TV" : "accettata SIM")
-                             : (opts.DryRun ? "dry-run ripristinato" : "miglioramento insufficiente, ripristino")));
+                        "Decomposizione fotometrica SDR · W {0:F2} → {1:F2} nit (ΔW {2:+0.00;-0.00;0.00}%) · MAPE Y fisico {3:F2}% → {4:F2}% ({5:+0.00;-0.00;0.00} pp) · MAPE EOTF pura {6:F2}% → {7:F2}% ({8:+0.00;-0.00;0.00} pp) · B_post {9}",
+                        PreAnchor.White, PostAnchor.White, pd.DeltaWhitePct,
+                        pd.PreTotalMeanAbsYPct, pd.PostTotalMeanAbsYPct, pd.DeltaTotalMeanAbsYPct,
+                        pd.PrePureEotfMeanAbsYPct, pd.PostPureEotfMeanAbsYPct, pd.DeltaPureEotfMeanAbsYPct,
+                        PostAnchor.BlackMeasured ? "misurato" : "ereditato da B0"));
                 }
 
-                double finalScore = Score(independent, "Finale");
+                bool keep = !opts.DryRun && (useDomainGate
+                    ? LastDomainVerification.Passed
+                    : Improves(Before, preFloor, After, candFloor));
+                if (!keep) tx.Restore(tx.Original);
+                if (Log != null) {
+                    string gateMsg = keep
+                        ? (tv.IsRealHardware ? "accettata su TV" : "accettata SIM")
+                        : (opts.DryRun ? "dry-run ripristinato"
+                           : (useDomainGate && LastDomainVerification.RejectionReasons.Count > 0
+                              ? "rifiutata da gate multi-dominio (" + string.Join("; ", LastDomainVerification.RejectionReasons) + "), ripristino"
+                              : "miglioramento insufficiente, ripristino"));
+                    Log(string.Format(CultureInfo.InvariantCulture,
+                        "RMS indipendente {0:F4} → {1:F4} · {2} prove ({3} letture patch) · {4}",
+                        Before, After, Trials, PatchReads, gateMsg));
+                }
+
+                List<Reading> finalIndep;
+                double finalScore = Score(independent, "Finale", out finalIndep);
+                double finalFloor = floor;
                 Stop.ThrowIfCancellationRequested();
-                if (keep && !Improves(Before, preFloor, finalScore, floor)) {
+                bool confirmOk = true;
+                if (keep) {
+                    if (useDomainGate) {
+                        var finalGate = Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, finalIndep, gateCriteria);
+                        LastDomainVerification = finalGate;
+                        LastPhotometricDecomposition = finalGate.Photometry;
+                        confirmOk = finalGate.Passed;
+                    } else {
+                        confirmOk = Improves(Before, preFloor, finalScore, finalFloor);
+                    }
+                }
+                if (keep && !confirmOk) {
                     tx.Restore(tx.Original);
                     keep = false;
                     if (Log != null) Log("Conferma finale insufficiente · ripristino eseguito");

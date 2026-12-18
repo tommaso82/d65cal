@@ -3989,6 +3989,90 @@ namespace D65Cal {
             }
         }
 
+        static void FaseA3Tests() {
+            // 1. Stage 5 Post-Anchor: W_post measured without mutating frozen W_0; MeasurePostBlack optional
+            {
+                var cfg = new Setup { Hdr = false, RelativeSdr = true, Limit = 60, Repeat = 3, DarkRepeat = 3, Meter = "SIM" };
+                var tv = new VirtualTv(cfg);
+                using (var rep = new Report(cfg, "Test A3 PostAnchor Optional Black")) {
+                    var eng = new Engine { C = cfg, Meter = tv, Log = rep.Log, Record = rep.Record };
+                    var opts = new CalibrationOptions { RunEotf = false, RunWb2 = true, RunWb20 = false, RunCms = false, MeasurePostBlack = false };
+                    eng.Auto(tv, rep.FileName("backup.json"), opts);
+                    Assert(eng.PreAnchor != null && eng.PostAnchor != null, "A3 PreAnchor and PostAnchor populated");
+                    Assert(!eng.PostAnchor.BlackMeasured, "A3 MeasurePostBlack=false marks BlackMeasured=false");
+                    Near(cfg.EffectiveWhite, eng.PreAnchor.White, 1e-9);
+                    Assert(eng.LastPhotometricDecomposition != null && eng.LastPhotometricDecomposition.HasData, "A3 decomposition populated");
+                    Assert(eng.LastDomainVerification != null, "A3 domain verification populated");
+                    rep.DomainVerification = eng.LastDomainVerification;
+                    rep.Complete("OK");
+                }
+
+                var cfg2 = new Setup { Hdr = false, RelativeSdr = true, Limit = 40, Repeat = 3, DarkRepeat = 3, Meter = "SIM" };
+                var tv2 = new VirtualTv(cfg2);
+                using (var rep2 = new Report(cfg2, "Test A3 MeasurePostBlack True")) {
+                    var eng2 = new Engine { C = cfg2, Meter = tv2, Log = rep2.Log, Record = rep2.Record };
+                    var opts2 = new CalibrationOptions { RunEotf = false, RunWb2 = true, RunWb20 = false, RunCms = false, MeasurePostBlack = true };
+                    eng2.Auto(tv2, rep2.FileName("backup.json"), opts2);
+                    Assert(eng2.PostAnchor != null && eng2.PostAnchor.BlackMeasured, "A3 MeasurePostBlack=true measures B_post");
+                    rep2.Complete("OK");
+                }
+            }
+
+            // 2. Stage 2 WB2 uses configurable Wb2LowIreSdr (default 30% IRE, configurable 25% IRE)
+            {
+                var cfg = new Setup { Hdr = false, RelativeSdr = true, Limit = 25, Repeat = 2, DarkRepeat = 2, Meter = "SIM" };
+                var tv = new VirtualTv(cfg);
+                var recordedNames = new List<string>();
+                using (var rep = new Report(cfg, "Test A3 WB2 Low IRE 30")) {
+                    var eng = new Engine { C = cfg, Meter = tv, Log = rep.Log, Record = (ph, r) => { rep.Record(ph, r); if (ph == "Base") recordedNames.Add(r.P.Name); } };
+                    eng.Auto(tv, rep.FileName("backup.json"), new CalibrationOptions { RunEotf = false, RunWb2 = true, RunWb20 = false, RunCms = false });
+                    Assert(recordedNames.Any(n => n == "30%"), "A3 default SDR WB2 low anchor is 30% IRE");
+                    Assert(!recordedNames.Any(n => n == "25%"), "A3 default SDR WB2 does not probe 25% IRE");
+                    rep.Complete("OK");
+                }
+            }
+
+            // 3. Stage 3 WB20 visits active nodes in monotonic ascending IRE order and refreshes baseline after mutation
+            {
+                var cfg = new Setup { Hdr = false, RelativeSdr = true, Multipoint = true, Limit = 80, Repeat = 2, DarkRepeat = 2, Meter = "SIM" };
+                var tv = new VirtualTv(cfg);
+                var visitedNodes = new List<int>();
+                using (var rep = new Report(cfg, "Test A3 WB20 Monotonic")) {
+                    var eng = new Engine {
+                        C = cfg, Meter = tv, Log = rep.Log, Record = rep.Record,
+                        Progress = p => {
+                            if (p.Stage == "Fase · WB 20 Punti" && p.Detail != null && p.Detail.StartsWith("Nodo ")) {
+                                int pct = int.Parse(p.Detail.Substring(5).TrimEnd('%'), CultureInfo.InvariantCulture);
+                                visitedNodes.Add(pct);
+                            }
+                        }
+                    };
+                    eng.Auto(tv, rep.FileName("backup.json"), new CalibrationOptions { RunEotf = false, RunWb2 = false, RunWb20 = true, RunCms = false });
+                    Assert(visitedNodes.Count >= 3, "A3 WB20 visited multiple active nodes");
+                    for (int i = 1; i < visitedNodes.Count; i++) {
+                        Assert(visitedNodes[i] >= visitedNodes[i - 1], "A3 WB20 visits nodes in monotonic ascending order (" + visitedNodes[i - 1] + " -> " + visitedNodes[i] + ")");
+                    }
+                    rep.Complete("OK");
+                }
+            }
+
+            // 4. Stage 1 EOTF optimizes luminance tracking cleanly on VirtualTv
+            {
+                var cfg = new Setup { Hdr = false, RelativeSdr = true, Limit = 40, Repeat = 2, DarkRepeat = 2, Meter = "SIM" };
+                var tv = new VirtualTv(cfg);
+                using (var rep = new Report(cfg, "Test A3 Pure Photometric EOTF")) {
+                    var eng = new Engine { C = cfg, Meter = tv, Log = rep.Log, Record = rep.Record };
+                    eng.Auto(tv, rep.FileName("backup.json"), new CalibrationOptions { RunEotf = true, RunWb2 = false, RunWb20 = false, RunCms = false });
+                    Assert(eng.LastPhotometricDecomposition != null &&
+                           eng.LastPhotometricDecomposition.PostPureEotfMeanAbsYPct < eng.LastPhotometricDecomposition.PrePureEotfMeanAbsYPct,
+                        "A3 Stage 1 EOTF reduces pure EOTF MAPE (" +
+                        eng.LastPhotometricDecomposition.PrePureEotfMeanAbsYPct.ToString("F2", CultureInfo.InvariantCulture) + "% -> " +
+                        eng.LastPhotometricDecomposition.PostPureEotfMeanAbsYPct.ToString("F2", CultureInfo.InvariantCulture) + "%)");
+                    rep.Complete("OK");
+                }
+            }
+        }
+
         [STAThread]
         public static int Main(string[] args) {
             Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
@@ -4035,6 +4119,7 @@ namespace D65Cal {
                 BlackReferenceTests();
                 FaseA1Tests();
                 FaseA2Tests();
+                FaseA3Tests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
                     foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {

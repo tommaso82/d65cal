@@ -2354,15 +2354,16 @@ namespace D65Cal {
                         string finalStatus = "Ripristinato";
                         try {
                             engine.Auto(controls, report.FileName("backup.json"), opts);
-                            preRefWhite = cfg.EffectiveWhite;
-                            postRefWhite = cfg.EffectiveWhite;
-                            preRefBlack = cfg.EffectiveBlack;
+                            preRefWhite = engine.PreAnchor != null ? engine.PreAnchor.White : cfg.EffectiveWhite;
+                            postRefWhite = engine.PostAnchor != null ? engine.PostAnchor.White : cfg.EffectiveWhite;
+                            preRefBlack = engine.PreAnchor != null ? engine.PreAnchor.Black : cfg.EffectiveBlack;
                             preBlackFallback = cfg.BlackFallback; preBlackManual = cfg.OverrideSdrBlack || !cfg.RelativeSdr;
-                            postRefBlack = cfg.EffectiveBlack;
+                            postRefBlack = engine.PostAnchor != null ? engine.PostAnchor.Black : cfg.EffectiveBlack;
                             report.PreRefWhite = preRefWhite;
                             report.PostRefWhite = postRefWhite;
                             report.PreRefBlack = preRefBlack;
                             report.PostRefBlack = postRefBlack;
+                            report.DomainVerification = engine.LastDomainVerification;
                             finalStatus = engine.Accepted ? "Completata · accettata" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato");
                             Dispatcher.Invoke(() => {
                                 preSetup = postSetup = activeSessionSetup = cfg.Clone();
