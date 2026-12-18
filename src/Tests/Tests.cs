@@ -838,6 +838,160 @@ namespace D65Cal {
             Throws<InvalidOperationException>(() => tvNoTlsAtAll.ValidateBackupIdentityAndContext(v2Rec, ct));
         }
 
+        static void Fix08RollbackTests() {
+            var ct = CancellationToken.None;
+            var cfg = new Setup { Hdr = false, Multipoint = true };
+
+            // 1) Operation-sized sequential phase budgets scale independently with operation counts
+            int rSmall = SamsungClient.ComputeRestorePhaseTimeoutMs(2, 0, 0);
+            int rFull = SamsungClient.ComputeRestorePhaseTimeoutMs(8, 20, 6);
+            int vSmall = SamsungClient.ComputeVerifyPhaseTimeoutMs(22, 0, 0);
+            int vFull = SamsungClient.ComputeVerifyPhaseTimeoutMs(22, 20, 6);
+            Assert(rSmall >= SamsungClient.MinRestorePhaseTimeoutMs && rFull > rSmall + 100000 &&
+                vSmall >= SamsungClient.MinVerifyPhaseTimeoutMs && vFull > vSmall + 50000,
+                "FIX-08 budget fasi restore e verifica dimensionati sul numero reale di operazioni");
+
+            // 2) Divergent targets vs verified pre-cal backup -> ZERO writes sent, honest report, safe on-disk recovery path works!
+            {
+                var m = new FaultableMockQ90T();
+                var tv = new SamsungClient(m.Handle, "tok", "CERT_R8");
+                tv.SetWriteUnlocked(true);
+                using (var rep = new Report(cfg, "FIX-08 Divergent Targets")) {
+                    var ctrl = new SamsungTvControls(tv, cfg, ct);
+                    var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                    tx.Set(0, 20); // Modify R-Gain 10 -> 20
+                    int[] forgedTargets = (int[])tx.Original.Clone();
+                    forgedTargets[0] = 33; // Diverges from verified backup (10)!
+                    int writesBefore = m.WriteCount;
+                    InvalidOperationException caught = null;
+                    try { ctrl.RestoreState(forgedTargets, rep.Log); }
+                    catch (InvalidOperationException ex) { caught = ex; }
+                    Assert(caught != null && m.WriteCount == writesBefore,
+                        "FIX-08 discordanza targetValues vs backup verificato blocca con 0 scritture inviate");
+                    Assert(caught.Message.Contains(ctrl.AuthoritativeBackupPath) &&
+                        tv.LastRestoreVerification != null && !tv.LastRestoreVerification.Certified &&
+                        tv.LastRestoreVerification.Mismatches.Count > 0 &&
+                        !string.IsNullOrEmpty(tv.LastRestoreVerification.RecoveryGuidance) &&
+                        File.Exists(rep.FileName("restore-verification.json")),
+                        "FIX-08 discordanza pubblica restore-verification.json e fornisce percorso sicuro di recupero su disco");
+                    // Verify the operator's safe recovery path actually restores TV to FullCertified!
+                    int recCount = ctrl.RecoverFromVerifiedBackup(rep.Log);
+                    Assert(recCount >= 1 && Convert.ToInt32(m.Store["R-Gain"]) == 10 &&
+                        tv.LastRestoreVerification != null && tv.LastRestoreVerification.FullCertified,
+                        "FIX-08 RecoverFromVerifiedBackup ripristina il TV dal backup verificato a FullCertified");
+                    rep.Complete("OK");
+                }
+            }
+
+            // 3) Restore budget exhausted mid-write: distinguishes Interrupted vs NotAttempted, preserves CMS toggle cleanup,
+            //    and runs sequential verification phase with its own fresh timer!
+            {
+                var m = new FaultableMockQ90T();
+                var tv = new SamsungClient(m.Handle, "tok", "CERT_R8");
+                tv.SetWriteUnlocked(true);
+                using (var rep = new Report(cfg, "FIX-08 Cancel & Sequential Verify")) {
+                    var ctrl = new SamsungTvControls(tv, cfg, ct);
+                    var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                    tx.Set(0, 20); // R-Gain
+                    tx.Set(1, 5);  // G-Gain
+                    tx.Set(2, 4);  // B-Gain
+                    tx.Set(7, 2);  // brightness
+                    tx.PrepareStage(false, true); // Activates colorSpace=Custom
+                    tx.Set(8, 40); // CMS Red R
+                    tx.Set(11, 55); // CMS Green R
+
+                    ctrl.OverrideRestoreBudgetMs = 80;
+                    ctrl.OverrideVerifyBudgetMs = 20000;
+                    bool stalledOnce = false;
+                    m.OnBeforeCall = (meth, p, isW) => {
+                        if (!stalledOnce && isW && meth == "WB2PointControl" && p.ContainsKey("G-Gain") && Convert.ToInt32(p["G-Gain"]) == 0) {
+                            stalledOnce = true;
+                            Thread.Sleep(130); // Force restoreCts to expire mid-G-Gain restore write (5 -> 0)!
+                        }
+                        return null;
+                    };
+                    IOException cancelEx = null;
+                    try { tx.Restore(tx.Original); }
+                    catch (IOException ex) { cancelEx = ex; }
+                    m.OnBeforeCall = null;
+
+                    var vrep = tv.LastRestoreVerification;
+                    Assert(cancelEx != null && cancelEx.Message.Contains("budget") && !tx.LastRestoreCertified,
+                        "FIX-08 timeout fase restore lancia eccezione esplicita distinta da mismatch e non certifica");
+                    Assert(vrep != null && vrep.Level == RestoreCertificationLevel.NotCertified && !vrep.Certified && vrep.Cancelled,
+                        "FIX-08 report marca Cancelled=true e NotCertified");
+                    Assert(vrep.Interrupted.Contains("G-Gain"),
+                        "FIX-08 G-Gain in corso al timeout classificato in Interrupted (possibile scrittura inviata)");
+                    Assert(vrep.NotAttempted.Contains("B-Gain") && vrep.NotAttempted.Contains("brightness") &&
+                        vrep.NotAttempted.Contains("CMS Red") && vrep.NotAttempted.Contains("CMS Green") &&
+                        !vrep.NotAttempted.Contains("G-Gain"),
+                        "FIX-08 controlli successivi mai avviati classificati in NotAttempted distinti da Interrupted");
+                    Assert(Convert.ToString(m.Store["colorSpace"]) == "Auto",
+                        "FIX-08 pulizia selettore/toggle colorSpace->Auto NON sacrificata allo scadere del budget restore");
+                    Assert(ctrl.LastRestorePhaseEndedUtc.HasValue && ctrl.LastVerifyPhaseStartedUtc.HasValue &&
+                        ctrl.LastVerifyPhaseStartedUtc.Value >= ctrl.LastRestorePhaseEndedUtc.Value &&
+                        vrep.CheckedCount > 0 && vrep.Mismatches.Count > 0,
+                        "FIX-08 verifica finale gira sequenzialmente col proprio budget fresco anche dopo timeout restore");
+                    string verJson = File.ReadAllText(rep.FileName("restore-verification.json"));
+                    Assert(verJson.Contains("\"Cancelled\":true") && verJson.Contains("NotAttempted") && verJson.Contains("Interrupted"),
+                        "FIX-08 restore-verification.json persiste Cancelled, Interrupted e NotAttempted");
+
+                    // Safe recovery from verified on-disk backup finishes clean restoration!
+                    ctrl.RecoverFromVerifiedBackup(rep.Log);
+                    Assert(tv.LastRestoreVerification.FullCertified &&
+                        Convert.ToInt32(m.Store["B-Gain"]) == -2 && m.Cms["Red"][0] == 35 && m.Cms["Green"][0] == 50,
+                        "FIX-08 recupero successivo da backup verificato riporta tutto a FullCertified");
+                    rep.Complete("OK");
+                }
+            }
+
+            // 4) Pre-write mode activation drop (WB20PointMode=Off never switched On on TV) -> RestoreState selector cleanup handles safely!
+            {
+                var m = new FaultableMockQ90T();
+                var tv = new SamsungClient(m.Handle, "tok", "CERT_R8");
+                tv.SetWriteUnlocked(true);
+                using (var rep = new Report(cfg, "FIX-08 Pre-Write WB20 Activation Drop")) {
+                    var ctrl = new SamsungTvControls(tv, cfg, ct);
+                    var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                    m.OnBeforeCall = (meth, p, isW) => {
+                        if (isW && meth == "WB20PointModeControl") throw new SocketException((int)SocketError.ConnectionReset);
+                        return null;
+                    };
+                    Throws<SocketException>(() => tx.PrepareStage(true, false));
+                    m.OnBeforeCall = null;
+                    Assert(Convert.ToString(m.Store["WB20PointMode"]) == "Off", "FIX-08 WB20 rimasto Off dopo drop pre-write");
+                    tx.Restore(tx.Original);
+                    Assert(tx.LastRestoreCertified && tv.LastRestoreVerification.FullCertified &&
+                        !tv.LastRestoreVerification.Cancelled && tv.LastRestoreVerification.NotAttempted.Count == 0 &&
+                        tv.LastRestoreVerification.Interrupted.Count == 0,
+                        "FIX-08 rollback dopo drop pre-write WB20 non fallisce sul selettore inattivo e certifica FullCertified");
+                    rep.Complete("OK");
+                }
+            }
+
+            // 5) Happy path multi-stage restore: RestoredSnapshot.Take(8) == Original.Take(8) and clean report
+            {
+                var m = new FaultableMockQ90T();
+                var tv = new SamsungClient(m.Handle, "tok", "CERT_R8");
+                tv.SetWriteUnlocked(true);
+                using (var rep = new Report(cfg, "FIX-08 Happy Path")) {
+                    var ctrl = new SamsungTvControls(tv, cfg, ct);
+                    var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                    tx.Set(0, 15);
+                    tx.Set(6, 1);
+                    tx.PrepareStage(true, true);
+                    tx.Set(8, 42);
+                    tx.Set(26, 8);
+                    tx.Restore(tx.Original);
+                    Assert(tx.LastRestoreCertified && ctrl.RestoredSnapshot.Take(8).SequenceEqual(tx.Original.Take(8)) &&
+                        !tv.LastRestoreVerification.Cancelled && tv.LastRestoreVerification.NotAttempted.Count == 0 &&
+                        tv.LastRestoreVerification.Interrupted.Count == 0,
+                        "FIX-08 happy path restore integrale con RestoredSnapshot coerente");
+                    rep.Complete("OK");
+                }
+            }
+        }
+
         static void HardwareDriverTests() {
             Near(Argyll.Parse(" Result is XYZ: 1.1 2.2e+1 3.3, Yxy: ...").Y, 22);
             Near(Argyll.Detect("  3 = 'usb: Datacolor Spyder5'"), 3);
@@ -3584,6 +3738,7 @@ namespace D65Cal {
                 Fix05DigestV3Tests();
                 Fix06JournalTests();
                 Fix07IdentityTests();
+                Fix08RollbackTests();
                 HardwareDriverTests();
                 SamsungReadWriteTests();
                 GuardsAndExposureTests();
