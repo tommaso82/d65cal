@@ -2066,6 +2066,36 @@ namespace D65Cal {
             Assert(!Patterns.Gray(cfg, 0).Hot(cfg), "Sfondo non esposto a campo pieno");
         }
 
+        static void AuditConsistencyTests() {
+            Assert(!Engine.Improves(1, 0.1, 0.95, 0.01) && !Engine.Improves(1, 0.01, 0.95, 0.1)
+                && Engine.Improves(1, 0.01, 0.95, 0.01), "Margine simmetrico tra base e prova");
+            var cfg = new Setup { Correction = @"C:\PrivateFolder\file.ccss", CorrectionIdentity = "file.ccss abc" };
+            var p = Patterns.Gray(cfg, 30);
+            var r = new Reading(cfg, p, new[] { new V(double.NaN, 1, 0) }, "Iniziale");
+            string csvPath, rawPath;
+            using (var rep = new Report(cfg, "Coerenza CSV")) {
+                rep.Record("Prima", r);
+                cfg.MeasuredWhite = 121; cfg.BlackFallback = true;
+                rep.Complete("OK");
+                string json = File.ReadAllText(rep.FileName("condizioni.json"));
+                Assert(!json.Contains("PrivateFolder") && json.Contains("file.ccss abc") && json.Contains("121")
+                    && cfg.Correction.Contains("PrivateFolder"), "Percorso CCSS preservato, identità e riferimento aggiornati nel report");
+                csvPath = rep.FileName("risultati.csv");
+                rawPath = rep.FileName("campioni.csv");
+            }
+            Assert(!File.ReadAllText(csvPath).Contains("NaN")
+                && File.ReadAllText(rawPath).Contains("NaN") && r.Phase == "Iniziale",
+                "NaN solo nel grezzo e fase di origine preservata");
+            var m = new FaultableMockQ90T();
+            var tv = new SamsungClient(m.Handle, "mock_secret");
+            tv.SetWriteUnlocked(true);
+            var ctrl = new SamsungTvControls(tv, cfg, CancellationToken.None);
+            var engine = new Engine { C = cfg, Meter = new VirtualTv(cfg) };
+            int n = m.WriteCount;
+            Throws<InvalidOperationException>(() => engine.Auto(ctrl, "", new CalibrationOptions()));
+            Assert(n == m.WriteCount, "Nessuna scrittura reale in SIM");
+        }
+
         static void RealTvSafetyHardeningTests() {
             const string tok = "q90t_safety_token";
 
@@ -2871,6 +2901,7 @@ namespace D65Cal {
             AuditRpcTests();
             AuditBackupTests();
             AuditWatchdogTests();
+            AuditConsistencyTests();
             Q90RegressionTests();
                 BlackReferenceTests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");

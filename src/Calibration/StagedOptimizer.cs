@@ -554,6 +554,10 @@ namespace D65Cal {
 
         // Fast 1D stepped/bisection search on ONLY the local anchor patches relevant to control `idx`.
         // Respects per-stage trial cap (`stageLimit`) so no single stage can starve subsequent stages.
+        internal static bool Improves(double baseline, double baseNoise, double trial, double trialNoise) {
+            return trial + Math.Max(baseNoise, trialNoise) < baseline;
+        }
+
         double OptimizeControl(
             Transaction tx, IControls tv, int[] state, int idx,
             List<Patch> anchors, int initialStep, int preferredSign,
@@ -573,6 +577,7 @@ namespace D65Cal {
                 double baseFloor = floor, bestFloor = floor;
                 int bestVal = start;
                 double bestTrialScore = baseline;
+                int applied = start;
                 int[] signs = preferredSign < 0 ? new[] { -1, 1 } : new[] { 1, -1 };
 
                 foreach (int sign in signs) {
@@ -580,24 +585,23 @@ namespace D65Cal {
                     int trial = (int)Science.Clamp(start + sign * step, minB, maxB);
                     if (trial == start) continue;
                     tx.Set(idx, trial);
+                    applied = trial;
                     double sc = Score(anchors, "Prova " + (++Trials));
-                    double margin = Math.Max(baseFloor, floor);
-                    if (sc + margin < baseline && sc < bestTrialScore) {
+                    if (Improves(baseline, baseFloor, sc, floor) && sc < bestTrialScore) {
                         bestTrialScore = sc;
                         bestFloor = floor;
                         bestVal = trial;
                     }
+                    // Restore before testing another direction, but do not bounce a clear winner.
+                    if (bestVal == trial && bestTrialScore < baseline * 0.92) break;
                     tx.Set(idx, start);
-                    // If the physics-hinted direction improved clearly, skip probing the opposite sign!
-                    if (bestVal != start && bestTrialScore < baseline * 0.92) {
-                        break;
-                    }
+                    applied = start;
                 }
 
                 floor = bestFloor; // A rejected probe must not set the noise of the retained score.
                 int move = Math.Sign(bestVal - start);
                 if (move != 0) {
-                    tx.Set(idx, bestVal);
+                    if (applied != bestVal) tx.Set(idx, bestVal);
                     state[idx] = bestVal;
                     best = bestTrialScore;
                     preferredSign = move;
@@ -638,7 +642,7 @@ namespace D65Cal {
         void AutoCore(IControls tv, string file, CalibrationOptions opts) {
             if (C.Repeat < 2) throw new InvalidOperationException("La calibrazione automatica richiede almeno 2 repliche per stimare il rumore.");
             if (tv == null) throw new ArgumentNullException("tv");
-            if (C.Hardware && !tv.IsRealHardware) throw new InvalidOperationException("Controllore non corrispondente all'hardware.");
+            if (C.Hardware != tv.IsRealHardware || (tv.IsRealHardware && (C.PatternOnly || Meter == null || Meter is VirtualTv))) throw new InvalidOperationException("Controllore non corrispondente all'hardware.");
 
             Trials = 0;
             PatchReads = 0;
@@ -780,7 +784,7 @@ namespace D65Cal {
                 After = Score(independent, "Candidata");
                 Stop.ThrowIfCancellationRequested();
 
-                bool keep = !opts.DryRun && After + Math.Max(preFloor, floor) < Before;
+                bool keep = !opts.DryRun && Improves(Before, preFloor, After, floor);
                 if (!keep) tx.Restore(tx.Original);
                 if (Log != null) {
                     Log(string.Format(CultureInfo.InvariantCulture,
@@ -792,7 +796,7 @@ namespace D65Cal {
 
                 double finalScore = Score(independent, "Finale");
                 Stop.ThrowIfCancellationRequested();
-                if (keep && finalScore + Math.Max(preFloor, floor) >= Before) {
+                if (keep && !Improves(Before, preFloor, finalScore, floor)) {
                     tx.Restore(tx.Original);
                     keep = false;
                     if (Log != null) Log("Conferma finale insufficiente · ripristino eseguito");

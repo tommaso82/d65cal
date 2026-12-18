@@ -292,9 +292,13 @@ namespace D65Cal {
             var bMan = new Button { Content = "Misura" };
             bMan.Click += (s, e) => {
                 int r, gv, b;
-                if (int.TryParse(TbManR.Text, out r) && int.TryParse(TbManG.Text, out gv) && int.TryParse(TbManB.Text, out b)) {
-                    if (OnManualRgb != null) OnManualRgb(new V(r, gv, b));
+                int max = cfg.Hdr ? 1023 : 255;
+                if (!int.TryParse(TbManR.Text, out r) || !int.TryParse(TbManG.Text, out gv) || !int.TryParse(TbManB.Text, out b)
+                    || r < 0 || gv < 0 || b < 0 || r > max || gv > max || b > max) {
+                    MessageBox.Show("Servono tre codici interi tra 0 e " + max + ".", "RGB");
+                    return;
                 }
+                if (OnManualRgb != null) OnManualRgb(new V(r, gv, b));
             };
             mRow.Children.Add(TbManR); mRow.Children.Add(TbManG); mRow.Children.Add(TbManB); mRow.Children.Add(bMan);
             sp.Children.Add(mRow);
@@ -366,7 +370,11 @@ namespace D65Cal {
             if (!panels[3].IsEnabled) return;
             SpDdcBody.Children.Clear();
             var tv = GetTvClient != null ? GetTvClient() : null;
-            bool real = tv != null && tv.IsPaired && tv.WriteUnlocked && cfg.Hardware;
+            bool real = tv != null && tv.IsPaired && tv.WriteUnlocked && cfg.Hardware && !cfg.PatternOnly;
+            if (cfg.Hardware && (!real || tv.LastSnapshot == null || tv.LastSnapshot.SignalMode != (cfg.Hdr ? "HDR10" : "SDR"))) {
+                TxtDdcMode.Text = "DDC bloccato · verificare sonda, sblocco e segnale TV.";
+                return;
+            }
             TxtDdcMode.Text = real ? "DDC Attivo: Samsung Q90T (" + tv.Ip + ")" : "DDC Attivo: Simulatore VirtualTv";
             var simVals = GetSimValues != null ? GetSimValues() : new int[26];
             var tvVals = (tv != null && tv.LastSnapshot != null) ? tv.LastSnapshot.Values : new Dictionary<string, string>();

@@ -152,12 +152,20 @@ namespace D65Cal {
             Manual = V.Grey(128);
         }
         public string SignalIdentity = "";
+        public string CorrectionIdentity = "";
+
+        internal Setup ReportCopy() {
+            var copy = Clone();
+            if (!string.IsNullOrEmpty(Correction))
+                copy.Correction = string.IsNullOrEmpty(CorrectionIdentity) ? System.IO.Path.GetFileName(Correction) : CorrectionIdentity;
+            return copy;
+        }
 
         // Anchor values are deliberately separate. They may change while measuring the white.
         public string AcquisitionKey() {
             var inv = System.Globalization.CultureInfo.InvariantCulture;
             object[] fields = { Hdr, Limited, Limited && LimitedPassthrough, Hardware, PatternOnly, Panel,
-                Input, Mode, MeterPort, Meter, Correction, SignalIdentity, PersistentMeter, Strategy,
+                Input, Mode, MeterPort, Meter, Correction, CorrectionIdentity, SignalIdentity, PersistentMeter, Strategy,
                 Repeat, DarkRepeat, DarkThreshold, Delay, PatchTimeoutSec, RetryOnInstability, Floor, Ceiling,
                 Area, Background, Constant, Constant ? Apl : 0, CmsStimulus75,
                 Hdr ? Master : 0, Hdr ? CLL : 0, Hdr ? Fall : 0,
@@ -184,7 +192,7 @@ namespace D65Cal {
         }
 
         public bool HasSdrAnchor {
-            get { return !Hdr && RelativeSdr && !double.IsNaN(MeasuredWhite) && MeasuredWhite > 1.0; }
+            get { return !Hdr && RelativeSdr && !double.IsNaN(MeasuredWhite) && !double.IsInfinity(MeasuredWhite) && MeasuredWhite > 1.0; }
         }
 
         public double EffectiveWhite {
@@ -392,7 +400,7 @@ namespace D65Cal {
         public bool RollOff;
         public bool GamutClipped;
         public ReadingQuality Quality;
-        public readonly string Conditions, Reference;
+        public readonly string Conditions, Reference, BlackSource;
         public string Flag;
         public string Advice;
         public V[] Raw;
@@ -430,6 +438,7 @@ namespace D65Cal {
         public Reading(Setup c, Patch p, V[] raw, string phase = "") {
             P = p;
             Conditions = c.AcquisitionKey();
+            BlackSource = c.BlackReferenceLabel;
             Reference = c.Hdr ? "PQ" : c.EffectiveWhite.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
                 + "|" + c.EffectiveBlack.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
                 + "|" + c.BlackReferenceLabel + "|" + c.HasSdrAnchor;
@@ -556,7 +565,7 @@ namespace D65Cal {
 
         string BuildAdvice(Setup c, Patch p) {
             if (Flag != "") return "Ripetere e verificare sonda/intervallo";
-            if (RollOff) return "Regione tone mapping (>" + c.HdrLinearPeak.ToString("0", System.Globalization.CultureInfo.InvariantCulture) + " nit) · solo analisi roll-off";
+            if (RollOff) return (AboveMaxCLL ? "Stimolo oltre MaxCLL · " : "") + "Regione tone mapping (>" + c.HdrLinearPeak.ToString("0", System.Globalization.CultureInfo.InvariantCulture) + " nit) · solo analisi roll-off";
             if (Quality == ReadingQuality.DarkChromaUncertain) return "Y stabile · cromaticità incerta vicino al nero (solo fotometria)";
             if (Delta <= Math.Max(c.Hdr ? 1.0 : 0.5, 2.0 * Noise)) return Quality == ReadingQuality.SingleValid ? "Ottimo · entro soglia (1x)" : "Ottimo · entro soglia";
             if (!p.Grey) {

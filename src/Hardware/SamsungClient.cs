@@ -749,7 +749,8 @@ namespace D65Cal {
             if (axis == null) {
                 if (key == null || key.StartsWith("colorSpace") || key.StartsWith("WB20"))
                     throw new InvalidOperationException("Controllo DDC non ammesso.");
-                WriteVerified(key, value, context, token, null, expected);
+                try { WriteVerified(key, value, context, token, null, expected); }
+                catch { snap.Values.Remove(key); throw; }
                 return;
             }
             if (!SamsungProtocol.FindSpec("colorSpace.Color").AllowedValues.Contains(axis))
@@ -881,7 +882,7 @@ namespace D65Cal {
             try {
                 // Record write-intent BEFORE sending the RPC so a network drop after TV applies probe STILL triggers rollback!
                 probeAttempted = true;
-                WriteVerified("backlight", probe, ctx, cancel);
+                WriteVerified("backlight", probe, ctx, cancel, null, orig);
                 probeConfirmed = true;
             } catch (Exception ex) {
                 probeError = ex;
@@ -935,6 +936,7 @@ namespace D65Cal {
 
         SamsungSnapshot CaptureStructuredCore(bool includeExtra, CancellationToken cancel, Action<string> progress) {
             if (!IsPaired) throw new InvalidOperationException("Prima associare il TV.");
+            LastSnapshot = null;
             var snap = new SamsungSnapshot();
             var sb = new StringBuilder();
             sb.AppendLine("Samsung IP Remote · acquisizione strutturata");

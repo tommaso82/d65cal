@@ -220,6 +220,7 @@ namespace D65Cal {
             MeterDevice chosen = null;
             if (c.MeterPort > 0) {
                 chosen = devices.FirstOrDefault(d => d.Port == c.MeterPort);
+                if (chosen == null) throw new IOException("Sonda selezionata assente. Ripetere la ricerca.");
             }
             if (chosen == null) {
                 if (devices.Count == 1) chosen = devices[0];
@@ -241,7 +242,7 @@ namespace D65Cal {
                     : Local.PathOf(c.Correction.EndsWith(".ccss", StringComparison.OrdinalIgnoreCase) ? c.Correction : "Q90T.ccss");
                 if (!File.Exists(file)) throw new IOException("File correzione spettrale assente: " + Path.GetFileName(file));
                 Spectrum.ValidateAnyCcss(File.ReadAllText(file));
-                c.Correction = Path.GetFileName(file) + " · " + Local.Hash(File.ReadAllBytes(file)).Substring(0, 12);
+                c.CorrectionIdentity = Path.GetFileName(file) + " · " + Local.Hash(File.ReadAllBytes(file)).Substring(0, 12);
                 ccssArg = " -X \"" + file + "\"";
             }
             baseArgs = "-e -c " + chosen.Port + ccssArg;
@@ -257,6 +258,7 @@ namespace D65Cal {
                     StopPersistent();
                     persistent = false;
                     fallbackUsed = true;
+                    c.PersistentMeter = false;
                 }
             }
         }

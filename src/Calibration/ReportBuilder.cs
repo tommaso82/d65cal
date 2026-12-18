@@ -42,7 +42,7 @@ namespace D65Cal {
                 + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture) + "-"
                 + Guid.NewGuid().ToString("N").Substring(0, 5);
             folder = Local.Folder(Archive + "\\" + Name);
-            Local.Verified(FileName("condizioni.json"), new JavaScriptSerializer().Serialize(c));
+            Local.Verified(FileName("condizioni.json"), new JavaScriptSerializer().Serialize(c.ReportCopy()));
             log = Writer("registro.txt");
             table = Writer("risultati.csv");
             raw = Writer("campioni.csv");
@@ -69,16 +69,22 @@ namespace D65Cal {
                     : Convert.ToString(f, CultureInfo.InvariantCulture)));
         }
 
+        static string ResultCsv(params object[] fields) {
+            for (int i = 0; i < fields.Length; i++)
+                if (fields[i] is double && (double.IsNaN((double)fields[i]) || double.IsInfinity((double)fields[i])))
+                    fields[i] = null;
+            return Csv(fields);
+        }
+
         public void Record(string phase, Reading r) {
             Patch p = r.P;
             id++;
-            r.Id = id;
-            r.Phase = phase;
+            if (r.Id == 0) r.Id = id;
             for (int i = 0; i < r.Raw.Length; i++) {
                 var v = r.Raw[i];
                 raw.WriteLine(Csv(id, i + 1, v.X, v.Y, v.Z));
             }
-            table.WriteLine(Csv(
+            table.WriteLine(ResultCsv(
                 id, phase, p.Name, p.Codes.X, p.Codes.Y, p.Codes.Z, p.Area, p.Back,
                 c.Hdr ? p.Master : 0, c.Hdr ? p.CLL : 0, c.Hdr ? p.Fall : 0,
                 p.Target.X, p.Target.Y, p.Target.Z, r.XYZ.X, r.XYZ.Y, r.XYZ.Z, r.xyY.X, r.xyY.Y,
@@ -87,7 +93,7 @@ namespace D65Cal {
                 r.Balance.X, r.Balance.Y, r.Balance.Z,
                 r.RadialError, r.Flag, r.Advice,
                 r.Quality.ToString(), r.IsPhotometricValid ? 1 : 0, r.IsChromaticValid ? 1 : 0,
-                c.Hdr ? "PQ" : (c.IsBt1886 ? "BT.1886" : c.EffectiveGamma.ToString("F2", CultureInfo.InvariantCulture)), r.AboveMaxCLL, c.BlackReferenceLabel));
+                c.Hdr ? "PQ" : (c.IsBt1886 ? "BT.1886" : c.EffectiveGamma.ToString("F2", CultureInfo.InvariantCulture)), r.AboveMaxCLL, r.BlackSource));
 
             if (phase.StartsWith("Prova") || phase == "Base" || phase == "Conferma") return;
             if (!series.ContainsKey(phase)) series[phase] = new List<Reading>();
@@ -109,7 +115,7 @@ namespace D65Cal {
         }
 
         public void Complete(string status) {
-            Local.VerifiedOverwrite(FileName("condizioni.json"), new JavaScriptSerializer().Serialize(c));
+            Local.VerifiedOverwrite(FileName("condizioni.json"), new JavaScriptSerializer().Serialize(c.ReportCopy()));
             if (!string.IsNullOrWhiteSpace(LutSessionSummary)) Log(LutSessionSummary);
             Log(status);
             if (SignalCheck != null || !string.IsNullOrWhiteSpace(LutSessionSummary)) {
@@ -147,11 +153,11 @@ namespace D65Cal {
                 modeSummary,
                 c.Limited ? (c.LimitedPassthrough ? "Limited (passthrough)" : "Limited (Studio)") : "Full",
                 Html(c.StrategyLabel),
-                c.Repeat, c.DarkRepeat, c.DarkThreshold, c.Delay, c.PatchTimeoutSec, c.Floor, c.Ceiling, string.IsNullOrEmpty(c.Correction) ? "assente" : Html(c.Correction));
+                c.Repeat, c.DarkRepeat, c.DarkThreshold, c.Delay, c.PatchTimeoutSec, c.Floor, c.Ceiling, string.IsNullOrEmpty(c.Correction) ? "assente" : Html(c.ReportCopy().Correction));
             if (!c.Hdr && c.RelativeSdr) {
                 b.Append("<p>Riferimento nero SDR · " + Html(c.BlackReferenceLabel) + "</p>");
             }
-            if (c.MeasuredBlack < c.Floor || series.Values.Any(group => group.Any(r => r.Quality == ReadingQuality.BelowMeterFloor))) {
+            if ((!c.Hdr && c.RelativeSdr && (c.BlackBelowFloor || c.MeasuredBlack < c.Floor)) || series.Values.Any(group => group.Any(r => r.Quality == ReadingQuality.BelowMeterFloor))) {
                 b.Append("<p>Misure sotto soglia · Y grezza conservata, esclusa da ΔE, gamma e punteggio AutoCal. Contrasto indicativo, dipendente dal pattern e dal local dimming (FALD).</p>");
             }
             if (!string.IsNullOrWhiteSpace(LutSessionSummary)) {
@@ -189,7 +195,7 @@ namespace D65Cal {
                     b.Append("<div class='kpis'>");
                     b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Medio Prima ({0} comuni)</div><div class='val'>{1:F2}</div></div>", cmp.CommonValidCount, cmp.PreAvg);
                     b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Medio Dopo ({0} comuni)</div><div class='val {2}'>{1:F2}</div></div>", cmp.CommonValidCount, cmp.PostAvg, cmp.PostAvg <= (c.Hdr ? 2.0 : 1.5) ? "good" : cmp.PostAvg <= (c.Hdr ? 4.0 : 3.0) ? "warn" : "bad");
-                    if (cmp.Comparable && !double.IsNaN(cmp.ImprovementPct))
+                    if (cmp.Comparable && !status.StartsWith("Errore") && !status.StartsWith("Interrotta") && !double.IsNaN(cmp.ImprovementPct))
                         b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Riduzione Errore</div><div class='val {1}'>{0:+0.0;-0.0}%</div></div>", cmp.ImprovementPct, cmp.ImprovementPct > 0 ? "good" : "warn");
                     else b.Append("<p class='warn'>Solo descrittivo · serie, condizioni, validità o riferimenti differenti, oppure errore iniziale nullo.</p>");
                     b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>ΔE Massimo (comuni)</div><div class='val'>{0:F2} → {1:F2}</div></div>", cmp.PreMax, cmp.PostMax);

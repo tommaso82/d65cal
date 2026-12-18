@@ -104,17 +104,19 @@ namespace D65Cal {
         double preRefBlack = double.NaN;
         bool preBlackFallback, preBlackManual, preBelow;
         string preConditions, setupConditions;
+        Setup preSetup, postSetup;
         bool lastHdr, lastMultipoint;
 
         void ClearPair() {
             preConditions = null;
+            preSetup = postSetup = null;
             preRefWhite = postRefWhite = preRefBlack = postRefBlack = double.NaN;
             preReadings.Clear(); postReadings.Clear();
         }
 
         void CheckConditions() {
             string key = setup.AcquisitionKey();
-            if (setupConditions == key && lastMultipoint == setup.Multipoint) return;
+            if (drawer == null || setupConditions == key && lastMultipoint == setup.Multipoint) return;
             setupConditions = key;
             if (lastHdr != setup.Hdr || lastMultipoint != setup.Multipoint) {
                 lastHdr = setup.Hdr; lastMultipoint = setup.Multipoint;
@@ -869,8 +871,8 @@ namespace D65Cal {
             }
             var right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             chkCmsStim75 = new CheckBox { Content = "Stimolo 75% (CMS)", IsChecked = true, Margin = new Thickness(0, 0, 10, 0), ToolTip = "Sweep 25/50/75/100% saturazione al 75% di stimolo (codice 191 Full / 180 Limited) per evitare clipping su QLED/LCD." };
-            chkCmsStim75.Checked += (s, e) => { setup.CmsStimulus75 = true; };
-            chkCmsStim75.Unchecked += (s, e) => { setup.CmsStimulus75 = false; };
+            chkCmsStim75.Checked += (s, e) => { setup.CmsStimulus75 = true; CheckConditions(); RefreshAllCharts(); };
+            chkCmsStim75.Unchecked += (s, e) => { setup.CmsStimulus75 = false; CheckConditions(); RefreshAllCharts(); };
             chkCmsUv = new CheckBox { Content = "CIE 1976 u'v'", Margin = new Thickness(0, 0, 10, 0) };
             chkCmsZoom = new CheckBox { Content = "Zoom D65", Margin = new Thickness(0, 0, 10, 0) };
             RoutedEventHandler chg = (s, e) => RefreshAllCharts();
@@ -1439,6 +1441,10 @@ namespace D65Cal {
 
         async void DispatchDdc(Action<CancellationToken> command, string description) {
             if (running != null && (!continuousActive || running.IsCancellationRequested)) return;
+            // Keep the explicit Pre reference, invalidate the reusable live anchor even on lost ACK.
+            setup.ClearSdrAnchor();
+            drawer.UpdateAnchorLabel();
+            if (!continuousActive) RebuildActivePatch();
             if (continuousActive) {
                 if (ddc.TryQueue(ct => { command(ct); AddLog("DDC · " + description); })) {
                     drawer.SetSessionLocked(true);
@@ -1686,7 +1692,9 @@ namespace D65Cal {
             try {
                 int count = await Task.Run(() => tvClient.RestoreBackup(path, ct, AddLog, m => Dispatcher.BeginInvoke(new Action(() => txtQ90Progress.Text = m))));
                 var cert = tvClient.LastRestoreVerification;
-                var snap = await Task.Run(() => tvClient.CaptureFullWithGrids(true, ct, null));
+                // Verification has already traversed the grids. Refresh only read-only controls.
+                var snap = await Task.Run(() => tvClient.CaptureStructured(true, ct, null));
+                setup.ClearSdrAnchor(); ClearPair(); RebuildActivePatch(); drawer.UpdateAnchorLabel();
                 ApplyTvSnapshot(snap);
                 bool isFull = cert != null && cert.FullCertified;
                 string certMsg = cert != null ? ("\n" + cert.Summary) : "";
@@ -1717,6 +1725,9 @@ namespace D65Cal {
         void ApplyTvSnapshot(SamsungSnapshot snap) {
             if (!string.IsNullOrEmpty(snap.InputSource)) setup.Input = snap.InputSource;
             if (!string.IsNullOrEmpty(snap.PictureMode)) setup.Mode = snap.PictureMode;
+            CheckConditions();
+            drawer.TbInput.Text = setup.Input;
+            drawer.TbMode.Text = setup.Mode;
             string hdr = string.Format("✓ {0} ({1}) · {2} · {3} · {4} · {5} param. (non legg.: {6}) · WB20: {7}/20 · CMS: {8}/6",
                 !string.IsNullOrEmpty(snap.Device != null ? snap.Device.DeviceModel : "") ? snap.Device.DeviceModel : "Q90T",
                 tvClient.Ip, snap.SignalMode ?? "?", snap.InputSource ?? "?", snap.PictureMode ?? "?",
@@ -1814,6 +1825,7 @@ namespace D65Cal {
                 return;
             }
             bool anchorSuccess = false;
+            if (setup.PatternOnly) { MessageBox.Show(this, "Selezionare una sonda per misurare W/B."); return; }
             if (!setup.RelativeSdr) { MessageBox.Show(this, "Attiva Relative Y per misurare il riferimento SDR."); return; }
             var cfg = setup.Clone();
             if (!ConfirmHardware(cfg)) return;
@@ -2049,7 +2061,7 @@ namespace D65Cal {
                         if (cfg.Hardware && surface != null && cur != last) {
                             Dispatcher.Invoke(() => surface.PaintPatch(cur));
                             last = cur;
-                            if (ct.WaitHandle.WaitOne(Math.Min(cfg.Delay, 800))) break;
+                            if (ct.WaitHandle.WaitOne(cfg.Delay)) break;
                         }
                         if (meter == null) { if (ct.WaitHandle.WaitOne(250)) break; continue; }
                         VerifyLutOrThrow(lutGuard, "prima di Continua (" + cur.Name + ")");
@@ -2070,6 +2082,7 @@ namespace D65Cal {
                 if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
                 CloseSurface();
                 continuousActive = false;
+                RebuildActivePatch();
                 ddc.Clear();
                 btnReadCont.Content = "⟳ Continua";
                 btnReadCont.Style = (Style)Resources["BaseButton"];
@@ -2082,8 +2095,11 @@ namespace D65Cal {
             if (running != null) return;
             var cfg = setup.Clone();
             if (!ConfirmHardware(cfg)) return;
-            var preSeq = Patterns.Series(cfg, kind);
-            if (cfg.Hdr) foreach (var p in preSeq) Metadata.Make(p.Master, p.CLL, cfg.Fall);
+            List<Patch> preSeq;
+            try {
+                preSeq = Patterns.Series(cfg, kind);
+                if (cfg.Hdr) foreach (var p in preSeq) Metadata.Make(p.Master, p.CLL, p.Fall);
+            } catch (ArgumentException ex) { MessageBox.Show(this, ex.Message, "Serie"); return; }
 
             running = new CancellationTokenSource();
             var ct = running.Token;
@@ -2091,6 +2107,7 @@ namespace D65Cal {
             if (phase == "Prima") {
                 ClearPair();
             } else if (phase == "Dopo") {
+                postSetup = null;
                 postRefWhite = postRefBlack = double.NaN;
                 postReadings.Clear();
             }
@@ -2172,7 +2189,10 @@ namespace D65Cal {
                                 if (cfg.Hardware && p.Hot(cfg)) engine.CoolDown();
                             }
                             ct.ThrowIfCancellationRequested();
-                            if (phase == "Prima" && !cfg.PatternOnly) preConditions = conditions;
+                            if (phase == "Prima" && !cfg.PatternOnly) {
+                                preConditions = conditions;
+                                preSetup = cfg.Clone();
+                            } else if (phase == "Dopo" && !cfg.PatternOnly) postSetup = cfg.Clone();
                         } catch (Exception ex) {
                             finalStatus = ct.IsCancellationRequested && !ex.Message.Contains("NON certificato") ? "Interrotta" : "Errore · " + ex.GetBaseException().Message;
                             throw;
@@ -2193,8 +2213,8 @@ namespace D65Cal {
                 seriesCompleted = true;
                 AddLog("Serie completata: " + phase + " (" + totalPatches + " patch) → " + lastReportPath);
             } catch (Exception ex) {
-                if (phase == "Prima") ClearPair();
-                if (phase == "Dopo") { postReadings.Clear(); postRefWhite = postRefBlack = double.NaN; }
+                if (phase == "Prima") { ClearPair(); setup.ClearSdrAnchor(); drawer.UpdateAnchorLabel(); RebuildActivePatch(); }
+                if (phase == "Dopo") { postSetup = null; postReadings.Clear(); postRefWhite = postRefBlack = double.NaN; }
                 CloseSurface();
                 if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Misura");
             } finally {
@@ -2210,7 +2230,13 @@ namespace D65Cal {
             if (running != null) return;
             var cfg = setup.Clone();
             bool realTv = chkAutoRealTv.IsChecked == true;
-            if (!realTv) cfg.Hardware = false;
+            if (realTv && (!cfg.Hardware || cfg.PatternOnly || tvClient == null || !tvClient.WriteUnlocked)) {
+                MessageBox.Show(this, "Per AutoCal reale servono sonda, segnale e TV sbloccato.", "Calibrazione");
+                return;
+            }
+            if (!realTv) { cfg.Hardware = cfg.PatternOnly = false; cfg.Correction = ""; }
+            cfg.Strategy = AcquisitionStrategy.StrictLab;
+            cfg.RetryOnInstability = true;
             var opts = new CalibrationOptions {
                 RunEotf = chkStageEotf.IsChecked == true,
                 RunWb2 = chkStageWb2.IsChecked == true,
@@ -2285,8 +2311,11 @@ namespace D65Cal {
                             report.PostRefBlack = postRefBlack;
                             finalStatus = engine.Accepted ? "Completata · accettata" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato");
                             Dispatcher.Invoke(() => {
-                                setup.CopySdrAnchor(cfg);
-                                RebuildActivePatch();
+                                preSetup = postSetup = cfg.Clone();
+                                if (cfg.Hardware == setup.Hardware && !setup.PatternOnly) {
+                                    setup.CopySdrAnchor(cfg);
+                                    RebuildActivePatch();
+                                }
                                 drawer.UpdateAnchorLabel();
                                 txtAutoStage.Text = engine.Accepted ? "Calibrazione completata e accettata" : (dryRun ? "Dry-run completato · ripristinato" : "Ripristinato · miglioramento insufficiente");
                                 txtAutoStats.Text = string.Format(CultureInfo.InvariantCulture, "RMS {0:F4} → {1:F4} · {2} prove ({3} patch)", engine.Before, engine.After, engine.Trials, engine.PatchReads);
@@ -2376,7 +2405,7 @@ namespace D65Cal {
                 MessageBox.Show(this, "Eseguire almeno una misura Pre-Cal o Post-Cal prima di esportare il report.", "Report");
                 return;
             }
-            using (var rep = new Report(setup.Clone(), "Report Comparativo Pre / Post")) {
+            using (var rep = new Report((postSetup ?? preSetup ?? setup).Clone(), "Report Comparativo Pre / Post")) {
                 rep.SignalCheck = lastSignalAudit;
                 rep.LutSessionSummary = !string.IsNullOrWhiteSpace(lastLutSessionSummary)
                     ? lastLutSessionSummary
