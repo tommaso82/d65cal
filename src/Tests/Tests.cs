@@ -469,6 +469,184 @@ namespace D65Cal {
                 "FIX-04 rimozione correzione azzera CorrectionIdentity");
         }
 
+        static void Fix05DigestV3Tests() {
+            // 1) Known Appendix B collision in V2 MUST NOT collide in V3
+            Func<Dictionary<string, string>, TvBackupRecord> makeRec = vals => new TvBackupRecord {
+                SchemaVersion = 3,
+                DeviceId = "X", DeviceIdSource = "Tls",
+                DeviceModel = "QE65Q90T", DeviceModelSource = "Tls",
+                FirmwareVersion = "1", FirmwareSource = "Tls",
+                CertFingerprint = "aa", SignalMode = "HDR10",
+                InputSource = "HDMI1", PictureMode = "Movie", GammaMode = "ST.2084",
+                Context = "HDMI1|Movie|ST.2084", BackupStage = "complete", JournalState = "backup-complete",
+                IsComplete = true,
+                Values = vals,
+                Wb20Grid = new Dictionary<string, int[]>(StringComparer.Ordinal),
+                CmsGrid = new Dictionary<string, int[]>(StringComparer.Ordinal),
+                Unreadable = new Dictionary<string, string>(StringComparer.Ordinal),
+                NonRestorable = new Dictionary<string, string>(StringComparer.Ordinal)
+            };
+            var recA = makeRec(new Dictionary<string, string>(StringComparer.Ordinal) {
+                { "backlight", "20" }, { "brightness", "0;V.contrast=45" }
+            });
+            var recB = makeRec(new Dictionary<string, string>(StringComparer.Ordinal) {
+                { "backlight", "20" }, { "brightness", "0" }, { "contrast", "45" }
+            });
+            // Confirm legacy V2 really collides on A vs B (repro)
+            recA.SchemaVersion = 2; recB.SchemaVersion = 2;
+            Assert(TvBackupRecord.ComputeDigestV2(recA) == TvBackupRecord.ComputeDigestV2(recB),
+                "FIX-05 repro collisione V2 Appendice B");
+            // Confirm V3 separates A vs B cleanly
+            recA.SchemaVersion = 3; recB.SchemaVersion = 3;
+            Assert(!TvBackupRecord.CanonicalPayloadV3(recA).SequenceEqual(TvBackupRecord.CanonicalPayloadV3(recB)) &&
+                TvBackupRecord.ComputeDigestV3(recA) != TvBackupRecord.ComputeDigestV3(recB),
+                "FIX-05 Digest V3 elimina collisione Appendice B");
+
+            // 2) Structural injectivity: null vs empty string, null map vs empty map, null array vs empty array, boundary shifts
+            var baseRec = makeRec(new Dictionary<string, string>(StringComparer.Ordinal) { { "k", "" } });
+            var nullValRec = makeRec(new Dictionary<string, string>(StringComparer.Ordinal) { { "k", null } });
+            Assert(TvBackupRecord.ComputeDigestV3(baseRec) != TvBackupRecord.ComputeDigestV3(nullValRec),
+                "FIX-05 V3 distingue valore stringa vuota vs null");
+
+            var metaEmpty = makeRec(new Dictionary<string, string>(StringComparer.Ordinal));
+            metaEmpty.DeviceId = "";
+            var metaNull = makeRec(new Dictionary<string, string>(StringComparer.Ordinal));
+            metaNull.DeviceId = null;
+            Assert(TvBackupRecord.ComputeDigestV3(metaEmpty) != TvBackupRecord.ComputeDigestV3(metaNull),
+                "FIX-05 V3 distingue metadato stringa vuota vs null");
+
+            var emptyMapRec = makeRec(new Dictionary<string, string>(StringComparer.Ordinal));
+            var nullMapRec = makeRec(new Dictionary<string, string>(StringComparer.Ordinal));
+            nullMapRec.Wb20Grid = null;
+            Assert(TvBackupRecord.ComputeDigestV3(emptyMapRec) != TvBackupRecord.ComputeDigestV3(nullMapRec),
+                "FIX-05 V3 distingue dizionario vuoto vs null");
+
+            var nullArrRec = makeRec(new Dictionary<string, string>(StringComparer.Ordinal));
+            nullArrRec.Wb20Grid["5%"] = null;
+            var emptyArrRec = makeRec(new Dictionary<string, string>(StringComparer.Ordinal));
+            emptyArrRec.Wb20Grid["5%"] = new int[0];
+            var zeroArrRec = makeRec(new Dictionary<string, string>(StringComparer.Ordinal));
+            zeroArrRec.Wb20Grid["5%"] = new[] { 0 };
+            string dNullArr = TvBackupRecord.ComputeDigestV3(nullArrRec);
+            string dEmptyArr = TvBackupRecord.ComputeDigestV3(emptyArrRec);
+            string dZeroArr = TvBackupRecord.ComputeDigestV3(zeroArrRec);
+            Assert(dNullArr != dEmptyArr && dEmptyArr != dZeroArr && dNullArr != dZeroArr,
+                "FIX-05 V3 distingue int[] null vs [] vs [0]");
+
+            // Key/value boundary shift and cross-section shift
+            var shift1 = makeRec(new Dictionary<string, string>(StringComparer.Ordinal) { { "ab", "c" } });
+            var shift2 = makeRec(new Dictionary<string, string>(StringComparer.Ordinal) { { "a", "bc" } });
+            Assert(TvBackupRecord.ComputeDigestV3(shift1) != TvBackupRecord.ComputeDigestV3(shift2),
+                "FIX-05 V3 nessuna ambiguità ai confini chiave/valore");
+
+            var sec1 = makeRec(new Dictionary<string, string>(StringComparer.Ordinal) { { "WB20.5%", "1,2,3" } });
+            var sec2 = makeRec(new Dictionary<string, string>(StringComparer.Ordinal));
+            sec2.Wb20Grid["5%"] = new[] { 1, 2, 3 };
+            Assert(TvBackupRecord.ComputeDigestV3(sec1) != TvBackupRecord.ComputeDigestV3(sec2),
+                "FIX-05 V3 nessuna ambiguità tra sezioni Values e Wb20Grid");
+
+            // Unpaired UTF-16 surrogate rejected cleanly (no silent U+FFFD collision)
+            var badUtf16 = makeRec(new Dictionary<string, string>(StringComparer.Ordinal) { { "k", "\uD800" } });
+            Throws<EncoderFallbackException>(() => TvBackupRecord.ComputeDigestV3(badUtf16));
+
+            // 3) Insertion-order permutation invariance
+            var perm1 = makeRec(new Dictionary<string, string>(StringComparer.Ordinal) { { "z", "1" }, { "a", "2" }, { "m", "3" } });
+            var perm2 = makeRec(new Dictionary<string, string>(StringComparer.Ordinal) { { "m", "3" }, { "z", "1" }, { "a", "2" } });
+            perm1.Wb20Grid["100%"] = new[] { 1, 2, 3 }; perm1.Wb20Grid["5%"] = new[] { -1, 0, 1 };
+            perm2.Wb20Grid["5%"] = new[] { -1, 0, 1 }; perm2.Wb20Grid["100%"] = new[] { 1, 2, 3 };
+            Assert(TvBackupRecord.ComputeDigestV3(perm1) == TvBackupRecord.ComputeDigestV3(perm2),
+                "FIX-05 V3 invariante all'ordine di inserimento");
+
+            // 4) 10,000 randomized stress records with delimiters (; = | : \n \0) and Unicode -> 0 collisions
+            var rng = new Random(20261219);
+            string[] alphabet = { "a", "b", ";", "=", "|", ":", "\n", "\r", "\0", "V.", "WB20.", "·", "à", "€", "\U0001F4FA" };
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < 10000; i++) {
+                var vals = new Dictionary<string, string>(StringComparer.Ordinal);
+                vals["id"] = i.ToString(CultureInfo.InvariantCulture);
+                int pairs = rng.Next(1, 5);
+                for (int j = 0; j < pairs; j++) {
+                    string k = alphabet[rng.Next(alphabet.Length)] + alphabet[rng.Next(alphabet.Length)] + j;
+                    string v = alphabet[rng.Next(alphabet.Length)] + alphabet[rng.Next(alphabet.Length)] + alphabet[rng.Next(alphabet.Length)];
+                    vals[k] = v;
+                }
+                var rr = makeRec(vals);
+                rr.DeviceModel = alphabet[rng.Next(alphabet.Length)] + i;
+                if (!seen.Add(TvBackupRecord.ComputeDigestV3(rr))) {
+                    throw new Exception("FIX-05 collisione inattesa su record random #" + i);
+                }
+            }
+            Assert(seen.Count == 10000, "FIX-05 10.000 record random con delimitatori e Unicode: 0 collisioni");
+
+            // 5) Explicit rejection of unknown schema versions (v4, v99, -1) — never interpreted as V3
+            var v4 = makeRec(new Dictionary<string, string>(StringComparer.Ordinal) { { "backlight", "10" } });
+            v4.SchemaVersion = 4;
+            Throws<InvalidDataException>(() => TvBackupRecord.ComputeDigest(v4));
+            var vNeg = makeRec(new Dictionary<string, string>(StringComparer.Ordinal) { { "backlight", "10" } });
+            vNeg.SchemaVersion = -1;
+            Throws<InvalidDataException>(() => TvBackupRecord.ComputeDigest(vNeg));
+            string tmpDir = Local.Folder(@"verifiche\fix05-" + Guid.NewGuid().ToString("N").Substring(0, 6));
+            string v4Path = Path.Combine(tmpDir, "future-v4.json");
+            v4.Digest = "0000000000000000000000000000000000000000000000000000000000000000";
+            File.WriteAllText(v4Path, new JavaScriptSerializer().Serialize(v4), new UTF8Encoding(false));
+            var m = new FaultableMockQ90T();
+            var tv = new SamsungClient(m.Handle, "tok", "CERT_V3");
+            tv.SetWriteUnlocked(true);
+            Throws<InvalidDataException>(() => tv.LoadBackup(v4Path));
+            Throws<InvalidDataException>(() => SamsungTvControls.ValidateBackupCompleteForCalibration(v4, null, false, true));
+
+            // 6) Immutable W0.4 legacy V1 & V2 fixtures: LoadBackup stays strictly read-only, verifies, and restores cleanly!
+            string fixDir = Path.Combine(Local.Root, @"tests\fixtures\backups-v2");
+            string sdrV2Path = Path.Combine(fixDir, "synthetic-sdr-complete-v2.json");
+            string hdrV2Path = Path.Combine(fixDir, "synthetic-hdr10-complete-v2.json");
+            string partV2Path = Path.Combine(fixDir, "synthetic-sdr-readonly-partial-v2.json");
+            string v1Path = Path.Combine(fixDir, "anonymized-sdr-legacy-v1.json");
+            foreach (string fp in new[] { sdrV2Path, hdrV2Path, partV2Path, v1Path }) {
+                Assert(File.Exists(fp), "FIX-05 fixture W0.4 presente: " + Path.GetFileName(fp));
+                byte[] bytesBefore = File.ReadAllBytes(fp);
+                var loaded = tv.LoadBackup(fp);
+                byte[] bytesAfter = File.ReadAllBytes(fp);
+                Assert(bytesBefore.SequenceEqual(bytesAfter) && !File.Exists(fp + ".prev"),
+                    "FIX-05 LoadBackup strettamente read-only su " + Path.GetFileName(fp));
+                Assert(loaded != null && !string.IsNullOrEmpty(loaded.Digest),
+                    "FIX-05 fixture legacy verificata: " + Path.GetFileName(fp));
+            }
+            var loadedSdrV2 = tv.LoadBackup(sdrV2Path);
+            var loadedHdrV2 = tv.LoadBackup(hdrV2Path);
+            Assert(loadedSdrV2.SchemaVersion == 2 && loadedSdrV2.IsComplete && SamsungClient.ComputeMissingExpectedControls(loadedSdrV2).Count == 0,
+                "FIX-05 fixture V2 SDR completa valida");
+            Assert(loadedHdrV2.SchemaVersion == 2 && loadedHdrV2.IsComplete && SamsungClient.ComputeMissingExpectedControls(loadedHdrV2).Count == 0,
+                "FIX-05 fixture V2 HDR10 completa valida");
+            // AutoCal gate still accepts verified V2 complete backups (SDR & HDR10)
+            SamsungTvControls.ValidateBackupCompleteForCalibration(loadedSdrV2, null, false, true);
+            SamsungTvControls.ValidateBackupCompleteForCalibration(loadedHdrV2, null, true, true);
+            checks += 2;
+            // Full restore + FullCertified verification from immutable V2 SDR fixture
+            var mSdr = new FaultableMockQ90T {
+                DeviceId = loadedSdrV2.DeviceId,
+                DeviceModel = loadedSdrV2.DeviceModel,
+                FirmwareVersion = loadedSdrV2.FirmwareVersion
+            };
+            mSdr.Store["backlight"] = 40;
+            mSdr.Store["R-Gain"] = -15;
+            var tvSdr = new SamsungClient(mSdr.Handle, "tok", loadedSdrV2.CertFingerprint);
+            tvSdr.SetWriteUnlocked(true);
+            string sdrCopy = Path.Combine(tmpDir, "sdr-v2-restore-test.json");
+            File.Copy(sdrV2Path, sdrCopy);
+            int restV2 = tvSdr.RestoreBackup(sdrCopy, CancellationToken.None, null);
+            Assert(restV2 >= 2 && tvSdr.LastRestoreVerification != null && tvSdr.LastRestoreVerification.FullCertified &&
+                Convert.ToInt32(mSdr.Store["backlight"]) == 13 && Convert.ToInt32(mSdr.Store["R-Gain"]) == 10,
+                "FIX-05 RestoreBackup + FullCertified da fixture legacy V2 SDR");
+
+            // 7) New writes always emit V3 and round-trip cleanly
+            string v3Path = Path.Combine(tmpDir, "new-v3.json");
+            var savedV3 = tv.SaveBackup(v3Path, CancellationToken.None);
+            var reloadedV3 = tv.LoadBackup(v3Path);
+            Assert(savedV3.SchemaVersion == 3 && reloadedV3.SchemaVersion == 3 &&
+                savedV3.Digest == reloadedV3.Digest && reloadedV3.IsComplete,
+                "FIX-05 nuovi salvataggi usano SchemaVersion=3 e superano round-trip");
+        }
+
         static void HardwareDriverTests() {
             Near(Argyll.Parse(" Result is XYZ: 1.1 2.2e+1 3.3, Yxy: ...").Y, 22);
             Near(Argyll.Detect("  3 = 'usb: Datacolor Spyder5'"), 3);
@@ -2466,12 +2644,12 @@ namespace D65Cal {
             var tvRo = new SamsungClient(mSchema.Handle, tok); // Read-only (WriteUnlocked=false)
             string roPath = Path.Combine(Local.Folder(@"verifiche\schema-" + Guid.NewGuid().ToString("N").Substring(0, 6)), "ro-backup.json");
             var roBkp = tvRo.SaveBackup(roPath, CancellationToken.None, null, false);
-            Assert(mSchema.WriteCount == 0 && roBkp.SchemaVersion == 2 && !roBkp.IsComplete &&
+            Assert(mSchema.WriteCount == 0 && roBkp.SchemaVersion == TvBackupRecord.CurrentSchemaVersion && !roBkp.IsComplete &&
                    roBkp.DeviceId == "UUID-Q90T-001" && roBkp.DeviceModel == "QE65Q90TATXZT" &&
                    roBkp.FirmwareVersion == "T-NKMDEUC-2505.1" && roBkp.SignalMode == "SDR" &&
                    roBkp.Unreadable.ContainsKey("WB20Grid") && roBkp.Unreadable.ContainsKey("CmsGrid") &&
                    roBkp.NonRestorable.ContainsKey("HDRToneMapping") && roBkp.NonRestorable.ContainsKey("inputSource"),
-                   "Backup v2 sola lettura: 0 scritture, identità TV, Unreadable e NonRestorable espliciti");
+                   "Backup v3 sola lettura: 0 scritture, identità TV, Unreadable e NonRestorable espliciti");
             // Tampering DeviceId in V2 JSON MUST break SHA-256!
             string tamperedPath = roPath + ".tampered.json";
             Local.VerifiedOverwrite(tamperedPath, File.ReadAllText(roPath).Replace("UUID-Q90T-001", "UUID-OTHER-TV"));
@@ -2649,7 +2827,7 @@ namespace D65Cal {
                 Assert(!crashOnce && File.Exists(crashPreProbe) && Convert.ToString(m.Store["WB20PointMode"]) == "On",
                        "S7 Crash durante lettura griglia inattiva lascia pre-probe SHA-256 su disco con WB20 rimasto On");
                 var loadedPre = tv.LoadBackup(crashPreProbe);
-                Assert(loadedPre.SchemaVersion == 2 && !loadedPre.IsComplete && loadedPre.BackupStage == "pre-grid-probe" && loadedPre.Values["WB20PointMode"] == "Off",
+                Assert(loadedPre.SchemaVersion == TvBackupRecord.CurrentSchemaVersion && !loadedPre.IsComplete && loadedPre.BackupStage == "pre-grid-probe" && loadedPre.Values["WB20PointMode"] == "Off",
                        "S7 pre-probe contiene stato iniziale WB20PointMode=Off sigillato SHA-256");
                 // Recover after crash with fresh client!
                 m.OnBeforeCall = null;
@@ -3212,6 +3390,7 @@ namespace D65Cal {
                 Fix02MatrixInvertTests();
                 Fix03Bt1886Tests();
                 Fix04ArgyllTests();
+                Fix05DigestV3Tests();
                 HardwareDriverTests();
                 SamsungReadWriteTests();
                 GuardsAndExposureTests();

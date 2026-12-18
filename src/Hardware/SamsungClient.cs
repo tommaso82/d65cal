@@ -13,6 +13,13 @@ using System.Web.Script.Serialization;
 using Fields = System.Collections.Generic.Dictionary<string, object>;
 
 namespace D65Cal {
+    public enum IdentitySource {
+        Unknown = 0,
+        None = 1,
+        Tls = 2,
+        Http8001 = 3
+    }
+
     public class TvDeviceIdentity {
         public string DeviceId = "";
         public string DeviceModel = "";
@@ -76,14 +83,18 @@ namespace D65Cal {
     }
 
     public class TvBackupRecord {
-        public const int CurrentSchemaVersion = 2;
+        public const int CurrentSchemaVersion = 3;
+        static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
 
         public int SchemaVersion;
         public string Timestamp;
         public string Ip;
         public string DeviceId;
+        public string DeviceIdSource;
         public string DeviceModel;
+        public string DeviceModelSource;
         public string FirmwareVersion;
+        public string FirmwareSource;
         public string CertFingerprint;
         public string SignalMode;
         public string InputSource;
@@ -91,6 +102,7 @@ namespace D65Cal {
         public string GammaMode;
         public string Context;
         public string BackupStage;
+        public string JournalState;
         public bool IsComplete;
         public Dictionary<string, string> Values;
         public Dictionary<string, int[]> Wb20Grid;
@@ -98,6 +110,29 @@ namespace D65Cal {
         public Dictionary<string, string> Unreadable;
         public Dictionary<string, string> NonRestorable;
         public string Digest;
+
+        public static bool IsSupportedSchemaVersion(int version) {
+            return version >= 0 && version <= CurrentSchemaVersion;
+        }
+
+        public static string FormatIdentitySource(IdentitySource src) {
+            switch (src) {
+                case IdentitySource.Tls: return "Tls";
+                case IdentitySource.Http8001: return "Http8001";
+                case IdentitySource.None: return "None";
+                default: return "Unknown";
+            }
+        }
+
+        public static IdentitySource ParseIdentitySource(string raw, int schemaVersion) {
+            // Legacy V1/V2 backups do not record field provenance; never classify missing legacy provenance as TLS-verified.
+            if (string.IsNullOrWhiteSpace(raw)) return IdentitySource.Unknown;
+            string s = raw.Trim();
+            if (string.Equals(s, "Tls", StringComparison.OrdinalIgnoreCase)) return IdentitySource.Tls;
+            if (string.Equals(s, "Http8001", StringComparison.OrdinalIgnoreCase)) return IdentitySource.Http8001;
+            if (string.Equals(s, "None", StringComparison.OrdinalIgnoreCase)) return IdentitySource.None;
+            return IdentitySource.Unknown;
+        }
 
         // Legacy V1 SHA-256 digest (SchemaVersion 0/1) kept intact for 100% backward compatibility.
         public static string ComputeDigest(string context, Dictionary<string, string> values,
@@ -154,9 +189,115 @@ namespace D65Cal {
             return Local.Hash(Encoding.UTF8.GetBytes("SCHEMA2|" + string.Join(";", parts)));
         }
 
+        // SchemaVersion 3 injective byte-length-prefixed canonical serialization.
+        // Note: SHA-256 digest detects accidental corruption/truncation only; it is NOT a cryptographic
+        // authentication / anti-tamper mechanism (no secret key / HMAC).
+        static void WriteAscii(MemoryStream ms, string ascii) {
+            byte[] bytes = Encoding.ASCII.GetBytes(ascii);
+            ms.Write(bytes, 0, bytes.Length);
+        }
+
+        static void WriteNullableUtf8(MemoryStream ms, string value) {
+            if (value == null) {
+                WriteAscii(ms, "N\n");
+                return;
+            }
+            byte[] utf8 = StrictUtf8.GetBytes(value);
+            WriteAscii(ms, "S" + utf8.Length.ToString(CultureInfo.InvariantCulture) + ":");
+            ms.Write(utf8, 0, utf8.Length);
+            ms.WriteByte((byte)'\n');
+        }
+
+        static void WriteMetaField(MemoryStream ms, string name, string value) {
+            WriteAscii(ms, "M|" + name + "|");
+            WriteNullableUtf8(ms, value);
+        }
+
+        static void WriteStringMap(MemoryStream ms, string section, Dictionary<string, string> map) {
+            if (map == null) {
+                WriteAscii(ms, section + "|NULL\n");
+                return;
+            }
+            WriteAscii(ms, section + "|COUNT:" + map.Count.ToString(CultureInfo.InvariantCulture) + "\n");
+            foreach (var kv in map.OrderBy(k => k.Key, StringComparer.Ordinal)) {
+                WriteNullableUtf8(ms, kv.Key);
+                WriteNullableUtf8(ms, kv.Value);
+            }
+        }
+
+        static void WriteGridMap(MemoryStream ms, string section, Dictionary<string, int[]> map) {
+            if (map == null) {
+                WriteAscii(ms, section + "|NULL\n");
+                return;
+            }
+            WriteAscii(ms, section + "|COUNT:" + map.Count.ToString(CultureInfo.InvariantCulture) + "\n");
+            foreach (var kv in map.OrderBy(k => k.Key, StringComparer.Ordinal)) {
+                WriteNullableUtf8(ms, kv.Key);
+                if (kv.Value == null) {
+                    WriteAscii(ms, "ARR|NULL\n");
+                } else {
+                    WriteAscii(ms, "ARR|" + kv.Value.Length.ToString(CultureInfo.InvariantCulture) + ":");
+                    for (int i = 0; i < kv.Value.Length; i++) {
+                        if (i > 0) ms.WriteByte((byte)',');
+                        WriteAscii(ms, kv.Value[i].ToString(CultureInfo.InvariantCulture));
+                    }
+                    ms.WriteByte((byte)'\n');
+                }
+            }
+        }
+
+        // Prefix-free byte-level canonical representation for SchemaVersion 3.
+        // Every string is framed by its exact UTF-8 byte length (strict UTF-8 rejecting unpaired surrogates),
+        // and null vs empty string vs null map vs empty map vs null array vs empty array use disjoint tags.
+        internal static byte[] CanonicalPayloadV3(TvBackupRecord b) {
+            if (b == null) throw new ArgumentNullException("b");
+            using (var ms = new MemoryStream(2048)) {
+                WriteAscii(ms, "D65CAL-BACKUP-V3\n");
+                WriteMetaField(ms, "schema", b.SchemaVersion.ToString(CultureInfo.InvariantCulture));
+                WriteMetaField(ms, "devId", b.DeviceId);
+                WriteMetaField(ms, "devIdSrc", b.DeviceIdSource);
+                WriteMetaField(ms, "model", b.DeviceModel);
+                WriteMetaField(ms, "modelSrc", b.DeviceModelSource);
+                WriteMetaField(ms, "fw", b.FirmwareVersion);
+                WriteMetaField(ms, "fwSrc", b.FirmwareSource);
+                WriteMetaField(ms, "cert", b.CertFingerprint);
+                WriteMetaField(ms, "sig", b.SignalMode);
+                WriteMetaField(ms, "in", b.InputSource);
+                WriteMetaField(ms, "mode", b.PictureMode);
+                WriteMetaField(ms, "gm", b.GammaMode);
+                WriteMetaField(ms, "ctx", b.Context);
+                WriteMetaField(ms, "stage", b.BackupStage);
+                WriteMetaField(ms, "jstate", b.JournalState);
+                WriteMetaField(ms, "complete", b.IsComplete ? "1" : "0");
+
+                WriteStringMap(ms, "VALUES", b.Values);
+                WriteGridMap(ms, "WB20", b.Wb20Grid);
+                WriteGridMap(ms, "CMS", b.CmsGrid);
+                WriteStringMap(ms, "UNREADABLE", b.Unreadable);
+                WriteStringMap(ms, "NONRESTORABLE", b.NonRestorable);
+                WriteAscii(ms, "END-V3\n");
+                return ms.ToArray();
+            }
+        }
+
+        public static string ComputeDigestV3(TvBackupRecord b) {
+            if (b == null) return "";
+            return Local.Hash(CanonicalPayloadV3(b));
+        }
+
         public static string ComputeDigest(TvBackupRecord b) {
             if (b == null) return "";
-            return b.SchemaVersion >= 2 ? ComputeDigestV2(b) : ComputeDigest(b.Context, b.Values, b.Wb20Grid, b.CmsGrid);
+            if (b.SchemaVersion == 0 || b.SchemaVersion == 1) {
+                return ComputeDigest(b.Context, b.Values, b.Wb20Grid, b.CmsGrid);
+            }
+            if (b.SchemaVersion == 2) {
+                return ComputeDigestV2(b);
+            }
+            if (b.SchemaVersion == 3) {
+                return ComputeDigestV3(b);
+            }
+            throw new InvalidDataException("Versione schema backup non supportata: v" + b.SchemaVersion +
+                " (supportate: v0–v" + CurrentSchemaVersion + ").");
         }
     }
 
@@ -1575,8 +1716,13 @@ namespace D65Cal {
         }
 
         TvBackupRecord LoadBackupCore(string filePath) {
+            // Strictly read-only: never mutates or migrates backup files on disk during load.
             var b = json.Deserialize<TvBackupRecord>(File.ReadAllText(filePath));
             if (b == null || b.Values == null) throw new InvalidDataException("Backup TV vuoto o corrotto.");
+            if (!TvBackupRecord.IsSupportedSchemaVersion(b.SchemaVersion)) {
+                throw new InvalidDataException("Versione schema backup non supportata: v" + b.SchemaVersion +
+                    " (supportate: v0–v" + TvBackupRecord.CurrentSchemaVersion + ").");
+            }
             string expected = TvBackupRecord.ComputeDigest(b);
             if (b.Digest != expected) {
                 throw new InvalidDataException("Impronta SHA-256 del backup TV non valida.");
@@ -2350,6 +2496,9 @@ namespace D65Cal {
         public static void ValidateBackupCompleteForCalibration(TvBackupRecord b, CalibrationOptions opts, bool isHdr, bool multipoint) {
             if (b == null || b.Values == null) {
                 throw new InvalidOperationException("AutoCal BLOCCATA · backup originale assente o vuoto.");
+            }
+            if (!TvBackupRecord.IsSupportedSchemaVersion(b.SchemaVersion)) {
+                throw new InvalidDataException("AutoCal BLOCCATA · versione schema backup non supportata: v" + b.SchemaVersion + ".");
             }
             if (b.SchemaVersion < 2 || !b.IsComplete || SamsungClient.ComputeMissingExpectedControls(b).Count > 0) {
                 throw new InvalidOperationException("AutoCal BLOCCATA · backup formalmente integro (SHA-256 valido) ma INCOMPLETO (fase '" + (b.BackupStage ?? "?") + "').");
