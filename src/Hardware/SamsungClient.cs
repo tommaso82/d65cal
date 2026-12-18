@@ -6,6 +6,8 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -356,11 +358,209 @@ namespace D65Cal {
         }
     }
 
+    public sealed class TlsCertificateMismatchException : IOException {
+        public readonly string Host;
+        public readonly string ExpectedFingerprint;
+        public readonly string ObservedFingerprint;
+
+        public TlsCertificateMismatchException(string host, string expectedFingerprint, string observedFingerprint)
+            : base("Certificato TLS diverso da quello registrato per " + host +
+                " (atteso: " + expectedFingerprint + ", ricevuto: " + observedFingerprint + "). " +
+                "Connessione rifiutata: eseguire riassociazione esplicita solo se la rotazione del certificato TV è prevista.") {
+            Host = host ?? "";
+            ExpectedFingerprint = expectedFingerprint ?? "";
+            ObservedFingerprint = observedFingerprint ?? "";
+        }
+    }
+
+    // Persistent local TLS SHA-256 certificate pin store (atomic INI file, fail-closed on corruption).
+    // Trust model note: SHA-256 certificate fingerprints are public metadata, not secrets.
+    // This store prevents repeated TOFU prompts across restarts and blocks LAN MITM certificate substitution,
+    // with restrictive current-user NTFS ACLs (best-effort on non-NTFS volumes); it does not protect against
+    // a compromised local process already running with the same Windows user privileges.
+    public static class TlsPinStore {
+        const string DefaultRelativePath = @"certs\tv-pins.ini";
+        static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
+        static readonly Regex Hex64 = new Regex(@"\A[0-9A-Fa-f]{64}\z", RegexOptions.Compiled);
+        static readonly object StoreLock = new object();
+
+        public static string DefaultPath { get { return Local.PathOf(DefaultRelativePath); } }
+
+        static string ResolvePath(string customPath) {
+            return string.IsNullOrWhiteSpace(customPath) ? DefaultPath : customPath;
+        }
+
+        static string NormalizeHost(string host) {
+            IPAddress ip;
+            if (string.IsNullOrWhiteSpace(host) || !IPAddress.TryParse(host.Trim(), out ip) ||
+                ip.AddressFamily != AddressFamily.InterNetwork || host.Trim() != ip.ToString()) {
+                throw new ArgumentException("Host IPv4 non valido per archivio pin TLS: '" + (host ?? "") + "'.");
+            }
+            return ip.ToString();
+        }
+
+        static string NormalizeFingerprint(string fingerprint) {
+            if (string.IsNullOrWhiteSpace(fingerprint) || !Hex64.IsMatch(fingerprint.Trim())) {
+                throw new InvalidDataException("Impronta SHA-256 certificato TLS non valida (attesi 64 caratteri esadecimali).");
+            }
+            return fingerprint.Trim().ToUpperInvariant();
+        }
+
+        static void RejectReparsePoint(string path) {
+            if ((File.Exists(path) || Directory.Exists(path)) &&
+                (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) {
+                throw new InvalidDataException("Archivio pin TLS non ammesso (collegamento simbolico rilevato).");
+            }
+        }
+
+        static void TryApplyRestrictiveAcl(string path, bool isDirectory) {
+            try {
+                var current = WindowsIdentity.GetCurrent();
+                if (current == null || current.User == null) return;
+                var userSid = current.User;
+                var sysSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+                var adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+                if (isDirectory) {
+                    var ds = new DirectorySecurity();
+                    ds.SetAccessRuleProtection(true, false);
+                    var inh = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+                    ds.AddAccessRule(new FileSystemAccessRule(userSid, FileSystemRights.FullControl, inh, PropagationFlags.None, AccessControlType.Allow));
+                    ds.AddAccessRule(new FileSystemAccessRule(sysSid, FileSystemRights.FullControl, inh, PropagationFlags.None, AccessControlType.Allow));
+                    ds.AddAccessRule(new FileSystemAccessRule(adminSid, FileSystemRights.FullControl, inh, PropagationFlags.None, AccessControlType.Allow));
+                    Directory.SetAccessControl(path, ds);
+                } else {
+                    var fs = new FileSecurity();
+                    fs.SetAccessRuleProtection(true, false);
+                    fs.AddAccessRule(new FileSystemAccessRule(userSid, FileSystemRights.FullControl, AccessControlType.Allow));
+                    fs.AddAccessRule(new FileSystemAccessRule(sysSid, FileSystemRights.FullControl, AccessControlType.Allow));
+                    fs.AddAccessRule(new FileSystemAccessRule(adminSid, FileSystemRights.FullControl, AccessControlType.Allow));
+                    File.SetAccessControl(path, fs);
+                }
+            } catch {
+                // Best-effort on non-NTFS / restricted portable filesystems; never breaks portability.
+            }
+        }
+
+        internal static Dictionary<string, string> LoadAll(string customPath = null) {
+            lock (StoreLock) {
+                string path = ResolvePath(customPath);
+                var map = new Dictionary<string, string>(StringComparer.Ordinal);
+                if (!File.Exists(path)) return map;
+                RejectReparsePoint(path);
+
+                string raw;
+                try {
+                    byte[] bytes = File.ReadAllBytes(path);
+                    if (bytes.Length == 0) {
+                        throw new InvalidDataException("Archivio pin TLS corrotto (file vuoto).");
+                    }
+                    raw = StrictUtf8.GetString(bytes);
+                } catch (InvalidDataException) {
+                    throw;
+                } catch (Exception ex) {
+                    throw new InvalidDataException("Archivio pin TLS illeggibile o corrotto: " + ex.Message, ex);
+                }
+
+                bool inPinsSection = false;
+                string[] lines = raw.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
+                for (int idx = 0; idx < lines.Length; idx++) {
+                    string line = lines[idx].Trim();
+                    if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";")) continue;
+                    if (line.StartsWith("[") && line.EndsWith("]")) {
+                        if (string.Equals(line, "[pins]", StringComparison.Ordinal)) {
+                            inPinsSection = true;
+                            continue;
+                        }
+                        throw new InvalidDataException("Archivio pin TLS corrotto (sezione non riconosciuta alla riga " + (idx + 1) + ").");
+                    }
+                    if (!inPinsSection) {
+                        throw new InvalidDataException("Archivio pin TLS corrotto (voce fuori dalla sezione [pins] alla riga " + (idx + 1) + ").");
+                    }
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0 || line.IndexOf('=', eq + 1) >= 0) {
+                        throw new InvalidDataException("Archivio pin TLS corrotto (sintassi non valida alla riga " + (idx + 1) + ").");
+                    }
+                    string host = line.Substring(0, eq).Trim();
+                    string fp = line.Substring(eq + 1).Trim();
+                    IPAddress ip;
+                    if (!IPAddress.TryParse(host, out ip) || ip.AddressFamily != AddressFamily.InterNetwork || host != ip.ToString()) {
+                        throw new InvalidDataException("Archivio pin TLS corrotto (IPv4 non valido alla riga " + (idx + 1) + ").");
+                    }
+                    if (!Hex64.IsMatch(fp)) {
+                        throw new InvalidDataException("Archivio pin TLS corrotto (impronta SHA-256 non valida alla riga " + (idx + 1) + ").");
+                    }
+                    if (map.ContainsKey(host)) {
+                        throw new InvalidDataException("Archivio pin TLS corrotto (voce duplicata per " + host + ").");
+                    }
+                    map[host] = fp.ToUpperInvariant();
+                }
+                if (!inPinsSection) {
+                    throw new InvalidDataException("Archivio pin TLS corrotto (intestazione [pins] assente).");
+                }
+                return map;
+            }
+        }
+
+        public static string GetPin(string host, string customPath = null) {
+            string normHost = NormalizeHost(host);
+            var map = LoadAll(customPath);
+            string fp;
+            return map.TryGetValue(normHost, out fp) ? fp : null;
+        }
+
+        static void WriteAll(string path, Dictionary<string, string> map) {
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) {
+                RejectReparsePoint(dir);
+                Directory.CreateDirectory(dir);
+                TryApplyRestrictiveAcl(dir, true);
+            }
+            RejectReparsePoint(path);
+            var sb = new StringBuilder();
+            sb.AppendLine("# D65Cal TLS Certificate Pin Store (SHA-256 raw X.509)");
+            sb.AppendLine("# Public certificate fingerprints only (not secrets). Protects against repeated TOFU and LAN MITM.");
+            sb.AppendLine("[pins]");
+            foreach (var kv in map.OrderBy(x => x.Key, StringComparer.Ordinal)) {
+                sb.Append(kv.Key).Append('=').AppendLine(kv.Value);
+            }
+            Local.VerifiedOverwrite(path, sb.ToString());
+            TryApplyRestrictiveAcl(path, false);
+        }
+
+        public static void SavePin(string host, string sha256Hex, string customPath = null) {
+            lock (StoreLock) {
+                string normHost = NormalizeHost(host);
+                string normFp = NormalizeFingerprint(sha256Hex);
+                string path = ResolvePath(customPath);
+                var map = LoadAll(path); // Fail-closed: never silently overwrite a corrupt store!
+                map[normHost] = normFp;
+                WriteAll(path, map);
+                string verify = GetPin(normHost, path);
+                if (!string.Equals(verify, normFp, StringComparison.Ordinal)) {
+                    throw new IOException("Verifica lettura pin TLS salvato fallita.");
+                }
+            }
+        }
+
+        public static void RemovePin(string host, string customPath = null) {
+            lock (StoreLock) {
+                string normHost = NormalizeHost(host);
+                string path = ResolvePath(customPath);
+                if (!File.Exists(path)) return;
+                var map = LoadAll(path);
+                if (map.Remove(normHost)) {
+                    WriteAll(path, map);
+                }
+            }
+        }
+    }
+
     public sealed class SamsungClient {
         readonly Uri address;
         readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 131072, RecursionLimit = 16 };
         readonly Func<string, Fields, Fields> customTransport; // For unit tests
         internal Func<CancellationToken, string> CustomHttp8001Provider { get; set; } // For unit tests simulating HTTP :8001 responses
+        internal string PinStorePath { get; set; } // Optional override for unit tests (defaults to certs\tv-pins.ini)
         string pin;
         string grant;
         int serial;
@@ -711,6 +911,86 @@ namespace D65Cal {
             }
         }
 
+        public string StoredPinFingerprint {
+            get { return address != null ? (TlsPinStore.GetPin(address.Host, PinStorePath) ?? "") : (pin ?? ""); }
+        }
+
+        // Explicit certificate rotation procedure: requires caller to confirm BOTH expected old and approved new fingerprints.
+        // Never performs silent re-TOFU; invalidates any previous session grant and atomically updates persistent store + memory pin.
+        public void RotatePinnedCertificate(string expectedOldFingerprint, string approvedNewFingerprint) {
+            using (Operation(CancellationToken.None)) {
+                if (address == null) throw new InvalidOperationException("Rotazione certificato non applicabile a trasporto mock.");
+                string current = TlsPinStore.GetPin(address.Host, PinStorePath);
+                if (string.IsNullOrEmpty(current) || !IsEq(current, expectedOldFingerprint)) {
+                    throw new InvalidOperationException("Impronta TLS salvata cambiata prima della rotazione esplicita. Operazione annullata.");
+                }
+                if (IsEq(current, approvedNewFingerprint)) {
+                    throw new ArgumentException("La nuova impronta TLS coincide con quella già registrata.");
+                }
+                TlsPinStore.SavePin(address.Host, approvedNewFingerprint, PinStorePath);
+                pin = approvedNewFingerprint.Trim().ToUpperInvariant();
+                grant = null;
+                WriteUnlocked = false;
+            }
+        }
+
+        // Core TLS pin verification state machine (shared between live ServerCertificateValidationCallback and unit tests).
+        // Fail-closed rules:
+        //   - Corrupt pin store -> explicit error (NEVER falls back to TOFU).
+        //   - Known pin exists -> requires exact match and initializes in-memory `pin` on match (NO re-TOFU prompt);
+        //                         mismatch -> hard fail with TlsCertificateMismatchException (NO automatic re-pin).
+        //   - No pin exists yet -> TOFU allowed ONLY during explicit pairing with user confirmation, persisted atomically.
+        internal bool ValidateServerCertificate(string rawCertHash, bool isPair, bool cancelRequested,
+            Func<string, bool> confirmCert, out TlsCertificateMismatchException mismatch, out Exception storeError) {
+            mismatch = null;
+            storeError = null;
+            if (string.IsNullOrWhiteSpace(rawCertHash) || cancelRequested) return false;
+            string observed = rawCertHash.Trim().ToUpperInvariant();
+            string host = address != null ? address.Host : "mock";
+
+            string storedPin = null;
+            if (address != null) {
+                try {
+                    storedPin = TlsPinStore.GetPin(address.Host, PinStorePath);
+                } catch (Exception ex) {
+                    storeError = ex;
+                    return false;
+                }
+            }
+
+            // Detect unexpected divergence between in-memory pin and persistent store
+            if (!string.IsNullOrEmpty(pin) && !string.IsNullOrEmpty(storedPin) && !IsEq(pin, storedPin)) {
+                mismatch = new TlsCertificateMismatchException(host, storedPin, observed);
+                return false;
+            }
+
+            string expectedPin = !string.IsNullOrEmpty(pin) ? pin : storedPin;
+            if (!string.IsNullOrEmpty(expectedPin)) {
+                if (!IsEq(observed, expectedPin)) {
+                    mismatch = new TlsCertificateMismatchException(host, expectedPin, observed);
+                    return false;
+                }
+                // Correctly initialize in-memory pin when verified against persistent storage!
+                pin = expectedPin.ToUpperInvariant();
+                return true;
+            }
+
+            // First-time TOFU: strictly allowed ONLY during pairing with explicit operator confirmation
+            if (!isPair || confirmCert == null) return false;
+            if (!confirmCert(observed)) return false;
+
+            if (address != null) {
+                try {
+                    TlsPinStore.SavePin(address.Host, observed, PinStorePath);
+                } catch (Exception ex) {
+                    storeError = ex;
+                    return false;
+                }
+            }
+            pin = observed;
+            return true;
+        }
+
         Fields SendPacketCore(string method, Fields payload, CancellationToken cancel, Func<string, bool> confirmCert) {
             if (customTransport != null) {
                 return customTransport(method, payload);
@@ -726,24 +1006,35 @@ namespace D65Cal {
             request.Timeout = request.ReadWriteTimeout = pair ? PairOperationTimeoutMs : PerOperationTimeoutMs;
             request.Accept = request.ContentType = "application/json";
             request.ContentLength = bytes.Length;
+            TlsCertificateMismatchException certMismatch = null;
+            Exception pinStoreError = null;
             request.ServerCertificateValidationCallback = (sender, cert, chain, errors) => {
                 if (cert == null) return false;
                 string hash = Local.Hash(cert.GetRawCertData());
-                if (pin == null && pair && confirmCert != null && confirmCert(hash)) pin = hash;
-                return hash == pin && !cancel.IsCancellationRequested;
+                return ValidateServerCertificate(hash, pair, cancel.IsCancellationRequested, confirmCert, out certMismatch, out pinStoreError);
             };
 
             cancel.ThrowIfCancellationRequested();
             int expectedId = Convert.ToInt32(payload["id"], CultureInfo.InvariantCulture);
-            using (cancel.Register(request.Abort)) {
-                using (var output = request.GetRequestStream()) output.Write(bytes, 0, bytes.Length);
-                using (var response = request.GetResponse())
-                using (var input = new StreamReader(response.GetResponseStream())) {
-                    var buf = new char[131073];
-                    int n = input.ReadBlock(buf, 0, buf.Length);
-                    if (n == buf.Length) throw new IOException("Risposta TV eccessiva");
-                    return ParseReply(method, expectedId, new string(buf, 0, n));
+            try {
+                using (cancel.Register(request.Abort)) {
+                    using (var output = request.GetRequestStream()) output.Write(bytes, 0, bytes.Length);
+                    using (var response = request.GetResponse())
+                    using (var input = new StreamReader(response.GetResponseStream())) {
+                        var buf = new char[131073];
+                        int n = input.ReadBlock(buf, 0, buf.Length);
+                        if (n == buf.Length) throw new IOException("Risposta TV eccessiva");
+                        return ParseReply(method, expectedId, new string(buf, 0, n));
+                    }
                 }
+            } catch (WebException) {
+                if (pinStoreError != null) {
+                    throw new InvalidDataException("Archivio pin TLS corrotto o non accessibile: " + pinStoreError.Message, pinStoreError);
+                }
+                if (certMismatch != null) {
+                    throw certMismatch;
+                }
+                throw;
             }
         }
 

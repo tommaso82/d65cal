@@ -9,6 +9,7 @@ verifiche/
 sessioni/
 letture/
 archive/
+certs/
 config-local.json
 config-local.json.prev
 gpu-lut-recovery.json

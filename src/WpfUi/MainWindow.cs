@@ -1511,13 +1511,31 @@ namespace D65Cal {
             try {
                 var client = new SamsungClient(ip);
                 LocalPrefs.SaveTvIp(ip);
-                // Exact direct 0.1.3 TLS pairing handshake
-                await Task.Run(() => client.Pair(hash => (bool)Dispatcher.Invoke(new Func<bool>(() =>
+                // Direct TLS pairing with persistent certificate pin (TOFU only on first pairing; explicit rotation dialog on mismatch)
+                Func<string, bool> confirmFirstPin = hash => (bool)Dispatcher.Invoke(new Func<bool>(() =>
                     MessageBox.Show(this,
-                        "Verificare l'impronta SHA-256 del certificato TV:\n\n" + hash +
-                        "\n\nAutorizzare l'associazione per questa sessione? (Poi accetta il popup sul TV)",
-                        "Samsung IP Remote (1516)", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes)),
-                    ct));
+                        "Prima associazione TV · verificare l'impronta SHA-256 del certificato TLS:\n\n" + hash +
+                        "\n\nSalvare il pin locale e autorizzare l'associazione? (Poi accetta il popup sul TV)",
+                        "Samsung IP Remote (1516)", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes));
+                TlsCertificateMismatchException certMismatch = null;
+                try {
+                    await Task.Run(() => client.Pair(confirmFirstPin, ct));
+                } catch (TlsCertificateMismatchException mm) {
+                    certMismatch = mm;
+                }
+                if (certMismatch != null) {
+                    bool approveRotation = MessageBox.Show(this,
+                        "ATTENZIONE · Il certificato TLS del TV " + certMismatch.Host + " è DIVERSO da quello registrato!\n\n" +
+                        "Impronta salvata in precedenza:\n" + certMismatch.ExpectedFingerprint + "\n\n" +
+                        "Nuova impronta ricevuta dal TV:\n" + certMismatch.ObservedFingerprint + "\n\n" +
+                        "Possibile reset/aggiornamento firmware del TV oppure intercettazione di rete (MITM).\n" +
+                        "Sovrascrivere il pin registrato e procedere con la riassociazione esplicita SOLO se si è certi dell'identità del TV?",
+                        "Rotazione certificato TLS Samsung (1516)", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
+                    if (!approveRotation) throw certMismatch;
+                    client.RotatePinnedCertificate(certMismatch.ExpectedFingerprint, certMismatch.ObservedFingerprint);
+                    AddLog("Rotazione certificato TLS confermata esplicitamente per " + certMismatch.Host + " (nuovo pin " + certMismatch.ObservedFingerprint.Substring(0, 12) + "…).");
+                    await Task.Run(() => client.Pair(confirmFirstPin, ct));
+                }
                 ct.ThrowIfCancellationRequested();
                 var snap = await Task.Run(() => client.CaptureStructured(false, ct, m => Dispatcher.BeginInvoke(new Action(() => txtLiveAdvice.Text = "TV · " + m))));
                 ct.ThrowIfCancellationRequested();

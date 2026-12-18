@@ -992,6 +992,90 @@ namespace D65Cal {
             }
         }
 
+        static void Fix09TlsPinTests() {
+            string tmpDir = Local.Folder(@"verifiche\fix09-" + Guid.NewGuid().ToString("N").Substring(0, 6));
+            string storePath = Path.Combine(tmpDir, "tv-pins.ini");
+            string certA = new string('A', 64);
+            string certB = new string('B', 64);
+            const string host = "192.168.1.100";
+
+            // 1) First-time TOFU: requires pairing + user confirmation; rejected if non-pair or user declines
+            var c1 = new SamsungClient(host) { PinStorePath = storePath };
+            TlsCertificateMismatchException mm;
+            Exception stErr;
+            int promptCount = 0;
+            // Non-pair call with no stored pin -> rejected (never TOFU outside Pair!)
+            Assert(!c1.ValidateServerCertificate(certA, false, false, _ => { promptCount++; return true; }, out mm, out stErr) &&
+                promptCount == 0 && string.IsNullOrEmpty(c1.CertFingerprint) && !File.Exists(storePath),
+                "FIX-09 nessun TOFU al di fuori del pairing esplicito");
+            // User declines TOFU -> rejected, nothing persisted
+            Assert(!c1.ValidateServerCertificate(certA, true, false, _ => { promptCount++; return false; }, out mm, out stErr) &&
+                promptCount == 1 && string.IsNullOrEmpty(c1.CertFingerprint) && !File.Exists(storePath),
+                "FIX-09 rifiuto TOFU non salva pin né inizializza memoria");
+            // User accepts first-time TOFU -> saved atomically to INI store & initialized in memory
+            Assert(c1.ValidateServerCertificate(certA, true, false, _ => { promptCount++; return true; }, out mm, out stErr) &&
+                promptCount == 2 && c1.CertFingerprint == certA && mm == null && stErr == null &&
+                TlsPinStore.GetPin(host, storePath) == certA,
+                "FIX-09 primo TOFU accettato persiste pin atomicamente e inizializza pin in memoria");
+
+            // 2) Simulated app restart (fresh SamsungClient): loads pin from store, NO prompt, initializes in-memory CertFingerprint!
+            var c2 = new SamsungClient(host) { PinStorePath = storePath };
+            Assert(string.IsNullOrEmpty(c2.CertFingerprint), "FIX-09 nuovo client parte con pin in memoria vuoto prima dell'handshake");
+            int restartPrompts = 0;
+            Assert(c2.ValidateServerCertificate(certA, true, false, _ => { restartPrompts++; return true; }, out mm, out stErr) &&
+                restartPrompts == 0 && c2.CertFingerprint == certA && mm == null && stErr == null,
+                "FIX-09 riavvio app carica pin persistito senza prompt e inizializza CertFingerprint in memoria");
+            // Subsequent non-pair RPC with matching cert also succeeds without prompt
+            Assert(c2.ValidateServerCertificate(certA, false, false, null, out mm, out stErr) && c2.CertFingerprint == certA,
+                "FIX-09 chiamate successive con stesso certificato confermate contro pin persistito");
+
+            // 3) Different certificate presented -> HARD FAIL, NO automatic re-TOFU, confirmCert NOT called, stored pin unchanged!
+            var c3 = new SamsungClient(host) { PinStorePath = storePath };
+            int spoofPrompts = 0;
+            Assert(!c3.ValidateServerCertificate(certB, true, false, _ => { spoofPrompts++; return true; }, out mm, out stErr) &&
+                spoofPrompts == 0 && mm != null && mm.ExpectedFingerprint == certA && mm.ObservedFingerprint == certB &&
+                string.IsNullOrEmpty(c3.CertFingerprint) && TlsPinStore.GetPin(host, storePath) == certA,
+                "FIX-09 certificato diverso rifiutato (hard fail, zero ri-TOFU automatico, pin su disco intatto)");
+
+            // 4) Explicit certificate rotation procedure: wrong old fingerprint rejected; matching old + new approved updates store + memory!
+            Throws<InvalidOperationException>(() => c3.RotatePinnedCertificate(new string('F', 64), certB));
+            Throws<ArgumentException>(() => c3.RotatePinnedCertificate(certA, certA));
+            c3.RotatePinnedCertificate(certA, certB);
+            Assert(c3.CertFingerprint == certB && TlsPinStore.GetPin(host, storePath) == certB,
+                "FIX-09 rotazione esplicita aggiorna pin su disco e in memoria");
+            // Old certA is now rejected on a fresh client, new certB succeeds without prompt!
+            var c4 = new SamsungClient(host) { PinStorePath = storePath };
+            Assert(!c4.ValidateServerCertificate(certA, true, false, _ => true, out mm, out stErr) && mm != null && mm.ExpectedFingerprint == certB,
+                "FIX-09 vecchio certificato rifiutato dopo rotazione esplicita");
+            Assert(c4.ValidateServerCertificate(certB, true, false, _ => { throw new Exception("No prompt expected"); }, out mm, out stErr) &&
+                c4.CertFingerprint == certB,
+                "FIX-09 nuovo certificato dopo rotazione accettato senza ri-TOFU e inizializzato in memoria");
+
+            // 5) Corrupt / tampered / empty pin store -> FAIL-CLOSED with explicit error, NEVER falls back to TOFU!
+            foreach (string corruptContent in new[] {
+                "",
+                "garbage without header",
+                "[unknown]\n192.168.1.100=" + certA + "\n",
+                "[pins]\n192.168.1.100=NOT_VALID_HEX\n",
+                "[pins]\n999.999.999.999=" + certA + "\n",
+                "[pins]\n192.168.1.100=" + certA + "\n192.168.1.100=" + certB + "\n"
+            }) {
+                string corruptPath = Path.Combine(tmpDir, "corrupt-" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".ini");
+                File.WriteAllText(corruptPath, corruptContent, new UTF8Encoding(false));
+                Throws<InvalidDataException>(() => TlsPinStore.GetPin(host, corruptPath));
+                Throws<InvalidDataException>(() => TlsPinStore.SavePin(host, certA, corruptPath));
+                var cBad = new SamsungClient(host) { PinStorePath = corruptPath };
+                int badPrompts = 0;
+                Assert(!cBad.ValidateServerCertificate(certA, true, false, _ => { badPrompts++; return true; }, out mm, out stErr) &&
+                    badPrompts == 0 && stErr is InvalidDataException && string.IsNullOrEmpty(cBad.CertFingerprint),
+                    "FIX-09 archivio pin corrotto fallisce chiuso senza fallback TOFU");
+            }
+
+            // 6) Verify .gitignore excludes certs/ so no TV pin or IP is ever published to GitHub
+            string gitIgnore = File.ReadAllText(Path.Combine(Local.Root, ".gitignore"));
+            Assert(gitIgnore.Contains("certs/"), "FIX-09 .gitignore esclude certs/ dalla pubblicazione Git");
+        }
+
         static void HardwareDriverTests() {
             Near(Argyll.Parse(" Result is XYZ: 1.1 2.2e+1 3.3, Yxy: ...").Y, 22);
             Near(Argyll.Detect("  3 = 'usb: Datacolor Spyder5'"), 3);
@@ -3739,6 +3823,7 @@ namespace D65Cal {
                 Fix06JournalTests();
                 Fix07IdentityTests();
                 Fix08RollbackTests();
+                Fix09TlsPinTests();
                 HardwareDriverTests();
                 SamsungReadWriteTests();
                 GuardsAndExposureTests();
