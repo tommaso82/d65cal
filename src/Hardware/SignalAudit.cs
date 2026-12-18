@@ -130,6 +130,7 @@ namespace D65Cal {
     }
 
     public static class SignalAudit {
+        internal static bool SupportsHdrV2(uint flags) { return (flags & (1u << 4)) != 0; }
         const uint QDC_ONLY_ACTIVE_PATHS = 2;
         const int DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME = 1;
         const int DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO = 9;
@@ -485,7 +486,7 @@ namespace D65Cal {
                             gotV2 = true;
                             res.UsedColorInfoV2 = true;
                             res.ActiveColorMode = ac2.activeColorMode;
-                            res.HdrSupported = (ac2.value & 16) != 0 || (ac2.value & 1) != 0;
+                            res.HdrSupported = SupportsHdrV2(ac2.value);
                             res.HdrEnabled = ac2.activeColorMode == 2;
                             res.WcgEnforced = ac2.activeColorMode == 1;
                             res.ColorEncoding = ac2.colorEncoding;

@@ -2043,6 +2043,29 @@ namespace D65Cal {
             Throws<InvalidOperationException>(() => SamsungClient.ValidateSignalForCalibration("unknown", false));
         }
 
+        static void AuditWatchdogTests() {
+            var b = new ExposureBudget();
+            b.Arm(1, true, false, 45000);
+            Assert(b.Arm(44001, false, false, 120000) == 1000, "Patch tiepida non estende il budget");
+            b.Arm(44002, false, true, 120000);
+            b.InterruptBlack();
+            Assert(b.Arm(46000, true, false, 40000) == 0, "Dialogo non conta come nero");
+            b.Arm(46001, false, true, 120000);
+            Assert(b.Arm(47001, true, false, 40000) == 40000, "Reset a 1000 ms esatti");
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            using (var fired = new ManualResetEvent(false))
+            using (var guard = new ExposureGuard(() => clock.ElapsedMilliseconds, () => fired.Set())) {
+                long t = clock.ElapsedMilliseconds + 100;
+                Assert(guard.Schedule(t), "Deadline iniziale");
+                // No UI event pumping during this wait.
+                Assert(fired.WaitOne(2000) && clock.ElapsedMilliseconds >= t, "Scadenza indipendente dal thread UI");
+                Assert(!guard.Schedule(clock.ElapsedMilliseconds + 60000), "Nessun riarmo dopo scadenza");
+            }
+            Assert(!SignalAudit.SupportsHdrV2(1) && SignalAudit.SupportsHdrV2(16), "WCG da solo non implica HDR");
+            var cfg = new Setup { Hdr = true, Background = 100, Area = 100 };
+            Assert(!Patterns.Gray(cfg, 0).Hot(cfg), "Sfondo non esposto a campo pieno");
+        }
+
         static void RealTvSafetyHardeningTests() {
             const string tok = "q90t_safety_token";
 
@@ -2847,6 +2870,7 @@ namespace D65Cal {
             AuditPairTests();
             AuditRpcTests();
             AuditBackupTests();
+            AuditWatchdogTests();
             Q90RegressionTests();
                 BlackReferenceTests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");

@@ -366,7 +366,7 @@ namespace D65Cal {
         }
 
         public bool Hot(Setup c) {
-            return c.Hdr && Math.Max(Linear.Max, c.Decode(c.Signal(Back))) > 250.0;
+            return c.Hdr && Math.Max(Linear.Max, Area < 100 ? c.Decode(c.Signal(Back)) : 0) > 250.0;
         }
     }
 

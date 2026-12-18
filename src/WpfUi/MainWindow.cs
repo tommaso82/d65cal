@@ -1966,7 +1966,17 @@ namespace D65Cal {
                     AddLog(txtLiveAdvice.Text);
                 };
                 surface.Open();
+                if (cfg.Hdr) {
+                    var black = cfg.Clone();
+                    black.Constant = false;
+                    black.Area = 100;
+                    black.Background = 0;
+                    surface.PaintPatch(new Patch(black, "Pausa iniziale", V.Grey(black.Code(0))));
+                }
             });
+            // Every new HDR surface starts with a full black dwell, even after a rapid restart.
+            if (cfg.Hdr && cts.Token.WaitHandle.WaitOne(ExposureBudget.BlackDwellMs + 100))
+                cts.Token.ThrowIfCancellationRequested();
         }
 
         void CloseSurface() {
@@ -2334,7 +2344,8 @@ namespace D65Cal {
                     if (ct.WaitHandle.WaitOne(cfg.Delay)) ct.ThrowIfCancellationRequested();
                 };
                 engine.CoolDown = () => {
-                    var black = new Setup { Hdr = true, Limited = cfg.Limited, Area = 100, Master = cfg.Master, CLL = cfg.CLL };
+                    var black = cfg.Clone();
+                    black.Constant = false; black.Area = 100; black.Background = 0;
                     Dispatcher.Invoke(() => surface.PaintPatch(new Patch(black, "Pausa", V.Grey(cfg.Code(0)))));
                     if (ct.WaitHandle.WaitOne(1200)) ct.ThrowIfCancellationRequested();
                 };
