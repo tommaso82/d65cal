@@ -314,6 +314,7 @@ namespace D65Cal {
         }
 
         public List<Reading> Measure(IEnumerable<Patch> seq, string phase) {
+            C.ValidateSdrReference();
             var patches = seq.ToList();
             TotalPatchCount = patches.Count;
             var list = new List<Reading>();
@@ -643,6 +644,7 @@ namespace D65Cal {
             if (C.Repeat < 2) throw new InvalidOperationException("La calibrazione automatica richiede almeno 2 repliche per stimare il rumore.");
             if (tv == null) throw new ArgumentNullException("tv");
             if (C.Hardware != tv.IsRealHardware || (tv.IsRealHardware && (C.PatternOnly || Meter == null || Meter is VirtualTv))) throw new InvalidOperationException("Controllore non corrispondente all'hardware.");
+            C.ValidateSdrReference();
 
             Trials = 0;
             PatchReads = 0;
@@ -654,6 +656,7 @@ namespace D65Cal {
             if (!C.Hdr && C.RelativeSdr) {
                 EmitProgress("Ancoraggio SDR", "Misura bianco 100% e nero 0% reali (Relative Y)", 0, 5, 0);
                 AnchorSdr(true, true); // AutoCal always uses strict multi-sample anchor
+                C.ValidateSdrReference();
             }
             var independent = Patterns.Fit(C, true);
             int[] state = tv.Snapshot();

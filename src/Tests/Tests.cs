@@ -328,6 +328,69 @@ namespace D65Cal {
             }
         }
 
+        static void Fix03Bt1886Tests() {
+            var inv = CultureInfo.InvariantCulture;
+            // 1) Golden BT1886 256 x 7 pairs from W0.5 must be bit-identical
+            string goldenBtPath = Path.Combine(Local.Root, @"validation\baseline\golden-bt1886.tsv");
+            Assert(File.Exists(goldenBtPath), "FIX-03 golden-bt1886.tsv W0.5 presente");
+            int btPts = 0;
+            foreach (string rawLine in File.ReadLines(goldenBtPath)) {
+                if (string.IsNullOrWhiteSpace(rawLine) || rawLine.StartsWith("#") || rawLine.StartsWith("white\t")) continue;
+                string[] f = rawLine.Split('\t');
+                double w = double.Parse(f[0], inv);
+                double b = double.Parse(f[1], inv);
+                int code = int.Parse(f[2], inv);
+                double exp = double.Parse(f[3], inv);
+                double got = Science.BT1886(code / 255.0, w, b);
+                if (BitConverter.DoubleToInt64Bits(got) != BitConverter.DoubleToInt64Bits(exp)) {
+                    throw new Exception("FIX-03 golden mismatch at W=" + w + " B=" + b + " code=" + code);
+                }
+                btPts++;
+            }
+            Assert(btPts == 256 * 7, "FIX-03 golden BT1886 (1792 punti inclusa black=0) bit-identico");
+
+            // 2) black == 0 remains valid pure power-law 2.4
+            Near(Science.BT1886(0.0, 120.0, 0.0), 0.0, 1e-12);
+            Near(Science.BT1886(1.0, 120.0, 0.0), 120.0, 1e-12);
+            Near(Science.BT1886(0.5, 100.0, 0.0), 100.0 * Math.Pow(0.5, 2.4), 1e-12);
+
+            // 3) Invalid black/white rejected cleanly in BT1886, ValidateBlackWhite, Setup.Decode, Setup.Encode
+            Throws<ArgumentException>(() => Science.BT1886(0.5, 50.0, 50.0));
+            Throws<ArgumentException>(() => Science.BT1886(0.5, 10.0, 50.0));
+            Throws<ArgumentOutOfRangeException>(() => Science.BT1886(0.5, 0.0, 0.0));
+            Throws<ArgumentOutOfRangeException>(() => Science.BT1886(0.5, -10.0, 0.0));
+            Throws<ArgumentOutOfRangeException>(() => Science.BT1886(0.5, 100.0, -0.01));
+            Throws<ArgumentOutOfRangeException>(() => Science.BT1886(0.5, double.NaN, 0.01));
+            Throws<ArgumentOutOfRangeException>(() => Science.BT1886(0.5, double.PositiveInfinity, 0.01));
+            Throws<ArgumentOutOfRangeException>(() => Science.BT1886(0.5, 100.0, double.NaN));
+            Throws<ArgumentOutOfRangeException>(() => Science.BT1886(0.5, 100.0, double.PositiveInfinity));
+            Throws<ArgumentOutOfRangeException>(() => Science.BT1886(0.5, 100.0, double.NegativeInfinity));
+
+            // Setup.Encode & Setup.Decode aligned with BT1886 validation (no silent 0.0 return!)
+            var badCfg = new Setup { Hdr = false, RelativeSdr = false, Gamma = 0.0, White = 10.0, Black = 50.0 };
+            Throws<ArgumentException>(() => badCfg.Decode(0.5));
+            Throws<ArgumentException>(() => badCfg.Encode(5.0));
+            var badEq = new Setup { Hdr = false, RelativeSdr = false, Gamma = 0.0, White = 20.0, Black = 20.0 };
+            Throws<ArgumentException>(() => badEq.Encode(10.0));
+            var badPower = new Setup { Hdr = false, RelativeSdr = false, Gamma = 2.2, White = 0.0, Black = 0.0 };
+            Throws<ArgumentOutOfRangeException>(() => badPower.Decode(0.5));
+            Throws<ArgumentOutOfRangeException>(() => badPower.Encode(10.0));
+
+            // 4) Pre-flight rejects invalid configs BEFORE generating patches, measuring, or touching TV
+            Throws<ArgumentException>(() => Patterns.Series(badCfg, 1));
+            Throws<ArgumentException>(() => Patterns.Fit(badCfg, true));
+            var preflightEng = new Engine { C = badCfg, Meter = new VirtualTv(new Setup()) };
+            Throws<ArgumentException>(() => preflightEng.Measure(new Patch[0], "Prima"));
+            var preflightTv = new VirtualTv(new Setup());
+            Throws<ArgumentException>(() => preflightEng.Auto(preflightTv, "", true));
+
+            // 5) Offline VirtualTv with valid BT1886 (including black=0) works normally
+            var zeroBlackCfg = new Setup { Hdr = false, RelativeSdr = false, Gamma = 0.0, White = 100.0, Black = 0.0 };
+            var vtvZero = new VirtualTv(zeroBlackCfg) { Noise = 0.0 };
+            V rdZero = vtvZero.Read(Patterns.Gray(zeroBlackCfg, 50), CancellationToken.None);
+            Assert(rdZero.Y > 10.0 && rdZero.Y < 40.0, "FIX-03 VirtualTv offline con black=0 funziona correttamente");
+        }
+
         static void HardwareDriverTests() {
             Near(Argyll.Parse(" Result is XYZ: 1.1 2.2e+1 3.3, Yxy: ...").Y, 22);
             Near(Argyll.Detect("  3 = 'usb: Datacolor Spyder5'"), 3);
@@ -3069,6 +3132,7 @@ namespace D65Cal {
                 ScienceTests();
                 Fix01CctDuvTests();
                 Fix02MatrixInvertTests();
+                Fix03Bt1886Tests();
                 HardwareDriverTests();
                 SamsungReadWriteTests();
                 GuardsAndExposureTests();

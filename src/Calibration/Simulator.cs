@@ -88,7 +88,10 @@ namespace D65Cal {
             v = Science.Clamp(v, 0.0, 1.0);
             if (C.Hdr) return Science.Nits(v);
             double g = C.EffectiveGamma;
-            return g == 0.0 ? Science.BT1886(v, PanelWhite, PanelBlack) : PanelWhite * Math.Pow(v, g);
+            if (g == 0.0) return Science.BT1886(v, PanelWhite, PanelBlack);
+            if (double.IsNaN(PanelWhite) || double.IsInfinity(PanelWhite) || PanelWhite <= 0.0)
+                throw new ArgumentOutOfRangeException("PanelWhite", "Luminanza di bianco pannello non valida.");
+            return PanelWhite * Math.Pow(v, g);
         }
 
         public V Read(Patch p, CancellationToken cancel) {

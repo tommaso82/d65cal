@@ -126,6 +126,7 @@ namespace D65Cal {
         }
 
         public static List<Patch> Fit(Setup c, bool verify) {
+            c.ValidateSdrReference();
             var list = new List<Patch>();
             double[] levels = c.Hdr
                 ? (verify ? new double[] { 1.5, 6, 16, 40, 85, 155 } : new double[] { 1, 3, 10, 25, 50, 100, 180 })
@@ -140,6 +141,7 @@ namespace D65Cal {
         }
 
         public static List<Patch> Series(Setup c, int kind) {
+            c.ValidateSdrReference();
             var list = new List<Patch>();
             double lev = c.ColorReferenceLevel;
             switch (kind) {

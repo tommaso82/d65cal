@@ -236,9 +236,23 @@ namespace D65Cal {
             return 10000.0 * Math.Pow(Math.Max(0.0, t - C1) / (C2 - C3 * t), 1.0 / M1);
         }
 
+        public static void ValidateBlackWhite(double white, double black) {
+            if (double.IsNaN(white) || double.IsInfinity(white) || white <= 0.0) {
+                throw new ArgumentOutOfRangeException("white", "Luminanza di bianco non valida: " + white.ToString("R", CultureInfo.InvariantCulture));
+            }
+            if (double.IsNaN(black) || double.IsInfinity(black) || black < 0.0) {
+                throw new ArgumentOutOfRangeException("black", "Luminanza di nero non valida: " + black.ToString("R", CultureInfo.InvariantCulture));
+            }
+            if (black >= white) {
+                throw new ArgumentException("Misure non valide: nero (" + black.ToString("R", CultureInfo.InvariantCulture) +
+                    ") >= bianco (" + white.ToString("R", CultureInfo.InvariantCulture) + "). Impossibile generare target BT.1886.");
+            }
+        }
+
         public static double BT1886(double x, double white, double black) {
-            double b = Math.Pow(Math.Max(0.0, black), 1.0 / 2.4);
-            return Math.Pow(b + (Math.Pow(Math.Max(0.0, white), 1.0 / 2.4) - b) * Clamp(x, 0.0, 1.0), 2.4);
+            ValidateBlackWhite(white, black);
+            double b = Math.Pow(black, 1.0 / 2.4);
+            return Math.Pow(b + (Math.Pow(white, 1.0 / 2.4) - b) * Clamp(x, 0.0, 1.0), 2.4);
         }
 
         public static double Code(double e, bool hdr, bool limited) {

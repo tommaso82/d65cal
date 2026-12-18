@@ -267,23 +267,45 @@ namespace D65Cal {
             }
         }
 
+        public void ValidateSdrReference() {
+            if (Hdr) return;
+            double w = EffectiveWhite;
+            double bl = EffectiveBlack;
+            if (IsBt1886) {
+                Science.ValidateBlackWhite(w, bl);
+            } else if (double.IsNaN(w) || double.IsInfinity(w) || w <= 0.0) {
+                throw new ArgumentOutOfRangeException("White", "Luminanza di bianco non valida: " + w.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
+            }
+        }
+
         public double Decode(double v) {
             v = Science.Clamp(v, 0.0, 1.0);
             if (Hdr) return Science.Nits(v);
             double w = EffectiveWhite;
             double bl = EffectiveBlack;
             double g = EffectiveGamma;
-            return g == 0.0 ? Science.BT1886(v, w, bl) : w * Math.Pow(v, g);
+            if (g == 0.0) return Science.BT1886(v, w, bl);
+            if (double.IsNaN(w) || double.IsInfinity(w) || w <= 0.0) {
+                throw new ArgumentOutOfRangeException("White", "Luminanza di bianco non valida: " + w.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
+            }
+            return w * Math.Pow(v, g);
         }
 
         public double Encode(double n) {
             if (Hdr) return Science.PQ(n);
             double w = EffectiveWhite;
             double g = EffectiveGamma;
-            if (g > 0.0) return w > 0.0 ? Math.Pow(Math.Max(0.0, n) / w, 1.0 / g) : 0.0;
-            double b = Math.Pow(Math.Max(0.0, EffectiveBlack), 1.0 / 2.4);
-            double wp = Math.Pow(Math.Max(0.0, w), 1.0 / 2.4);
-            return (wp > b) ? (Math.Pow(Math.Max(0.0, n), 1.0 / 2.4) - b) / (wp - b) : 0.0;
+            if (g > 0.0) {
+                if (double.IsNaN(w) || double.IsInfinity(w) || w <= 0.0) {
+                    throw new ArgumentOutOfRangeException("White", "Luminanza di bianco non valida: " + w.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
+                }
+                return Math.Pow(Math.Max(0.0, n) / w, 1.0 / g);
+            }
+            double bl = EffectiveBlack;
+            Science.ValidateBlackWhite(w, bl);
+            double b = Math.Pow(bl, 1.0 / 2.4);
+            double wp = Math.Pow(w, 1.0 / 2.4);
+            return (Math.Pow(Math.Max(0.0, n), 1.0 / 2.4) - b) / (wp - b);
         }
 
         public double Code(double v) { return Science.Code(v, Hdr, Limited); }
