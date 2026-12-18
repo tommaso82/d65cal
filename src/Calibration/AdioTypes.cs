@@ -417,11 +417,29 @@ namespace D65Cal {
         public double PredictedErrYRefPct = double.NaN;
         public double ObservedErrYRefPct = double.NaN;
         public double ObservedDeltaAbsErrYRefPp = double.NaN;
-        public double ObservedDeltaWhitePct = double.NaN;
         public string LocalGuardMode = "";
         public double TrustRatioRho;
         public double VectorCoherenceError = double.NaN;
         public double CosineAlignment = double.NaN;
+
+        // Both displacement vectors start at the same measured residual, in 1000 * (u', v').
+        // Diagnostics only: missing predictions or discarded readings must not look like perfect fits.
+        internal void SetVectorDiagnostics(AdioObservation before, double predU, double predV, AdioObservation observed) {
+            VectorCoherenceError = CosineAlignment = double.NaN;
+            if (before == null || observed == null) return;
+            double pu = predU - before.ResU_Milli, pv = predV - before.ResV_Milli;
+            double ou = observed.ResU_Milli - before.ResU_Milli, ov = observed.ResV_Milli - before.ResV_Milli;
+            double predictedLength = Math.Sqrt(pu * pu + pv * pv);
+            double observedLength = Math.Sqrt(ou * ou + ov * ov);
+            if (double.IsNaN(predictedLength) || double.IsInfinity(predictedLength)
+                || double.IsNaN(observedLength) || double.IsInfinity(observedLength)) return;
+
+            double du = ou - pu, dv = ov - pv;
+            VectorCoherenceError = Math.Sqrt(du * du + dv * dv);
+            // Direction is undefined for a zero displacement, even if the absolute error is known.
+            if (predictedLength <= 1e-12 || observedLength <= 1e-12) return;
+            CosineAlignment = Science.Clamp((pu * ou + pv * ov) / (predictedLength * observedLength), -1.0, 1.0);
+        }
         public int TrustRadiusDelta;
         public double ConditionNumber;
         public int ModelRank;
@@ -452,7 +470,6 @@ namespace D65Cal {
                 { "predictedErrYRefPct", Clean(PredictedErrYRefPct) },
                 { "observedErrYRefPct", Clean(ObservedErrYRefPct) },
                 { "observedDeltaAbsErrYRefPp", Clean(ObservedDeltaAbsErrYRefPp) },
-                { "observedDeltaWhitePct", Clean(ObservedDeltaWhitePct) },
                 { "localGuardMode", LocalGuardMode },
                 { "rho", Clean(TrustRatioRho) },
                 { "vectorCoherenceError", Clean(VectorCoherenceError) },

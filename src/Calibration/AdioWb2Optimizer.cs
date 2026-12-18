@@ -324,7 +324,7 @@ namespace D65Cal {
 
                 AdioObservation obsCand = ExecuteCandidateProbe(
                     phaseTag, "Bootstrap", model, ire, baselineYPre, cand, curObs,
-                    double.NaN, double.NaN, double.NaN, 0, double.PositiveInfinity, 0,
+                    null, 0, double.PositiveInfinity, 0,
                     false, AdioGreenTrigger.None, localYGuardPct, initErrYRefPct, isHigh, true, visited);
 
                 if (obsCand != null && currentState.SameAs(cand)) {
@@ -417,7 +417,7 @@ namespace D65Cal {
 
                 AdioObservation obsCand = ExecuteCandidateProbe(
                     phaseTag, "AdioLattice", model, ire, baselineYPre, bestStrict.State, curObs,
-                    bestStrict.PredUvMilli, bestStrict.PredDriftYPct, bestStrict.PredErrYRefPct, trustRadius,
+                    bestStrict, trustRadius,
                     fit.ChromaticCond, fit.ChromaticRank, greenActive, greenTrigger,
                     localYGuardPct, initErrYRefPct, isHigh, true, visited);
 
@@ -487,7 +487,7 @@ namespace D65Cal {
 
             AdioObservation obsG = ExecuteCandidateProbe(
                 phaseTag, "GreenProbe", model, ire, baselineYPre, cand, curObs,
-                double.NaN, double.NaN, double.NaN, 1, double.PositiveInfinity, 0,
+                null, 1, double.PositiveInfinity, 0,
                 true, AdioGreenTrigger.PhotometricGuardPressure,
                 localYGuardPct, initErrYRefPct, isHigh, true, visited);
 
@@ -499,11 +499,14 @@ namespace D65Cal {
         AdioObservation ExecuteCandidateProbe(
             string phaseTag, string kind, AdioLocalModel model, double ire, double baselineYPre,
             AdioWb2State candidate, AdioObservation curObs,
-            double predUvMilli, double predDriftYPct, double predErrYRefPct, int trustRadius, double condNum, int modelRank,
+            LatticeCandidate prediction, int trustRadius, double condNum, int modelRank,
             bool greenActive, AdioGreenTrigger greenTrigger,
             double localYGuardPct, double initErrYRefPct, bool isHigh, bool enforceStrictTotalY,
             HashSet<string> visited) {
 
+            double predUvMilli = prediction == null ? double.NaN : prediction.PredUvMilli;
+            double predDriftYPct = prediction == null ? double.NaN : prediction.PredDriftYPct;
+            double predErrYRefPct = prediction == null ? double.NaN : prediction.PredErrYRefPct;
             AdioWb2State beforeState = currentState;
             visited.Add(StateKey(candidate));
             physicalMoves++;
@@ -563,7 +566,7 @@ namespace D65Cal {
                 ApplyStateTracked(beforeState);
             }
 
-            telemetry.Moves.Add(new AdioMoveRecord {
+            var move = new AdioMoveRecord {
                 MoveIndex = physicalMoves,
                 Phase = phaseTag,
                 Ire = ire,
@@ -589,7 +592,10 @@ namespace D65Cal {
                 ModelRank = modelRank,
                 GreenActive = greenActive,
                 GreenTrigger = greenTrigger.ToString()
-            });
+            };
+            if (prediction != null)
+                move.SetVectorDiagnostics(curObs, prediction.PredU, prediction.PredV, obsCand);
+            telemetry.Moves.Add(move);
             return obsCand;
         }
 
@@ -733,6 +739,7 @@ namespace D65Cal {
 
                     int ctrl = channels[ci];
                     var fit1D = model.FitBlock(curObs, new[] { ctrl });
+                    LatticeCandidate prediction = null;
                     int step;
                     if (fit1D.IsControlObserved(ctrl)) {
                         double ju = fit1D.J[0, ctrl];
@@ -750,7 +757,13 @@ namespace D65Cal {
                             var test = currentState.WithSingle(ctrl, currentState[ctrl] + step);
                             double pu, pv, pdy, pref;
                             fit1D.Predict(test, out pu, out pv, out pdy, out pref);
-                            if (guards.EvaluateLocalPhotometry(pref, pdy, initErrYRefPct, localYGuardPct, isHigh, true, 0.0).StrictAcceptable) break;
+                            if (guards.EvaluateLocalPhotometry(pref, pdy, initErrYRefPct, localYGuardPct, isHigh, true, 0.0).StrictAcceptable) {
+                                prediction = new LatticeCandidate {
+                                    State = test, PredU = pu, PredV = pv, PredUvMilli = Math.Sqrt(pu * pu + pv * pv),
+                                    PredDriftYPct = pdy, PredErrYRefPct = pref
+                                };
+                                break;
+                            }
                             hitPhotometricLimit = true;
                             step = step > 0 ? step - 1 : step + 1;
                         }
@@ -764,7 +777,7 @@ namespace D65Cal {
 
                     var obsCand = ExecuteCandidateProbe(
                         phaseTag, "SecantFallback", model, ire, baselineYPre, cand, curObs,
-                        double.NaN, double.NaN, double.NaN, Math.Abs(step), 1.0, 1,
+                        prediction, Math.Abs(step), 1.0, 1,
                         allowGreen, AdioGreenTrigger.None, localYGuardPct, initErrYRefPct, isHigh, true, visited);
 
                     if (obsCand != null && currentState.SameAs(cand)) {

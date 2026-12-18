@@ -4199,6 +4199,72 @@ namespace D65Cal {
             return max;
         }
 
+        static void AdioDiagnosticTests() {
+            // Nonzero origin: compare displacements, not directions from the target.
+            var before = new AdioObservation { ResU_Milli = 10, ResV_Milli = -4 };
+            var move = new AdioMoveRecord { Kind = "AdioLattice", Phase = "Gain", Reason = "Accepted", Accepted = true };
+            Action<double, double> observe = (u, v) => move.SetVectorDiagnostics(before, 13, 0,
+                new AdioObservation { ResU_Milli = 10 + u, ResV_Milli = -4 + v });
+            observe(3, 4);
+            Near(move.VectorCoherenceError, 0);
+            Near(move.CosineAlignment, 1);
+            observe(6, 8);
+            Near(move.VectorCoherenceError, 5);
+            Near(move.CosineAlignment, 1);
+            observe(-4, 3);
+            Near(move.VectorCoherenceError, Math.Sqrt(50));
+            Near(move.CosineAlignment, 0);
+            observe(-3, -4);
+            Near(move.VectorCoherenceError, 10);
+            Near(move.CosineAlignment, -1);
+            observe(0, 0);
+            Near(move.VectorCoherenceError, 5);
+            Assert(move.ToDto()["cosineAlignment"] == null, "Zero observed displacement has no direction");
+            move.SetVectorDiagnostics(before, 10, -4, before);
+            Near(move.VectorCoherenceError, 0);
+            Assert(double.IsNaN(move.CosineAlignment), "Zero prediction has no direction");
+            observe(double.NaN, 4);
+            Assert(move.ToDto()["vectorCoherenceError"] == null && move.ToDto()["cosineAlignment"] == null,
+                "Invalid vector is not a zero error");
+            observe(3, 4);
+            move.SetVectorDiagnostics(before, 13, 0, null);
+            Assert(double.IsNaN(move.VectorCoherenceError) && double.IsNaN(move.CosineAlignment),
+                "Discarded measurement has no model diagnostics");
+            observe(-3, -4);
+            var telemetry = new AdioTelemetry {
+                InitialWhiteNit = 100, FinalWhiteNit = 99, White100Reads = 1, DeltaWhitePct = -1
+            };
+            telemetry.Moves.Add(move);
+            using (var report = new Report(new Setup(), "ADIO diagnostics")) {
+                report.AdioTelemetry = telemetry;
+                report.Complete("OK");
+                string html = File.ReadAllText(report.FileName("report.html"));
+                string json = File.ReadAllText(report.FileName("adio-telemetry.json"));
+                Assert(html.Contains("100.00 → 99.00 nit (-1.00%)") && !html.Contains("<th>ΔW100</th>"),
+                    "W100 is a WB2 summary only");
+                Assert(html.Contains("<td>10.000</td><td>-1.000</td>") && html.Contains("Allineamento"),
+                    "HTML renders both diagnostics");
+                Assert(json.Contains("\"vectorCoherenceError\":10") && json.Contains("\"cosineAlignment\":-1")
+                    && json.Contains("\"deltaWhitePct\":-1") && !json.Contains("observedDeltaWhitePct"),
+                    "JSON exports per-move vectors and one final white");
+            }
+            using (var report = new Report(new Setup(), "ADIO missing white")) {
+                report.AdioTelemetry = new AdioTelemetry();
+                report.Complete("OK");
+                Assert(File.ReadAllText(report.FileName("report.html")).Contains("fine WB2</div><div class='val'>N/D"),
+                    "Missing W100 is never reported as zero drift");
+            }
+
+            var guards = AdioGuards.PreRegisteredSdrV1();
+            var recovery = guards.EvaluateLocalPhotometry(8.5, -2.18, 10.92, 3.5, false, true, 0);
+            Assert(recovery.Mode == AdioLocalGuardMode.ProgressiveRecovery && recovery.StrictAcceptable,
+                "Recovery can make progress from outside the target band");
+            Assert(!guards.EvaluateLocalPhotometry(11.5, 0.53, 10.92, 3.5, false, true, 0).HardAcceptable,
+                "Reject increasing target error during recovery");
+            Assert(!guards.EvaluateLocalPhotometry(5, -5.34, 10.92, 3.5, false, true, 0).HardAcceptable,
+                "Recovery still enforces local drift");
+        }
+
         static void AdioMathUnitTests() {
             // 1. Exact analytical XYZ -> (u', v') covariance propagation verified against central finite differences
             {
@@ -4340,6 +4406,16 @@ namespace D65Cal {
                 Assert(r1.Telemetry.FinalUv80Milli < 1.2 && r1.Telemetry.FinalUv30Milli < 2.0,
                     "C1 ADIO converged with asymmetric bounds & G compensation");
 
+                var telemetry = r1.Telemetry;
+                Assert(telemetry.White100Reads == 1 && telemetry.PatchReads ==
+                    telemetry.BaselineAndCrossReads + telemetry.CandidateProbes + telemetry.White100Reads,
+                    "Diagnostics need no additional probe reads");
+                Assert(telemetry.Moves.Any(m => m.Kind == "AdioLattice" && !double.IsNaN(m.VectorCoherenceError)
+                    && !double.IsNaN(m.CosineAlignment)), "Real model predictions reach move records");
+                Assert(telemetry.Moves.Where(m => m.Kind == "Bootstrap" || m.Kind == "GreenProbe")
+                    .All(m => double.IsNaN(m.VectorCoherenceError) && double.IsNaN(m.CosineAlignment)),
+                    "Exploratory moves never invent predictions");
+
                 // Resilient single unstable candidate drop
                 var rDrop = new AdioWb2Optimizer(mkSat(2), AdioGuards.PreRegisteredSdrV1()).Run(init, 80, 30, 123.0, CancellationToken.None);
                 Assert(rDrop.Telemetry.UnstableDrops == 1 && rDrop.Telemetry.FinalUv80Milli < 1.2,
@@ -4473,6 +4549,7 @@ namespace D65Cal {
                 FaseA1Tests();
                 FaseA2Tests();
                 FaseA3Tests();
+                AdioDiagnosticTests();
                 AdioMathUnitTests();
                 BenchHardeningQ90tLiveTests();
                 AdioBenchmark.RunAll(Assert);
