@@ -699,6 +699,8 @@ namespace D65Cal {
             for (int attempt = 1; attempt <= maxAttempts; attempt++) {
                 cancel.ThrowIfCancellationRequested();
                 try {
+                    if (!IsEq(ReadActiveContext(cancel), expectedContext))
+                        throw new IOException("Contesto cambiato prima della rilettura.");
                     RequireActiveGrid(key, cancel);
                     if (selector != null) CheckSelector(key, selector, cancel);
                     string live = ReadSingleValue(key, cancel);
@@ -800,6 +802,9 @@ namespace D65Cal {
             if (spec == null || !spec.Writable) {
                 throw new InvalidOperationException("Controllo non scrivibile: " + key);
             }
+            if (string.IsNullOrWhiteSpace(expectedContext) || expectedContext.Split('|').Length != 3 ||
+                expectedContext.Split('|').Any(part => string.IsNullOrWhiteSpace(part) || part == "?"))
+                throw new IOException("Contesto incompleto. Scrittura bloccata.");
             if (!string.IsNullOrEmpty(expectedContext)) {
                 string liveCtx = ReadActiveContext(cancel);
                 if (!string.Equals(liveCtx, expectedContext, StringComparison.OrdinalIgnoreCase)) {
@@ -1165,9 +1170,9 @@ namespace D65Cal {
         // without touching any calibration slider value. Strictly forbidden outside WriteUnlocked or an active
         // scoped grid-inspection pass, and always requires an explicit non-empty TV context check + readback verification.
         void RequireActiveGrid(string key, CancellationToken cancel) {
-            if (key == "colorSpace.Color" && !IsEq(ReadSingleValue("colorSpace", cancel), "Custom"))
+            if (key.StartsWith("colorSpace.", StringComparison.OrdinalIgnoreCase) && !IsEq(ReadSingleValue("colorSpace", cancel), "Custom"))
                 throw new IOException("Selettore CMS bloccato. Spazio colore Custom non attivo.");
-            if (key == "WB20P.Interval" && !IsEq(ReadSingleValue("WB20PointMode", cancel), "On"))
+            if (key.StartsWith("WB20P.", StringComparison.OrdinalIgnoreCase) && !IsEq(ReadSingleValue("WB20PointMode", cancel), "On"))
                 throw new IOException("Selettore WB20 bloccato. Modalità 20 punti non attiva.");
         }
 
@@ -1189,15 +1194,12 @@ namespace D65Cal {
             if (!string.Equals(liveCtx, expectedContext, StringComparison.OrdinalIgnoreCase)) {
                 throw new IOException("Contesto TV cambiato durante la lettura griglia (" + expectedContext + " → " + liveCtx + ").");
             }
-            RequireActiveGrid(selectorKey, cancel);
-            var spec = SamsungProtocol.FindSpec(selectorKey);
-            int id = Interlocked.Increment(ref serial);
-            var packet = SamsungProtocol.WritePacket(spec.Method, id, grant, new Fields { { spec.Key, targetValue } });
-            SendPacket(spec.Method, packet, cancel, null);
-            string confirmed = ReadSingleValue(spec.Key, cancel);
-            if (!IsEq(confirmed, targetValue)) {
-                throw new IOException("Impossibile posizionare il selettore " + selectorKey + " su " + targetValue + " (letto: " + (confirmed ?? "null") + ").");
-            }
+            if (!SamsungProtocol.FindSpec(selectorKey).AllowedValues.Contains(targetValue))
+                throw new ArgumentException("Selettore fuori intervallo.");
+            bool wrote;
+            WriteVerifiedIdempotentWithRetry(selectorKey, targetValue, expectedContext, cancel, null, out wrote);
+            if (!IsEq(ReadActiveContext(cancel), expectedContext))
+                throw new IOException("Contesto cambiato durante selezione griglia.");
         }
 
         public TvBackupRecord BuildBackupRecord(SamsungSnapshot snap, string stage, bool isComplete) {
@@ -1749,8 +1751,8 @@ namespace D65Cal {
                         }
                         if (string.IsNullOrEmpty(origInt) || !SamsungProtocol.FindSpec("WB20P.Interval").AllowedValues.Any(x => IsEq(x, origInt)))
                             throw new IOException("Selettore originale non disponibile.");
-                        foreach (var kv in expected.Wb20Grid.OrderBy(x => int.Parse(x.Key.TrimEnd('%'), CultureInfo.InvariantCulture))) {
-                            if (kv.Value == null || kv.Value.Length != 3) continue;
+                        foreach (var kv in expected.Wb20Grid.OrderBy(x => Array.IndexOf(SamsungProtocol.FindSpec("WB20P.Interval").AllowedValues, x.Key))) {
+                            if (kv.Value == null || kv.Value.Length != 3) throw new InvalidDataException("Terna RGB incompleta.");
                             SelectGridCursor("WB20P.Interval", kv.Key, expected.Context, cancel);
                             for (int ch = 0; ch < 3; ch++) {
                                 report.CheckedCount++;
@@ -1822,7 +1824,7 @@ namespace D65Cal {
                         if (string.IsNullOrEmpty(origAx) || !SamsungProtocol.FindSpec("colorSpace.Color").AllowedValues.Any(x => IsEq(x, origAx)))
                             throw new IOException("Selettore originale non disponibile.");
                         foreach (var kv in expected.CmsGrid.OrderBy(x => x.Key, StringComparer.Ordinal)) {
-                            if (kv.Value == null || kv.Value.Length != 3) continue;
+                            if (kv.Value == null || kv.Value.Length != 3) throw new InvalidDataException("Terna RGB incompleta.");
                             SelectGridCursor("colorSpace.Color", kv.Key, expected.Context, cancel);
                             for (int ch = 0; ch < 3; ch++) {
                                 report.CheckedCount++;
@@ -1914,6 +1916,33 @@ namespace D65Cal {
             }
         }
 
+        // A digest detects corruption, not an unsafe but internally consistent backup.
+        static void ValidateRestorableValues(TvBackupRecord backup) {
+            foreach (var item in backup.Values) {
+                var spec = SamsungProtocol.FindSpec(item.Key);
+                if (spec == null || !spec.Writable) continue;
+                int value;
+                if (spec.IsEnum ? !spec.AllowedValues.Any(x => IsEq(x, item.Value)) :
+                    (!int.TryParse(item.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out value)
+                     || value < spec.Min || value > spec.Max))
+                    throw new InvalidDataException("Valore non ripristinabile per " + spec.Key);
+            }
+            ValidateGridValues(backup, backup.Wb20Grid, "WB20PointMode", "WB20P.Interval", "WB20P.Red");
+            ValidateGridValues(backup, backup.CmsGrid, "colorSpace", "colorSpace.Color", "colorSpace.Red");
+        }
+
+        static void ValidateGridValues(TvBackupRecord backup, Dictionary<string, int[]> grid,
+            string mode, string selector, string channel) {
+            if (grid == null || grid.Count == 0) return;
+            if (!backup.Values.ContainsKey(mode) || !backup.Values.ContainsKey(selector))
+                throw new InvalidDataException("Stato di riposo mancante per " + selector);
+            var allowed = SamsungProtocol.FindSpec(selector).AllowedValues;
+            var spec = SamsungProtocol.FindSpec(channel);
+            if (grid.Any(kv => !allowed.Contains(kv.Key) || kv.Value == null || kv.Value.Length != 3 ||
+                kv.Value.Any(v => v < spec.Min || v > spec.Max)))
+                throw new InvalidDataException("Griglia non valida per " + selector);
+        }
+
         public int RestoreBackup(string filePath, CancellationToken cancel, Action<string> log, Action<string> progress = null) {
             using (Operation(cancel)) return RestoreBackupCore(filePath, cancel, log, progress);
         }
@@ -1922,6 +1951,7 @@ namespace D65Cal {
             if (!WriteUnlocked) throw new InvalidOperationException("Sbloccare la modalità scrittura TV per ripristinare il backup.");
             InvalidateRestore();
             var b = LoadBackup(filePath);
+            ValidateRestorableValues(b);
             int baseCnt = b.Values != null ? b.Values.Count : BaseRestoreOrder.Length;
             int wb20Cnt = b.Wb20Grid != null ? b.Wb20Grid.Count : 0;
             int cmsCnt = b.CmsGrid != null ? b.CmsGrid.Count : 0;
@@ -1977,9 +2007,9 @@ namespace D65Cal {
                         bool wOn;
                         tempWb20On = true; // Write-intent BEFORE RPC!
                         WriteVerifiedIdempotentWithRetry("WB20PointMode", "On", b.Context, opCancel, log, out wOn);
-                        foreach (var kv in b.Wb20Grid.OrderBy(x => int.Parse(x.Key.TrimEnd('%'), CultureInfo.InvariantCulture))) {
+                        foreach (var kv in b.Wb20Grid.OrderBy(x => Array.IndexOf(SamsungProtocol.FindSpec("WB20P.Interval").AllowedValues, x.Key))) {
                             opCancel.ThrowIfCancellationRequested();
-                            if (kv.Value == null || kv.Value.Length != 3) continue;
+                            if (kv.Value == null || kv.Value.Length != 3) throw new InvalidDataException("Terna RGB incompleta.");
                             if (progress != null) progress("Ripristino WB 20pt · " + kv.Key);
                             SelectGridCursor("WB20P.Interval", kv.Key, b.Context, opCancel);
                             for (int ch = 0; ch < 3; ch++) {
@@ -2040,7 +2070,7 @@ namespace D65Cal {
                         WriteVerifiedIdempotentWithRetry("colorSpace", "Custom", b.Context, opCancel, log, out wCs);
                         foreach (var kv in b.CmsGrid) {
                             opCancel.ThrowIfCancellationRequested();
-                            if (kv.Value == null || kv.Value.Length != 3) continue;
+                            if (kv.Value == null || kv.Value.Length != 3) throw new InvalidDataException("Terna RGB incompleta.");
                             if (progress != null) progress("Ripristino CMS · " + kv.Key);
                             SelectGridCursor("colorSpace.Color", kv.Key, b.Context, opCancel);
                             for (int ch = 0; ch < 3; ch++) {

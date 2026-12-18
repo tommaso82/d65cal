@@ -2096,6 +2096,33 @@ namespace D65Cal {
             Assert(n == m.WriteCount, "Nessuna scrittura reale in SIM");
         }
 
+        static void AuditGridTests() {
+            var ct = CancellationToken.None;
+            var m = new FaultableMockQ90T();
+            var tv = new SamsungClient(m.Handle, "mock_secret");
+            tv.SetWriteUnlocked(true);
+            m.Store["WB20PointMode"] = "On";
+            string ctx = tv.ReadActiveContext(ct);
+            int writes = 0;
+            m.OnAfterApply = (method, param, write) => {
+                if (write && method == "WB20P.IntervalControl" && ++writes == 1)
+                    throw new SocketException((int)SocketError.ConnectionReset);
+            };
+            tv.SelectGridCursor("WB20P.Interval", "15%", ctx, ct);
+            Assert(writes == 1 && (string)m.Store["WB20P.Interval"] == "15%", "ACK perso sul selettore, rilettura senza doppia scrittura");
+            m.OnAfterApply = null;
+            using (var rep = new Report(new Setup(), "Validazione preventiva")) {
+                string path = rep.FileName("grid.json");
+                var record = tv.SaveBackup(path, ct);
+                record.Wb20Grid["95%"][2] = 51;
+                tv.PersistVerifiedBackup(record, rep.FileName("invalid.json"));
+                m.Store["backlight"] = 1;
+                int n = m.WriteCount;
+                Throws<InvalidDataException>(() => tv.RestoreBackup(rep.FileName("invalid.json"), ct, null));
+                Assert(m.WriteCount == n, "Backup con digest corretto e nodo invalido rifiutato prima della prima scrittura");
+            }
+        }
+
         static void RealTvSafetyHardeningTests() {
             const string tok = "q90t_safety_token";
 
@@ -2902,6 +2929,7 @@ namespace D65Cal {
             AuditBackupTests();
             AuditWatchdogTests();
             AuditConsistencyTests();
+            AuditGridTests();
             Q90RegressionTests();
                 BlackReferenceTests();
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
