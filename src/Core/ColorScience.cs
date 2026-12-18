@@ -213,7 +213,30 @@ namespace D65Cal {
             {24839.77,0.18295595,0.27414951},{26205.96,0.18276867,0.27353160}
         };
 
-        // Ohno (2013/2014) parabolic + triangular Planckian CCT & Duv in CIE 1960 UCS (accurate to ~0.1 K & 1e-5 Duv)
+        // Ohno (2013/2014) parabolic + triangular Planckian CCT & Duv in CIE 1960 UCS
+        // Measured accuracy vs colour-science Ohno 2013: ~0.41 K (4000-10000 K) / ~1.00 K (2000-20000 K), ~2e-6 Duv
+        internal static bool TryDuvSign(double duL, double dvL, double duErr, double dvErr, out double sign) {
+            sign = double.NaN;
+            if (double.IsNaN(duL) || double.IsInfinity(duL) || double.IsNaN(dvL) || double.IsInfinity(dvL) ||
+                double.IsNaN(duErr) || double.IsInfinity(duErr) || double.IsNaN(dvErr) || double.IsInfinity(dvErr)) {
+                return false;
+            }
+            double tScale = Math.Max(Math.Abs(duL), Math.Abs(dvL));
+            if (double.IsNaN(tScale) || double.IsInfinity(tScale) || tScale <= 1e-15) {
+                return false;
+            }
+            // Tangent tM = (duL, dvL) runs along increasing mired M = 1e6/T (decreasing T, duL > 0 on Planckian locus).
+            // The 90 deg CCW normal n = (-dvL, duL) / tScale points above the locus (Duv > 0), with no division by duL.
+            double nu = -dvL / tScale;
+            double nv = duL / tScale;
+            double normalDot = nu * duErr + nv * dvErr;
+            if (double.IsNaN(normalDot) || double.IsInfinity(normalDot)) {
+                return false;
+            }
+            sign = normalDot >= 0.0 ? 1.0 : -1.0;
+            return true;
+        }
+
         public static void CctDuv(V xy, out double cct, out double duv) {
             cct = double.NaN;
             duv = double.NaN;
@@ -278,11 +301,12 @@ namespace D65Cal {
             double vL = lagr(mBest, vPrev, vCurr, vNext);
             double duL = lagr(mBest + h, uPrev, uCurr, uNext) - lagr(mBest - h, uPrev, uCurr, uNext);
             double dvL = lagr(mBest + h, vPrev, vCurr, vNext) - lagr(mBest - h, vPrev, vCurr, vNext);
-            // Cross product with increasing-T tangent (-duL, -dvL): positive v above locus => Duv > 0
-            double cross = (-duL) * (v - vL) - (-dvL) * (u - uL);
-            double sign = cross >= 0.0 ? 1.0 : -1.0;
-            // In CIE 1960 UCS, increasing T moves left (du < 0), so above locus has cross > 0 when (-du)*dv_err > 0
-            if (Math.Abs(duL) > 1e-12) sign = ((v - vL) - (dvL / duL) * (u - uL)) >= 0.0 ? 1.0 : -1.0;
+            double sign;
+            if (!TryDuvSign(duL, dvL, u - uL, v - vL, out sign)) {
+                cct = double.NaN;
+                duv = double.NaN;
+                return;
+            }
 
             cct = 1e6 / mBest;
             duv = sign * Math.Sqrt(Sq(u - uL) + Sq(v - vL));

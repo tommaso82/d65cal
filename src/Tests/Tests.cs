@@ -172,6 +172,81 @@ namespace D65Cal {
             Assert(!rLin.RollOff && rLin.IsStatisticValid && rRoll.RollOff && !rRoll.IsStatisticValid, "Separazione HDR PQ lineare vs Roll-Off");
         }
 
+        static void Fix01CctDuvTests() {
+            var inv = CultureInfo.InvariantCulture;
+            // 1) Golden 200x200 grid from W0.5 baseline must match bit-identically
+            string goldenPath = Path.Combine(Local.Root, @"validation\baseline\golden-cct-duv-200x200.tsv");
+            Assert(File.Exists(goldenPath), "FIX-01 golden grid W0.5 presente");
+            int checkedPts = 0;
+            foreach (string rawLine in File.ReadLines(goldenPath)) {
+                if (string.IsNullOrWhiteSpace(rawLine) || rawLine.StartsWith("#") || rawLine.StartsWith("x\t")) continue;
+                string[] f = rawLine.Split('\t');
+                double x = double.Parse(f[0], inv);
+                double y = double.Parse(f[1], inv);
+                double expCct = double.Parse(f[2], inv);
+                double expDuv = double.Parse(f[3], inv);
+                double cct, duv;
+                Science.CctDuv(new V(x, y, 1.0), out cct, out duv);
+                if (BitConverter.DoubleToInt64Bits(cct) != BitConverter.DoubleToInt64Bits(expCct) ||
+                    BitConverter.DoubleToInt64Bits(duv) != BitConverter.DoubleToInt64Bits(expDuv)) {
+                    throw new Exception("FIX-01 golden mismatch at (" + x + "," + y + "): got (" + cct.ToString("R", inv) + "," + duv.ToString("R", inv) + ") expected (" + expCct.ToString("R", inv) + "," + expDuv.ToString("R", inv) + ")");
+                }
+                checkedPts++;
+            }
+            Assert(checkedPts == 40000, "FIX-01 golden grid 200x200 (40000 punti) bit-identico");
+
+            // 2) Independent reference illuminants across range (above, below, and on Planckian locus)
+            double t, d;
+            // CIE D65 (+0.00321), D50 (+0.00319), Illuminant A (on locus ~0), above/below locus
+            Science.CctDuv(new V(0.3127, 0.3290, 1.0), out t, out d);
+            Assert(d > 0.0030 && d < 0.0034, "FIX-01 D65 sopra locus (Duv > 0)");
+            Science.CctDuv(new V(0.34570291, 0.3585386, 1.0), out t, out d);
+            Assert(d > 0.0030 && d < 0.0034, "FIX-01 D50 sopra locus (Duv > 0)");
+            // CIE Illuminant A (x=0.44757, y=0.40745) is on the Planckian locus (~2856 K)
+            Science.CctDuv(new V(0.44757, 0.40745, 1.0), out t, out d);
+            Assert(Math.Abs(t - 2856.0) < 3.0 && Math.Abs(d) < 1e-4, "FIX-01 Illuminante A sul locus (|Duv| vicino a 0)");
+            // Exact CIE 1960 UCS points directly on PlanckTable span (1500 K .. 20000 K): above (+dv) => Duv > 0, below (-dv) => Duv < 0, on locus => |Duv| < 1e-5
+            double[,] locusUv = {
+                { 0.35329484, 0.36042889 }, // ~1535 K (near v peak, dv/dM ~ 0)
+                { 0.25357092, 0.34869637 }, // ~2918 K
+                { 0.21158948, 0.32327811 }, // ~4984 K
+                { 0.20037785, 0.31026408 }, // ~6514 K
+                { 0.19032374, 0.29327564 }, // ~9997 K
+                { 0.18387170, 0.27705027 }  // ~20051 K
+            };
+            Func<double, double, V> uvToXy = (uVal, vVal) => {
+                double den = 2.0 * uVal - 8.0 * vVal + 4.0;
+                return new V(3.0 * uVal / den, 2.0 * vVal / den, 1.0);
+            };
+            for (int i = 0; i < locusUv.GetLength(0); i++) {
+                double u0 = locusUv[i, 0], v0 = locusUv[i, 1];
+                Science.CctDuv(uvToXy(u0, v0), out t, out d);
+                Assert(Math.Abs(d) < 1e-6, "FIX-01 punto sul locus #" + i + " ha |Duv| < 1e-6");
+                Science.CctDuv(uvToXy(u0, v0 + 0.005), out t, out d);
+                Assert(d > 0.0, "FIX-01 punto sopra locus #" + i + " ha Duv > 0");
+                Science.CctDuv(uvToXy(u0, v0 - 0.005), out t, out d);
+                Assert(d < 0.0, "FIX-01 punto sotto locus #" + i + " ha Duv < 0");
+            }
+
+            // 3) Unified geometric normal criterion: vertical tangents, sign regression vs old cross product, degenerate tangents
+            double s;
+            // Standard Planckian tangent (duL > 0, dvL < 0): above (+dvErr) => +1, old buggy (-duL)*dvErr - (-dvL)*duErr gave -1!
+            Assert(Science.TryDuvSign(7.13e-7, -1.0e-6, 0.0, 0.0032, out s) && s == 1.0, "FIX-01 normale geometrica sopra locus (+1)");
+            double oldBuggyCross = (-7.13e-7) * 0.0032 - (1.0e-6) * 0.0;
+            Assert((oldBuggyCross >= 0.0 ? 1.0 : -1.0) == -s, "FIX-01 regressione segno: il vecchio prodotto vettoriale aveva segno opposto");
+            // Vertical tangent upward (duL == 0, dvL > 0): 90 deg CCW normal is (-1, 0), so duErr < 0 => +1, duErr > 0 => -1 (independent of dvErr!)
+            Assert(Science.TryDuvSign(0.0, 1.0, -0.01, -0.5, out s) && s == 1.0, "FIX-01 tangente verticale (+dv): residuo ortogonale in u (-u => +1)");
+            Assert(Science.TryDuvSign(0.0, 1.0, 0.01, 0.5, out s) && s == -1.0, "FIX-01 tangente verticale (+dv): residuo ortogonale in u (+u => -1)");
+            // Vertical tangent downward (duL == 0, dvL < 0): 90 deg CCW normal is (+1, 0)
+            Assert(Science.TryDuvSign(0.0, -1.0, 0.01, -0.5, out s) && s == 1.0, "FIX-01 tangente verticale (-dv): residuo ortogonale in u (+u => +1)");
+            Assert(Science.TryDuvSign(0.0, -1.0, -0.01, 0.5, out s) && s == -1.0, "FIX-01 tangente verticale (-dv): residuo ortogonale in u (-u => -1)");
+            // Degenerate and non-finite tangents explicitly rejected
+            Assert(!Science.TryDuvSign(0.0, 0.0, 0.01, 0.01, out s) && double.IsNaN(s), "FIX-01 tangente nulla gestita esplicitamente");
+            Assert(!Science.TryDuvSign(1e-20, -1e-20, 0.01, 0.01, out s) && double.IsNaN(s), "FIX-01 tangente degenere gestita esplicitamente");
+            Assert(!Science.TryDuvSign(double.NaN, 1.0, 0.01, 0.01, out s), "FIX-01 tangente NaN gestita esplicitamente");
+            Assert(!Science.TryDuvSign(double.PositiveInfinity, 1.0, 0.01, 0.01, out s), "FIX-01 tangente infinita gestita esplicitamente");
+        }
+
         static void HardwareDriverTests() {
             Near(Argyll.Parse(" Result is XYZ: 1.1 2.2e+1 3.3, Yxy: ...").Y, 22);
             Near(Argyll.Detect("  3 = 'usb: Datacolor Spyder5'"), 3);
@@ -2911,6 +2986,7 @@ namespace D65Cal {
                 if (args.Length == 1 && args[0] == "--render") { RenderWpfPreviews(); return 0; }
                 Report.Archive = "verifiche";
                 ScienceTests();
+                Fix01CctDuvTests();
                 HardwareDriverTests();
                 SamsungReadWriteTests();
                 GuardsAndExposureTests();
