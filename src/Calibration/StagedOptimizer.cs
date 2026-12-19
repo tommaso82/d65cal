@@ -19,6 +19,7 @@ namespace D65Cal {
         public bool MapResponse, MapExtended, MapPanelLight, UseJointWb2;
         internal DisplayResponse PreviousMap;
         public NitGoal Nits;
+        public AdioIterations Iterations;
         public bool AskBeforeKeep;
         internal CalibrationOptions Copy() { return (CalibrationOptions)MemberwiseClone(); }
         public double Wb2HighIreSdr;
@@ -1057,6 +1058,21 @@ namespace D65Cal {
             LastJoint = null;
             LastNitRun = null;
             LastCms = null;
+            if (opts.UseJointWb2) {
+                if (opts.Iterations == null) {
+                    opts.Iterations = AdioIterations.Preset(1);
+                    if (opts.Nits != null) {
+                        opts.Iterations.Minutes = opts.Nits.Minutes;
+                        opts.Iterations.WbPasses = opts.Nits.Passes;
+                    }
+                }
+                opts.Iterations = opts.Iterations.Snapshot();
+                if (opts.Nits != null) {
+                    opts.Nits = opts.Nits.Copy();
+                    opts.Nits.Minutes = opts.Iterations.Minutes;
+                    opts.Nits.Passes = opts.Iterations.WbPasses;
+                }
+            }
             if (opts.JointColor && C.Limit < JointCms.MinimumTrials)
                 throw new InvalidOperationException(JointCms.BudgetMessage);
             if (opts.AskBeforeKeep && (ConfirmKeep == null || opts.DryRun || opts.MapResponse))
@@ -1121,6 +1137,10 @@ namespace D65Cal {
                 double preFloor = floor;
                 if (Log != null) Log(string.Format(CultureInfo.InvariantCulture, "Calibrazione a stadi avviata · RMS iniziale = {0:F4}", Before));
 
+                if (opts.UseJointWb2) {
+                    searchMinutes = opts.Iterations.Minutes;
+                    nitClock = Stopwatch.StartNew();
+                }
                 ResponseAxis light = opts.Nits == null ? null : StartNitCycle(tv, tx, opts, state, capWb2);
                 // ── STAGE 1: EOTF / Gamma & Shadow Detail (pure photometric objective + measured direction hint) ──
                 if (opts.RunEotf && Trials < C.Limit) {
@@ -1141,45 +1161,9 @@ namespace D65Cal {
                     if (opts.Nits != null) {
                         RunNitCycle(tv, tx, opts, state, expectedContext, light, lim, currentStage, totalStages);
                     } else if (!C.Hdr && opts.UseAdioWb2) {
-                        var guards = opts.AdioGuards ?? AdioGuards.PreRegisteredSdrV1();
-                        var initVals = new int[6];
-                        var minB = new int[6];
-                        var maxB = new int[6];
-                        for (int i = 0; i < 6; i++) {
-                            initVals[i] = state[i];
-                            minB[i] = tv.MinBound(i);
-                            maxB[i] = tv.MaxBound(i);
-                        }
-                        var initWb2 = new AdioWb2State(initVals, minB, maxB);
-                        // Respect overall stage trial cap inside ADIO budget without relaxing photometric guards
-                        var scopedGuards = new AdioGuards {
-                            MaxLocalY80DriftPct = guards.MaxLocalY80DriftPct,
-                            MaxLocalY30DriftPct = guards.MaxLocalY30DriftPct,
-                            MaxWhiteLossPct = guards.MaxWhiteLossPct,
-                            MaxPureEotfRegressionPp = guards.MaxPureEotfRegressionPp,
-                            MaxTotalYRegressionPp = guards.MaxTotalYRegressionPp,
-                            ProactiveGTriggerTotalYDeltaPp = guards.ProactiveGTriggerTotalYDeltaPp,
-                            TargetUv80Milli = guards.TargetUv80Milli,
-                            TargetUv30Milli = guards.TargetUv30Milli,
-                            NoiseStopMultiplier = guards.NoiseStopMultiplier,
-                            InitialTrustRadius = guards.InitialTrustRadius,
-                            MaxTrustRadius = guards.MaxTrustRadius,
-                            BootstrapStep = guards.BootstrapStep,
-                            MaxConditionNumber = guards.MaxConditionNumber,
-                            MaxPhysicalMoves = Math.Min(guards.MaxPhysicalMoves, Math.Max(0, lim - Trials)),
-                            MaxPatchReads = guards.MaxPatchReads,
-                            MaxRefinementMoves = guards.MaxRefinementMoves
-                        };
-                        bool jointOk = opts.UseJointWb2 && RunJoint(tv, tx, opts, state, expectedContext,
-                            scopedGuards, currentStage, totalStages);
-                        if (!jointOk) {
-                            scopedGuards.MaxPhysicalMoves = Math.Min(scopedGuards.MaxPhysicalMoves, lim - Trials);
-                            EmitProgress("Fase · WB 2 Punti (ADIO v1.2)", "Ottimizzazione inversa discreta SDR", currentStage, totalStages, 0, "m-u'v'");
-                            var eval = new EngineAdioEvaluator(this, tx, state, currentStage, totalStages);
-                            var solver = new AdioWb2Optimizer(eval, scopedGuards);
-                            var adioRes = solver.Run(initWb2, hiIre, loIre, PreAnchor != null ? PreAnchor.White : C.EffectiveWhite, Stop);
-                            LastAdioTelemetry = adioRes.Telemetry;
-                        }
+                        if (opts.UseJointWb2)
+                            RunFixedJoint(tv, tx, opts, state, expectedContext, lim, currentStage, totalStages);
+                        else RunAdaptiveWb(tv, tx, opts, state, lim, currentStage, totalStages, PreAnchor.White, 0);
                     } else {
                         var highPatch = new List<Patch> { C.Hdr ? Patterns.Gray(C, 100) : Patterns.Gray(C, hiIre) };
                         var lowPatch = new List<Patch> { C.Hdr ? Patterns.Gray(C, 10) : Patterns.Gray(C, loIre) };
@@ -1269,7 +1253,7 @@ namespace D65Cal {
                         if (C.ActiveGoal.Mode == WhiteMode.Range)
                             C.ActiveGoal.Target = C.ActiveGoal.Nearest(NitMeasure(tx, state, new[] {100}, "Riferimento CMS").White);
                     }
-                    RunJointCms(tv, tx, state, ++currentStage, totalStages);
+                    RunJointCms(tv, tx, state, ++currentStage, totalStages, opts.Iterations);
                 } else if (opts.RunCms && Trials < cmsLimit) {
                     VerifySignalBetweenStages("CMS 6 Assi");
                     tx.PrepareStage(false, true);
@@ -1296,6 +1280,8 @@ namespace D65Cal {
                         TuneLight(tx, light, state, white, C.Limit);
                     }
                     FreezeRange(state, tx, ref independent, ref preIndep);
+                }
+                if (opts.UseJointWb2) {
                     CheckNitTime();
                     nitClock = null; // Independent confirmation and recovery are outside the search budget.
                 }

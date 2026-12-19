@@ -6,7 +6,19 @@ using System.IO;
 using System.Linq;
 
 namespace D65Cal {
+    public sealed class CmsCandidate {
+        public int[] Delta;
+        public int ReadingId;
+        public double Predicted, Measured, Error;
+        public string Outcome;
+    }
+
     public sealed class CmsAxisFit {
+        public List<CmsCandidate> Attempts = new List<CmsCandidate>();
+        public int Updates;
+        public bool Unreliable, Reused, Fallback;
+        public string StopReason;
+        public V SelectedXYZ;
         public int Pass, Axis;
         public string Name, Decision;
         public int[] Center, Delta;
@@ -23,6 +35,8 @@ namespace D65Cal {
         public List<string> Decisions = new List<string>();
         public List<string> Verification = new List<string>();
         public int Passes, Trials, SelectedPass;
+        public string StopReason = "Interrotta";
+        public AdioIterations Limits;
         public int[] Wb, Initial, Selected;
         public double[] InitialErrors, SelectedErrors, AnchorErrors;
         public bool Accepted, Restored;
@@ -36,13 +50,14 @@ namespace D65Cal {
         internal const string BudgetMessage = "WB2 + CMS ADIO v2 richiede almeno 72 prove in Targets.";
         internal const double Target = 1.0;
         internal static int[] Predict(Setup c, V origin, V target, V[] slopes,
-            int[] lo, int[] hi, out double error) {
+            int[] lo, int[] hi, out double error, HashSet<int> seen = null) {
             var best = new int[3];
             error = c.Delta(origin, target);
             double bestCost = error;
             for (int r = lo[0]; r <= hi[0]; r++)
                 for (int g = lo[1]; g <= hi[1]; g++)
                     for (int b = lo[2]; b <= hi[2]; b++) {
+                        if (seen != null && seen.Contains(25*r + 5*g + b)) continue;
                         V xyz = origin + slopes[0] * r + slopes[1] * g + slopes[2] * b;
                         if (!Reading.ValidXYZ(xyz) || xyz.Y <= 0) continue;
                         double de = c.Delta(xyz, target);
@@ -90,17 +105,27 @@ namespace D65Cal {
             return rows;
         }
 
-        void CmsAxis(IControls tv, Transaction tx, int[] state, Patch patch, int pass, int stage, int stages) {
+        void CmsAxis(IControls tv, Transaction tx, int[] state, Patch patch, int pass, int stage, int stages, int limit) {
             int index = 8 + 3 * patch.Color;
             var one = new List<Patch> { patch };
             var center = CmsRead(tx, one, "base " + pass)[0];
             var fit = new CmsAxisFit { Name = Patterns.Six[patch.Color], Axis = patch.Color,
                 Pass = pass, Center = state.Skip(index).Take(3).ToArray(), BaseId = center.Id, Before = center.Delta };
+            var prior = LastCms.Fits.LastOrDefault(x => x.Axis == patch.Color);
             LastCms.Fits.Add(fit);
             EmitProgress("CMS ADIO v2", fit.Name + " · passaggio " + pass, stage, stages, center.Delta, "ΔE00");
-            if (center.Delta <= JointCms.Target) { fit.Decision = "Entro obiettivo"; return; }
+            if (center.Delta <= JointCms.Target) { fit.Decision = fit.StopReason = AdaptiveSearch.Target; return; }
 
             int step = pass == 1 ? 2 : 1;
+            var policy = LastCms.Limits;
+            // Keep a local slope only when both the registers and a fresh optical
+            // measurement agree with the accepted colour from the preceding pass.
+            fit.Reused = prior != null && prior.Pass == LastCms.SelectedPass && prior.Selected &&
+                !prior.Unreliable && !prior.Fallback && prior.Center.Select((v,i) => v + prior.Delta[i]).SequenceEqual(fit.Center) &&
+                C.Delta(prior.SelectedXYZ, center.XYZ) <= Math.Max(0.15, center.Noise);
+            if (fit.Reused) fit.Slopes = (V[])prior.Slopes.Clone();
+            int[] safeStep = null;
+            double safeError = center.Delta;
             var lo = new int[3];
             var hi = new int[3];
             for (int i = 0; i < 3; i++) {
@@ -108,6 +133,10 @@ namespace D65Cal {
                 lo[i] = Math.Max(-step, tv.MinBound(k) - v);
                 hi[i] = Math.Min(step, tv.MaxBound(k) - v);
                 if (lo[i] == hi[i]) continue;
+                if (fit.Reused) {
+                    if (fit.Slopes[i].Norm == 0) lo[i] = hi[i] = 0;
+                    continue;
+                }
                 Reading[] samples = { center, center };
                 for (int side = 0; side < 2; side++) {
                     int d = side == 0 ? lo[i] : hi[i];
@@ -117,6 +146,11 @@ namespace D65Cal {
                         CmsWrite(tx, state, k, v + d);
                         Trials++; LastCms.Trials++;
                         samples[side] = CmsRead(tx, one, "mappa " + fit.Name + " " + "RGB"[i] + " " + d)[0];
+                        if (Math.Abs(d) == 1 && samples[side].Delta + AdaptiveSearch.Margin(samples[side].Noise) < safeError) {
+                            safeError = samples[side].Delta;
+                            safeStep = new int[3];
+                            safeStep[i] = d;
+                        }
                         CmsWrite(tx, state, k, v);
                     }
                     fit.ProbeIds[slot] = samples[side].Id;
@@ -129,27 +163,80 @@ namespace D65Cal {
                 fit.Slopes[i] = (samples[1].XYZ - samples[0].XYZ) * (1.0 / (hi[i] - lo[i]));
             }
 
-            double predicted;
-            fit.Delta = JointCms.Predict(C, center.XYZ, patch.Target, fit.Slopes, lo, hi, out predicted);
-            fit.Predicted = predicted;
-            if (predicted + Math.Max(0.05, center.Noise) >= center.Delta) {
-                fit.Decision = "Guadagno previsto insufficiente";
-                return;
+            var seen = new HashSet<int>();
+            Reading best = center;
+            int misses = 0;
+            fit.StopReason = AdaptiveSearch.Candidates;
+            for (int n = 0; n < policy.Candidates; n++) {
+                if (Trials >= limit) { fit.StopReason = AdaptiveSearch.Budget; break; }
+                double predicted;
+                var delta = JointCms.Predict(C, center.XYZ, patch.Target, fit.Slopes, lo, hi, out predicted, seen);
+                if (predicted + AdaptiveSearch.Margin(best.Noise) >= best.Delta) {
+                    fit.StopReason = misses == 0 ? AdaptiveSearch.Exhausted : AdaptiveSearch.Noise;
+                    break;
+                }
+                seen.Add(25*delta[0] + 5*delta[1] + delta[2]);
+                V expected = center.XYZ;
+                for (int i = 0; i < 3; i++) {
+                    CmsWrite(tx, state, index + i, fit.Center[i] + delta[i]);
+                    expected += fit.Slopes[i] * delta[i];
+                }
+                Trials++; LastCms.Trials++;
+                var candidate = CmsRead(tx, one, "prova " + fit.Name + " " + (n+1))[0];
+                var attempt = new CmsCandidate { ReadingId = candidate.Id, Delta = delta, Predicted = predicted,
+                    Measured = candidate.Delta, Error = C.Delta(candidate.XYZ, expected) };
+                fit.Attempts.Add(attempt);
+                double margin = AdaptiveSearch.Margin(Math.Max(best.Noise, candidate.Noise));
+                if (!(attempt.Error <= Math.Max(1.0, 3 * margin))) {
+                    fit.StopReason = attempt.Outcome = AdaptiveSearch.Model;
+                    fit.Unreliable = true;
+                    break;
+                }
+                AdaptiveSearch.Update(fit.Slopes, delta, candidate.XYZ - expected);
+                fit.Updates++;
+                if (candidate.Delta + margin < best.Delta) {
+                    best = candidate;
+                    misses = 0;
+                    fit.Delta = delta;
+                    fit.Predicted = predicted;
+                    fit.PredictionError = attempt.Error;
+                    attempt.Outcome = "Miglioramento locale";
+                    if (best.Delta <= JointCms.Target) { fit.StopReason = AdaptiveSearch.Target; break; }
+                } else {
+                    attempt.Outcome = AdaptiveSearch.Noise;
+                    if (++misses >= AdaptiveSearch.MaxMisses) { fit.StopReason = AdaptiveSearch.Stalled; break; }
+                }
             }
-            V expected = center.XYZ;
-            for (int i = 0; i < 3; i++) {
-                CmsWrite(tx, state, index + i, fit.Center[i] + fit.Delta[i]);
-                expected += fit.Slopes[i] * fit.Delta[i];
+
+            // CMS has no v1.2 solver. Only an observed one-tick probe can replace
+            // a repeatedly invalid joint model. Never spend the next colour's reserve.
+            if (fit.Unreliable && best == center && safeStep != null && Trials < limit &&
+                (pass == policy.CmsPasses || LastCms.Fits.Count(f => f.Axis == fit.Axis && f.Unreliable) > policy.Refinements)) {
+                fit.Fallback = true;
+                for (int i = 0; i < 3; i++) CmsWrite(tx, state, index + i, fit.Center[i] + safeStep[i]);
+                Trials++; LastCms.Trials++;
+                var direct = CmsRead(tx, one, "fallback " + fit.Name)[0];
+                var probe = new CmsCandidate { ReadingId = direct.Id, Delta = safeStep, Predicted = safeError,
+                    Measured = direct.Delta, Error = Math.Abs(direct.Delta - safeError), Outcome = "Fallback ±1 respinto" };
+                fit.Attempts.Add(probe);
+                if (direct.Delta + AdaptiveSearch.Margin(Math.Max(center.Noise, direct.Noise)) < center.Delta &&
+                    probe.Error <= Math.Max(0.15, direct.Noise)) {
+                    best = direct;
+                    fit.Delta = safeStep;
+                    fit.Predicted = safeError;
+                    fit.PredictionError = probe.Error;
+                    probe.Outcome = "Fallback ±1 riconfermato";
+                }
             }
-            Trials++; LastCms.Trials++;
-            var candidate = CmsRead(tx, one, "prova " + fit.Name)[0];
-            fit.CandidateId = candidate.Id;
-            fit.Measured = candidate.Delta;
-            fit.PredictionError = C.Delta(candidate.XYZ, expected);
-            fit.Selected = candidate.Delta + Math.Max(0.05, Math.Max(center.Noise, candidate.Noise)) < center.Delta;
-            fit.Decision = fit.Selected ? "Miglioramento locale" : "Prova respinta";
-            if (!fit.Selected)
-                for (int i = 0; i < 3; i++) CmsWrite(tx, state, index + i, fit.Center[i]);
+            fit.Selected = best != center;
+            if (fit.Fallback) CmsNote(fit.Name + " · " + fit.Attempts.Last().Outcome);
+            fit.Decision = (fit.Fallback ? "Fallback ±1 · " : "") +
+                (fit.Selected ? "Miglioramento locale · " : "Centro · ") + fit.StopReason;
+            fit.SelectedXYZ = best.XYZ;
+            fit.Measured = best.Delta;
+            fit.CandidateId = best.Id;
+            for (int i = 0; i < 3; i++)
+                CmsWrite(tx, state, index + i, fit.Center[i] + (fit.Selected ? fit.Delta[i] : 0));
         }
 
         static double CmsRms(List<Reading> rows) {
@@ -166,8 +253,8 @@ namespace D65Cal {
             return true;
         }
 
-        void RunJointCms(IControls tv, Transaction tx, int[] state, int stage, int stages) {
-            var run = LastCms = new CmsRun { Wb = state.Take(6).ToArray() };
+        void RunJointCms(IControls tv, Transaction tx, int[] state, int stage, int stages, AdioIterations limitsPlan) {
+            var run = LastCms = new CmsRun { Limits = limitsPlan, Wb = state.Take(6).ToArray() };
             var grays = new[] {30,80,100}.Select(l => Patterns.Gray(C, l)).ToList();
             var colors = Enumerable.Range(0,6).Select(i => Patterns.Colour75(C, i, 0.75)).ToList();
             var neutral = CmsRead(tx, grays, "WB2 fissato");
@@ -189,18 +276,27 @@ namespace D65Cal {
             run.Initial = run.Selected = state.Skip(8).Take(18).ToArray();
             var best = CmsRead(tx, colors, "iniziale");
             run.InitialErrors = run.SelectedErrors = best.Select(r => r.Delta).ToArray();
-            for (int pass = 1; pass <= 2; pass++) {
+            int refinements = 0;
+            run.StopReason = AdaptiveSearch.Passes;
+            for (int pass = 1; pass <= limitsPlan.CmsPasses; pass++) {
                 if (best.All(r => r.Delta <= JointCms.Target)) {
-                    CmsNote("Sei colori entro obiettivo sulla griglia di lavoro.");
+                    run.StopReason = AdaptiveSearch.Target;
                     break;
                 }
-                if (C.Limit - Trials < JointCms.SweepBudget) {
+                // Once the first sweep has been checked, revisit only axes with residuals.
+                // All six colours still participate in the cross-check after every sweep.
+                var active = colors.Where(p => pass == 1 || best[p.Color].Delta > JointCms.Target).ToArray();
+                if (C.Limit - Trials < active.Length * 7) {
                     if (pass == 1) throw new InvalidOperationException("Prove insufficienti per il CMS ADIO v2.");
                     CmsNote("Prove insufficienti per un altro passaggio completo.");
+                    run.StopReason = AdaptiveSearch.Budget;
                     break;
                 }
                 run.Passes = pass;
-                foreach (var color in colors) CmsAxis(tv, tx, state, color, pass, stage, stages);
+                for (int i = 0; i < active.Length; i++) {
+                    int reserve = (active.Length - 1 - i) * 7;
+                    CmsAxis(tv, tx, state, active[i], pass, stage, stages, C.Limit - reserve);
+                }
                 // Recheck all six, including those optimized earlier in this pass.
                 var rows = CmsRead(tx, colors, "controllo " + pass);
                 bool stable = CmsNeutral(neutral, CmsRead(tx, grays, "grigi " + pass));
@@ -218,6 +314,10 @@ namespace D65Cal {
                     run.SelectedPass = pass;
                     run.Selected = state.Skip(8).Take(18).ToArray();
                     run.SelectedErrors = best.Select(r => r.Delta).ToArray();
+                    if (best.All(r => r.Delta <= JointCms.Target)) {
+                        run.StopReason = AdaptiveSearch.Target;
+                        break;
+                    }
                 } else {
                     for (int i = 0; i < 18; i++) CmsWrite(tx, state, 8 + i, run.Selected[i]);
                     if (!CmsNeutral(neutral, CmsRead(tx, grays, "rientro WB2")))
@@ -225,10 +325,20 @@ namespace D65Cal {
                     var restored = CmsRead(tx, colors, "rientro colori");
                     if (restored.Where((r,i) => r.Delta > best[i].Delta + Math.Max(0.15, margin)).Any())
                         throw new InvalidOperationException("Recupero CMS non riconfermato.");
-                    if (!changed) break;
+                    var fits = run.Fits.Where(f => f.Pass == pass).ToList();
+                    bool suspect = fits.Any(f => f.Unreliable && !f.Fallback);
+                    if ((!changed && !suspect) || refinements >= limitsPlan.Refinements || pass == limitsPlan.CmsPasses) {
+                        run.StopReason = suspect ? AdaptiveSearch.Model : cross ? "Regressione colore" :
+                            !stable ? "Deriva WB2" : fits.Any(f => f.StopReason == AdaptiveSearch.Budget) ?
+                            AdaptiveSearch.Budget : AdaptiveSearch.Stalled;
+                        break;
+                    }
+                    refinements++;
+                    CmsNote("Rifinitura CMS a ±1 · " + refinements);
                 }
             }
             CmsReady(tx);
+            CmsNote("Fine CMS · " + run.StopReason);
         }
 
         // Keep the 56% gamut holdout and the 24 ColorChecker patches separate:

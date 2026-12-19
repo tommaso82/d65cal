@@ -16,7 +16,11 @@ namespace D65Cal {
     public sealed class JointRun {
         public string[] Controls;
         public DisplayResponse Profile;
-        public bool Reused, Selected;
+        public bool Reused, Selected, Unreliable, Fallback, AtTarget, Refinement;
+        public string StopReason = "Interrotta";
+        public int CandidateLimit, Updates;
+        public AdioIterations Limits;
+        public List<JointRun> Earlier;
         public string Reason = "Interrotta";
         public int Evaluated, MappingTrials, DecisionReads;
         public double InitialScore, InitialDe, InitialUv;
@@ -32,7 +36,7 @@ namespace D65Cal {
         readonly ResponseAxis[] axes;
         readonly int[] levels;
         readonly V[] targets, origin;
-        readonly V[,] slopes;
+        readonly V[][] slopes;
         readonly double[,] noise;
         readonly double white, margin;
         readonly int whiteIndex;
@@ -42,6 +46,8 @@ namespace D65Cal {
         readonly int[] actual;
         readonly int combinations;
         readonly Score initial;
+        readonly ResponseScan guardOrigin;
+        readonly double startingLoss;
         struct Score {
             public double Loss, De, Uv;
             public bool Allowed;
@@ -65,13 +71,14 @@ namespace D65Cal {
         }
 
         public JointWb2(Setup cfg, AdioGuards limits, double w0, ResponseAxis[] controls, int[] grid,
-            JointRun trace, CancellationToken token) {
+            JointRun trace, CancellationToken token, ResponseScan previousBest = null, ResponseScan firstCenter = null) {
+            guardOrigin = firstCenter;
             setup = cfg; guards = limits; white = w0; axes = controls; levels = grid; run = trace; stop = token;
             whiteIndex = Array.IndexOf(levels, 100);
             actual = new int[axes.Length];
             targets = levels.Select(l => Patterns.Gray(cfg, l).Target).ToArray();
             origin = levels.Select(l => run.Baseline.At(l).Vector()).ToArray();
-            slopes = new V[levels.Length, axes.Length];
+            slopes = levels.Select(l => new V[axes.Length]).ToArray();
             noise = new double[levels.Length, axes.Length];
             combinations = 1;
             for (int j = 0; j < axes.Length; j++) {
@@ -80,12 +87,15 @@ namespace D65Cal {
                 for (int i = 0; i < levels.Length; i++) {
                     var c = run.Profile.Jacobian.Single(x => x.Control == axes[j].Id && x.Level == levels[i]);
                     if (c.Step != axes[j].Radius) throw new InvalidOperationException("Passo diverso dalla mappa.");
-                    slopes[i,j] = new V(c.DX, c.DY, c.DZ);
+                    slopes[i][j] = new V(c.DX, c.DY, c.DZ);
                     noise[i,j] = c.SigmaUvMilli * c.SigmaUvMilli;
                 }
             }
             margin = Math.Max(0.05, 0.5 * Math.Sqrt(run.Baseline.Points.Average(p => p.SigmaUvMilli * p.SigmaUvMilli)));
             initial = Evaluate(origin);
+            // Recentring must improve the previous measured checkpoint as well as today's local centre.
+            startingLoss = previousBest == null ? initial.Loss :
+                Math.Min(initial.Loss, Evaluate(levels.Select(l => previousBest.At(l).Vector()).ToArray()).Loss);
             run.InitialScore = initial.Loss; run.InitialDe = initial.De; run.InitialUv = initial.Uv;
         }
 
@@ -103,7 +113,7 @@ namespace D65Cal {
             for (int i = 0; i < levels.Length; i++) {
                 V v = values[i];
                 if (!Reading.ValidXYZ(v) || !(v.Y > 0) || v.Y >= setup.Ceiling) return new Score();
-                V baseline = origin[i];
+                V baseline = guardOrigin == null ? origin[i] : guardOrigin.At(levels[i]).Vector();
                 if (relative) {
                     v = v * (setup.EffectiveWhite / w);
                     baseline = baseline * (setup.EffectiveWhite / start);
@@ -160,7 +170,7 @@ namespace D65Cal {
                     pred[i] = origin[i];
                     for (int j = 0; j < axes.Length; j++) {
                         int d = delta[j];
-                        pred[i] = pred[i] + slopes[i,j] * d;
+                        pred[i] = pred[i] + slopes[i][j] * d;
                         variance += noise[i,j] * d * d;
                     }
                 }
@@ -210,10 +220,9 @@ namespace D65Cal {
                 trial.Outcome = "Previsione inattendibile"; return false;
             }
             if (update) {
-                int norm2 = trial.Delta.Sum(v => v*v);
                 for (int i = 0; i < levels.Length; i++)
-                    for (int j = 0; j < axes.Length; j++)
-                        slopes[i,j] = slopes[i,j] + residual[i] * (0.5 * trial.Delta[j] / norm2);
+                    AdaptiveSearch.Update(slopes[i], trial.Delta, residual[i]);
+                run.Updates++;
             }
             double minGain = Math.Max(margin, 0.5 * Math.Sqrt(scan.Points.Average(p => p.SigmaUvMilli*p.SigmaUvMilli)));
             if (!score.Allowed) trial.Outcome = "Vincolo fotometrico · " + trial.GuardDetail;
@@ -223,17 +232,51 @@ namespace D65Cal {
             return false;
         }
 
+        bool AtTarget(ResponseScan scan) {
+            var s = Evaluate(levels.Select(l => scan.At(l).Vector()).ToArray(), scan);
+            if (!s.Allowed || s.De > (setup.ActiveGoal == null ? 1 : setup.ActiveGoal.MeanDe)) return false;
+            for (int i = 0; i < levels.Length; i++) {
+                V v = scan.At(levels[i]).Vector();
+                double scale = setup.ActiveGoal == null ? 1 : setup.EffectiveWhite / scan.At(100).Y;
+                if (setup.ActiveGoal != null && setup.Delta(v * scale, targets[i]) > setup.ActiveGoal.MaxDe) return false;
+                double tolerance = levels[i] == 30 ? guards.TargetUv30Milli : guards.TargetUv80Milli;
+                if (1000 * (Science.UV(v) - Science.UV(targets[i])).Norm > tolerance) return false;
+            }
+            return true;
+        }
+
         public bool Search(int limit, Func<string, ResponseScan> read) {
             JointTrial best = null;
+            int misses = 0;
+            run.CandidateLimit = limit;
+            run.StopReason = limit < run.Limits.Candidates ? AdaptiveSearch.Budget : AdaptiveSearch.Candidates;
+            if (AtTarget(run.Baseline)) {
+                run.AtTarget = true;
+                run.Reason = run.StopReason = AdaptiveSearch.Target;
+                return false;
+            }
             for (int n = 1; n <= limit; n++) {
-                double threshold = best == null ? initial.Loss : best.MeasuredScore;
+                double threshold = best == null ? startingLoss : best.MeasuredScore;
                 var trial = Next(threshold);
-                if (trial == null) break;
+                if (trial == null) {
+                    run.StopReason = misses > 0 ? AdaptiveSearch.Noise : AdaptiveSearch.Exhausted;
+                    break;
+                }
                 run.Trials.Add(trial);
                 Apply(trial.Delta);
                 trial.Measurement = read("Prova congiunta " + n);
-                if (Observe(trial, threshold, true)) best = trial;
-                if (trial.MaxErrorUv > 2 || trial.MaxErrorYPct > 2) break;
+                if (Observe(trial, threshold, true)) {
+                    best = trial;
+                    misses = 0;
+                    if (AtTarget(trial.Measurement)) { run.StopReason = AdaptiveSearch.Target; break; }
+                } else if (!(trial.MaxErrorUv <= 2 && trial.MaxErrorYPct <= 2)) {
+                    run.Unreliable = true;
+                    run.StopReason = AdaptiveSearch.Model;
+                    break;
+                } else if (++misses >= AdaptiveSearch.MaxMisses) {
+                    run.StopReason = AdaptiveSearch.Stalled;
+                    break;
+                }
             }
             if (best != null) {
                 Apply(best.Delta);
@@ -242,15 +285,19 @@ namespace D65Cal {
                         X = p.X, Y = p.Y, Z = p.Z }).ToList() };
                 run.Trials.Add(confirm);
                 confirm.Measurement = read("Conferma congiunta");
-                if (Observe(confirm, initial.Loss, false)) {
+                if (Observe(confirm, startingLoss, false)) {
                     run.SelectedDelta = (int[])best.Delta.Clone();
-                    run.Reason = "Configurazione congiunta riconfermata";
+                    run.AtTarget = AtTarget(confirm.Measurement);
+                    if (run.AtTarget) run.StopReason = AdaptiveSearch.Target;
+                    else if (run.StopReason == AdaptiveSearch.Target) run.StopReason = "Residuo alla conferma";
+                    run.Reason = "Configurazione congiunta riconfermata · " + run.StopReason;
                     return run.Selected = true;
                 }
+                run.Unreliable = !(confirm.MaxErrorUv <= 2 && confirm.MaxErrorYPct <= 2);
+                run.StopReason = run.Unreliable ? AdaptiveSearch.Model : "Conferma insufficiente";
             }
             Apply(new int[axes.Length]);
-            run.Reason = best != null ? "Conferma insufficiente" : run.Trials.Count > 0 ?
-                "Nessuna mossa confermata" : "Nessuna previsione vantaggiosa";
+            run.Reason = run.StopReason;
             return false;
         }
     }

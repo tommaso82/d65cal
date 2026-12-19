@@ -8,11 +8,11 @@ using System.Windows.Controls;
 
 namespace D65Cal {
     public sealed partial class MainWindow {
-        ComboBox calProfile, calLight, calResult, calSolver, calGrid;
+        ComboBox calProfile, calLight, calResult, calSolver, calGrid, calDepth;
         CheckBox stageEotf, stageWb, stageFine, stageCms, probeMap, measureBlack;
         TextBox nitWhite, nitLow, nitHigh, nitTol, nitWarn, nitMean, nitMeanWarn, nitMax, nitMaxWarn,
-            nitShape, nitShapeWarn, nitPasses, nitMinutes;
-        WrapPanel customStages, nitLimits;
+            nitShape, nitShapeWarn, nitPasses, nitMinutes, calCandidates, calCmsPasses, calRefinements;
+        WrapPanel customStages, nitLimits, iterationFields;
         TextBlock destination, preview, explanation;
         Button startCal;
         Expander advancedCal;
@@ -69,12 +69,9 @@ namespace D65Cal {
         }
 
         NitGoal ReadNitGoal(LightChoice light) {
-            double rounds = NitValue(nitPasses), minutes = NitValue(nitMinutes);
-            if (rounds != Math.Truncate(rounds) || rounds > 3 || minutes != Math.Truncate(minutes) || minutes > 120)
-                throw new FormatException("Usa da 1 a 3 passaggi e da 1 a 120 minuti interi.");
             var goal = new NitGoal { Warning = NitValue(nitWarn), MeanDe = NitValue(nitMean),
                 WarnMeanDe = NitValue(nitMeanWarn), MaxDe = NitValue(nitMax), WarnMaxDe = NitValue(nitMaxWarn),
-                Eotf = NitValue(nitShape), WarnEotf = NitValue(nitShapeWarn), Passes = (int)rounds, Minutes = (int)minutes };
+                Eotf = NitValue(nitShape), WarnEotf = NitValue(nitShapeWarn) };
             if (light == LightChoice.Range) {
                 goal.Low = NitValue(nitLow);
                 goal.High = NitValue(nitHigh);
@@ -84,6 +81,29 @@ namespace D65Cal {
                 goal.Tolerance = NitValue(nitTol);
             }
             return goal;
+        }
+
+        static int IterationValue(TextBox field, int min, int max) {
+            int value;
+            if (!int.TryParse(field.Text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out value) ||
+                value < min || value > max)
+                throw new FormatException(System.Windows.Automation.AutomationProperties.GetName(field) +
+                    " richiede un intero da " + min + " a " + max + ".");
+            return value;
+        }
+
+        void SetDepth() {
+            if (calDepth.SelectedIndex < 0 || calDepth.SelectedIndex == 3) return;
+            var it = AdioIterations.Preset(calDepth.SelectedIndex);
+            updatingPlan = true;
+            try {
+                nitPasses.Text = it.WbPasses.ToString();
+                nitMinutes.Text = it.Minutes.ToString();
+                calCandidates.Text = it.Candidates.ToString();
+                calCmsPasses.Text = it.CmsPasses.ToString();
+                calRefinements.Text = it.Refinements.ToString();
+            } finally { updatingPlan = false; }
+            UpdatePlan();
         }
 
         AutoCalPlan ReadPlan() {
@@ -98,6 +118,13 @@ namespace D65Cal {
         }
 
         CalibrationOptions OptionsFor(Setup cfg, AutoCalPlan plan) {
+            if (plan.Motor(cfg) == CalEngine.Joint) {
+                plan.Iterations = new AdioIterations {
+                    Candidates = IterationValue(calCandidates, 1, 20), WbPasses = IterationValue(nitPasses, 1, 5),
+                    CmsPasses = plan.HasCms ? IterationValue(calCmsPasses, 1, 5) : 1,
+                    Refinements = IterationValue(calRefinements, 0, 3), Minutes = IterationValue(nitMinutes, 1, 180)
+                };
+            }
             if (plan.UsesGoal(cfg)) plan.Goal = ReadNitGoal(plan.Light);
             var opts = plan.Build(cfg);
             if (opts.UseJointWb2 && opts.Nits == null) opts.PreviousMap = previousMap;
@@ -161,6 +188,9 @@ namespace D65Cal {
                 ShowField(calGrid, joint || plan.Map);
                 Visible(probeMap, plan.Map && setup.Hardware);
                 Visible(measureBlack, !plan.Map && !setup.Hdr && setup.RelativeSdr && !setup.OverrideSdrBlack);
+                ShowField(calDepth, joint);
+                Visible(iterationFields, joint);
+                ShowField(calCmsPasses, joint && plan.HasCms);
                 Visible(nitLimits, plan.UsesGoal(setup));
                 ShowField(nitTol, plan.Light != LightChoice.Range);
                 Visible(advancedCal, !setup.Hdr && (plan.Map || (plan.HasWb && plan.Profile != CalProfile.Quick) ||
@@ -225,6 +255,7 @@ namespace D65Cal {
             calGrid = Choice(choices, "Livelli della mappa", 170, "6 · estesa", "3 · base");
             measureBlack = ToggleField(choices, "Rimisura il nero finale");
             probeMap = ToggleField(choices, "Prova luce ±1 se disponibile");
+            calDepth = Choice(choices, "Ricerca ADIO v2", 140, "Rapida", "Bilanciata", "Approfondita", "Personalizzata");
             advanced.Children.Add(choices);
             nitLimits = new WrapPanel();
             nitTol = NumberField(nitLimits, "Tolleranza ± nit", "2", 92);
@@ -235,9 +266,18 @@ namespace D65Cal {
             nitMaxWarn = NumberField(nitLimits, "Avviso max", "3", 80);
             nitShape = NumberField(nitLimits, "EOTF %", "2");
             nitShapeWarn = NumberField(nitLimits, "Avviso EOTF %", "5", 95);
-            nitPasses = NumberField(nitLimits, "Passaggi WB2", "3", 88);
-            nitMinutes = NumberField(nitLimits, "Minuti ricerca", "45", 85);
             advanced.Children.Add(nitLimits);
+            iterationFields = new WrapPanel();
+            calCandidates = NumberField(iterationFields, "Candidati per mappa", "8", 124);
+            nitPasses = NumberField(iterationFields, "Passaggi WB2", "3", 92);
+            calCmsPasses = NumberField(iterationFields, "Passaggi CMS", "3", 92);
+            calRefinements = NumberField(iterationFields, "Rifiniture", "1", 78);
+            nitMinutes = NumberField(iterationFields, "Minuti ricerca", "90", 90);
+            foreach (var field in new[] {calCandidates, nitPasses, calCmsPasses, calRefinements, nitMinutes})
+                field.TextChanged += (s,e) => { if (!updatingPlan) calDepth.SelectedIndex = 3; };
+            calDepth.SelectionChanged += (s,e) => SetDepth();
+            calDepth.SelectedIndex = 1;
+            advanced.Children.Add(iterationFields);
             advancedCal = new Expander { Header = "Impostazioni avanzate", Content = advanced, Margin = new Thickness(0,3,0,4) };
             advancedCal.SetResourceReference(Control.ForegroundProperty, "TextSecondary");
             top.Children.Add(advancedCal);

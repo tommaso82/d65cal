@@ -38,7 +38,7 @@ namespace D65Cal {
             Assert(JointCms.Predict(c, target * 0.8, target, new V[3], new[] {-2,-2,-2}, new[] {2,2,2},
                 out err).All(x => x == 0), "CMS · modello piatto");
 
-            foreach (string mode in new[] {"keep","dry","cancel","failure","shift","cross","chart","confirm","edge","budget","flat","fixed","wb","grayShift","all","range","lost"}) {
+            foreach (string mode in new[] {"keep","dry","cancel","failure","shift","cross","chart","confirm","edge","budget","flat","fixed","wb","grayShift","all","range","lost","cmsRetry","cmsFallback","cmsDeep","cmsFast","cmsMany"}) {
                 var cfg = new Setup { Delay = 0, Hardware = true, White = 120, Gamma = 2.2, OverrideSdrBlack = true };
                 if (mode == "budget") cfg.Limit = JointCms.MinimumTrials;
                 var fake = new FaultableMockQ90T();
@@ -51,6 +51,7 @@ namespace D65Cal {
                     var tv = new SamsungTvControls(transport, cfg, cancel.Token);
                     var opts = JointOptions();
                     opts.RunCms = true;
+                    opts.Iterations = AdioIterations.Preset(mode == "cmsFast" ? 0 : mode == "cmsDeep" ? 2 : 1);
                     opts.DryRun = mode != "keep" && mode != "chart" && mode != "confirm";
                     if (mode != "fixed") opts.Nits = new NitGoal { Mode = mode == "range" ? WhiteMode.Range : WhiteMode.Measured };
                     bool confirm = false, lost = false, chartLeak = false;
@@ -60,7 +61,7 @@ namespace D65Cal {
                             throw new IOException("Scrittura CMS applicata, risposta persa");
                         }
                     };
-                    int charts = 0;
+                    int charts = 0, attempts = 0, redProbes = 0;
                     var meter = new ScriptedMeter { Next = (p, seq) => {
                         int red = Convert.ToInt32(fake.Store["R-Gain"]) - 10;
                         double tint = (red + 2) * 0.03;
@@ -74,7 +75,13 @@ namespace D65Cal {
                         }
                         if (mode == "shift" && active && p.Grey) tint += 0.08;
                         if (p.Color == 0) {
-                            tint += 0.10 * (3 + (mode == "flat" ? 0 : dx));
+                            tint += 0.10 * ((mode == "cmsDeep" ? 6 : 3) + (mode == "flat" ? 0 : dx));
+                            if (mode == "cmsMany") {
+                                int dy = fake.Cms["Red"][1] - original["Red"][1];
+                                int dz = fake.Cms["Red"][2] - original["Red"][2];
+                                tint = 0.10 * (2 + dx + dy + dz) + 0.038;
+                                if (redProbes == 6 && attempts == 0) tint += 0.032;
+                            }
                         }
                         if (mode == "cross" && dx != 0 && p.Color == 1) tint += 0.12;
                         if ((mode == "chart" || (mode == "confirm" && confirm)) && p.Name.StartsWith("CC ") && dx != 0)
@@ -83,6 +90,12 @@ namespace D65Cal {
                     }};
                     var e = new Engine { C = cfg, Meter = meter, Log = rep.Log, Stop = cancel.Token };
                     e.Record = (phase, r) => {
+                        if (phase.StartsWith("CMS mappa R ")) redProbes++;
+                        if (phase.StartsWith("CMS prova R ")) {
+                            attempts++;
+                            if (mode == "cmsFallback" || (mode == "cmsRetry" && attempts == 1))
+                                r.XYZ = r.XYZ * 0.80;
+                        }
                         rep.Record(phase, r);
                         if (phase == "Finale") confirm = true;
                         if (r.P.Name.StartsWith("CC ")) {
@@ -105,7 +118,7 @@ namespace D65Cal {
                     if (mode == "lost") Assert(lost, "Risposta persa dopo scrittura CMS");
                     if (mode == "budget") Assert(cms.Passes == 1 && cms.Trials == 42 &&
                         cms.Decisions.Any(x => x.Contains("insufficienti")), "CMS · limite globale prima della rifinitura");
-                    Assert(cms != null && (mode == "wb" || cms.Wb[0] == 8) && e.Trials <= cfg.Limit && cms.Passes <= 2,
+                    Assert(cms != null && (mode == "wb" || cms.Wb[0] == 8) && e.Trials <= cfg.Limit && cms.Passes <= opts.Iterations.CmsPasses,
                         "CMS · WB2 prima, limite rispettato " + mode);
                     Assert(e.Accepted == (mode == "keep") && cms.Accepted == e.Accepted, "CMS · esito " + mode);
                     if (!e.Accepted)
@@ -122,6 +135,18 @@ namespace D65Cal {
                         rep.Complete("OK");
                         Assert(new JavaScriptSerializer().Deserialize<CmsRun>(File.ReadAllText(rep.FileName("adio-cms.json"))).SelectedPass == 2 &&
                             File.ReadAllText(rep.FileName("report.html")).Contains("ADIO v2 · CMS"), "CMS · telemetria");
+                    }
+                    var reds = cms.Fits.Where(f => f.Axis == 0).ToArray();
+                    if (mode == "cmsFast") Assert(cms.Passes == 1 && cms.StopReason == AdaptiveSearch.Passes, "CMS · rapida");
+                    if (mode == "cmsDeep") Assert(cms.Passes == 5 && cms.SelectedPass == 5 &&
+                        reds.Skip(1).All(f => f.Reused) && cms.Selected[0] == 29, "CMS · ricentratura e riuso");
+                    if (mode == "cmsMany") Assert(reds[0].Attempts.Count >= 2 && reds[0].Updates >= 2,
+                        "CMS · candidati diversi sulla stessa mappa " + reds[0].Decision + " " + string.Join(" ", reds[0].Attempts.Select(t => t.Predicted + "/" + t.Measured + "/" + t.Error)));
+                    if (mode == "cmsRetry" || mode == "cmsFallback") {
+                        Assert(reds[0].Unreliable && !reds[0].Fallback && reds[0].Updates == 0 && !reds[1].Reused,
+                            "CMS · nuova mappa prima del fallback " + mode);
+                        Assert(reds[1].Selected && reds[1].Fallback == (mode == "cmsFallback") &&
+                            cms.SelectedPass >= 2, "CMS · esito rifinitura " + mode);
                     }
                     if (mode == "all") Assert(cms.Fits.Where(f => f.Pass == 1 && f.Selected).Count() == 6 &&
                         cms.Trials >= 42, "CMS · sei assi attivi");

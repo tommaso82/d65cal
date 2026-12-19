@@ -20,6 +20,7 @@ namespace D65Cal {
                     using (var rep = new Report(c, "ADIO v2 SIM")) {
                         var engine = new Engine { C = c, Meter = tv, Record = rep.Record, Log = rep.Log };
                         var opts = JointOptions();
+                        opts.Iterations = AdioIterations.Preset(0);
                         opts.MapExtended = extended;
                         opts.RunEotf = eotf;
                         engine.Auto(tv, rep.FileName("backup.json"), opts);
@@ -58,6 +59,7 @@ namespace D65Cal {
                 var c = cfg.Clone();
                 var tv = new VirtualTv(c);
                 var opts = JointOptions();
+                opts.Iterations = AdioIterations.Preset(0);
                 opts.PreviousMap = map;
                 opts.DryRun = true;
                 if (mode == "context") c.Area++;
@@ -89,7 +91,10 @@ namespace D65Cal {
                     if (mode == "reuse") Assert(j.Reused && j.MappingTrials == 0 && j.Selected, "V2 · riuso e controllo ottico");
                     if (mode == "context" || mode == "changed" || mode == "drift")
                         Assert(!j.Reused && j.MappingTrials == 13, "V2 · profilo scaduto " + mode);
-                    if (mode == "budget" || mode == "reject" || mode == "confirmation")
+                    if (mode == "budget")
+                        Assert(j.StopReason == AdaptiveSearch.Budget && !j.Selected && e.LastAdioTelemetry == null &&
+                            e.Trials == 0, "V2 · esaurimento budget non autorizza il fallback");
+                    if (mode == "reject" || mode == "confirmation")
                         Assert(!j.Selected && e.LastAdioTelemetry != null && e.Trials <= c.Limit, "V2 · fallback " + mode);
                     if (mode == "cancel" || mode == "fail") Assert(fired && e.LastAdioTelemetry == null, "V2 · arresto " + mode);
                 }

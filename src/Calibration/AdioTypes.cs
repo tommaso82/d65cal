@@ -73,6 +73,8 @@ namespace D65Cal {
         public int MaxPatchReads = 36;
         public int MaxRefinementMoves = 4;
 
+        internal AdioGuards Copy() { return (AdioGuards)MemberwiseClone(); }
+
         public static AdioGuards PreRegisteredSdrV1() {
             return new AdioGuards();
         }

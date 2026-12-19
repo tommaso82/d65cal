@@ -4691,6 +4691,7 @@ namespace D65Cal {
                 DisplayResponseTests();
                 JointWb2Tests();
                 JointCmsTests();
+                AdaptiveSearchTests();
                 NitCycleTests();
                 AutoCalPlanTests();
                 BenchHardeningQ90tLiveTests();

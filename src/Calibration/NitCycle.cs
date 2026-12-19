@@ -50,7 +50,7 @@ namespace D65Cal {
         public double Target = 120, Tolerance = 2, Warning = 5;
         public double MeanDe = 1, WarnMeanDe = 2, MaxDe = 2, WarnMaxDe = 3;
         public double Eotf = 2, WarnEotf = 5;
-        public int Passes = 3, Minutes = 45;
+        public int Passes = 3, Minutes = 90;
 
         static bool Band(double good, double warn) {
             return good > 0 && good <= warn && !double.IsInfinity(warn);
@@ -62,7 +62,7 @@ namespace D65Cal {
             if (c.Hdr || !c.RelativeSdr || !valid ||
                 !Band(Mode == WhiteMode.Range ? Warning : Tolerance, Warning) || !Band(MeanDe, WarnMeanDe) ||
                 !Band(MaxDe, WarnMaxDe) || !Band(Eotf, WarnEotf) || MaxDe < MeanDe || WarnMaxDe < WarnMeanDe ||
-                Passes < 1 || Passes > 3 || Minutes < 1 || Minutes > 120)
+                Passes < 1 || Passes > 5 || Minutes < 1 || Minutes > 180)
                 throw new InvalidOperationException("Target SDR non valido. Usa Relative Y, un bianco entro le soglie della sonda e limiti positivi e ordinati.");
         }
     }
@@ -89,16 +89,21 @@ namespace D65Cal {
         public List<JointRun> Maps = new List<JointRun>();
         public List<string> Decisions = new List<string>();
         public List<string> Verification = new List<string>();
-        public string Best;
+        public string Best, StopReason;
         public bool Accepted, DryRun, Restored;
     }
 
     public partial class Engine {
         public NitRun LastNitRun { get; private set; }
         Stopwatch nitClock;
+        int searchMinutes;
         void CheckNitTime() {
-            if (nitClock != null && nitClock.Elapsed.TotalMinutes >= LastNitRun.Goal.Minutes)
-                throw new TimeoutException("Tempo esaurito per la ricerca in nit. Ripristino del backup.");
+            if (nitClock != null && nitClock.Elapsed.TotalMinutes >= searchMinutes) {
+                if (LastNitRun != null) LastNitRun.StopReason = "Tempo esaurito";
+                if (LastCms != null) LastCms.StopReason = "Tempo esaurito";
+                else if (LastJoint != null) LastJoint.Reason = LastJoint.StopReason = "Tempo esaurito";
+                throw new TimeoutException("Tempo esaurito per la ricerca ADIO v2. Ripristino del backup.");
+            }
         }
 
         void NitNote(string text) {
@@ -217,7 +222,6 @@ namespace D65Cal {
             var axis = ((ITargetPanelLight)tv).BindTargetLight();
             if (axis == null) throw new InvalidOperationException("Luce pannello non verificata nel backup.");
             LastNitRun = new NitRun { Goal = opts.Nits, DryRun = opts.DryRun, InitialWhite = PreAnchor.White, CurrentLight = axis.Center, InitialLight = axis.Center };
-            nitClock = Stopwatch.StartNew();
             NitNote("Obiettivo della sessione · " + opts.Nits.Description());
             EmitProgress("Target SDR", "Regolazione iniziale del bianco", 0, 1, PreAnchor.White, "nit");
             TuneLight(tx, axis, state, PreAnchor.White, limit);
@@ -231,13 +235,16 @@ namespace D65Cal {
             int[] grid = ResponseLevels(opts);
             NitCheck best = NitMeasure(tx, state, grid, "Base ciclo");
             for (int pass = 1; pass <= goal.Passes; pass++) {
-                if (limit - Trials < 15) { NitNote("Budget insufficiente per una nuova mappa"); break; }
+                if (limit - Trials < (pass > 1 && LastJoint.Unreliable && !LastJoint.Selected ? RetryCost() : 15)) { NitNote(run.StopReason = AdaptiveSearch.Budget); break; }
                 EmitProgress("Target SDR", "Passaggio " + pass + " di " + goal.Passes, stage, stages, best.White, "nit");
-                var guards = AdioGuards.PreRegisteredSdrV1();
-                guards.MaxPhysicalMoves = Math.Min(guards.MaxPhysicalMoves, limit - Trials);
-                bool selected = RunJoint(tv, tx, opts, state, context, guards, stage, stages);
-                run.Maps.Add(LastJoint);
-                if (!selected) { NitNote(LastJoint.Reason); break; }
+                bool selected = RunJoint(tv, tx, opts, state, context, limit, stage, stages, run.Maps);
+                if (!selected && RetryModel(opts, run.Maps, limit)) continue;
+                if (!selected && LastJoint.Unreliable && !run.Maps.Any(h => h.Selected)) {
+                    var current = NitMeasure(tx, state, new[] {100}, "Bianco prima di v1.2");
+                    selected = RunAdaptiveWb(tv, tx, opts, state, limit, stage, stages, current.White,
+                        run.Maps.Sum(h => h.DecisionReads));
+                }
+                if (!selected) { NitNote(run.StopReason = LastJoint.Reason); break; }
                 var wb = NitMeasure(tx, state, grid, "WB2 " + pass);
                 TuneLight(tx, axis, state, wb.White, limit);
                 var check = wb.Light == run.CurrentLight ? wb : NitMeasure(tx, state, grid, "Dopo luce " + pass);
@@ -247,15 +254,17 @@ namespace D65Cal {
                 bool better = BetterNit(check, best, goal);
                 if (better) best = check;
                 if (!shifted && (!better || (check.MaxUv <= 1.2 && check.Rank(goal) == 0))) {
-                    NitNote(better ? "Bianco e scala stabili" : "Nessun ulteriore miglioramento");
+                    NitNote(run.StopReason = better ? "Bianco e scala stabili" : AdaptiveSearch.Stalled);
                     break;
                 }
+                if (LastJoint.Fallback) { NitNote(run.StopReason = "Fine fallback v1.2"); break; }
                 if (pass < goal.Passes && shifted && opts.RunEotf && limit - Trials >= 19) {
                     RunEotfStage(tv, tx, state, stage, stages, Math.Min(Trials + 8, limit - 15));
                     var revised = NitMeasure(tx, state, grid, "EOTF " + pass);
                     if (BetterNit(revised, best, goal)) best = revised;
                 }
             }
+            if (run.StopReason == null) NitNote(run.StopReason = AdaptiveSearch.Passes);
             run.Best = best.Phase;
             if (best.Light != run.CurrentLight || !state.Take(8).SequenceEqual(best.State)) {
                 NitNote("Recupero della migliore configurazione misurata · " + best.Phase);

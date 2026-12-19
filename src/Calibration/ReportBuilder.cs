@@ -255,18 +255,28 @@ namespace D65Cal {
                 b.Append("<div class='card'><h2>ADIO v2 · CMS</h2>");
                 b.AppendFormat(inv, "<p>{0} prove · passaggio scelto {1} (0 = base) · {2}</p>", Cms.Trials,
                     Cms.SelectedPass, Cms.Accepted ? "mantenuto" : Cms.Restored ? "backup ripristinato" : "esito non certificato");
-                b.Append("<table><tr><th>Passaggio</th><th>Asse</th><th>Δ RGB</th><th>ΔE00 base</th><th>Previsto</th><th>Misurato</th><th>Esito locale</th></tr>");
+                b.Append("<p>Arresto CMS · " + Html(Cms.StopReason) + "</p>");
+                b.Append("<table><tr><th>Passaggio</th><th>Asse</th><th>Tentativi</th><th>Δ RGB</th><th>ΔE00 base</th><th>Previsto</th><th>Misurato</th><th>Esito locale</th></tr>");
                 foreach (var fit in Cms.Fits)
-                    b.AppendFormat(inv, "<tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3:F2}</td><td>{4:F2}</td><td>{5:F2}</td><td>{6}</td></tr>",
+                    b.AppendFormat(inv, "<tr><td>{0}</td><td>{1}</td><td>{7}</td><td>{2}</td><td>{3:F2}</td><td>{4:F2}</td><td>{5:F2}</td><td>{6}</td></tr>",
                         fit.Pass, Html(fit.Name), fit.Delta == null ? "" : string.Join(", ", fit.Delta),
-                        fit.Before, fit.Predicted, fit.Measured, Html(fit.Decision ?? "interrotto"));
+                        fit.Before, fit.Predicted, fit.Measured, Html(fit.Decision ?? "interrotto"), fit.Attempts.Count);
                 b.Append("</table>");
                 foreach (string line in Cms.Decisions.Concat(Cms.Verification)) b.Append("<p>" + Html(line) + "</p>");
                 b.Append("</div>");
             }
             if (Joint != null) {
                 var j = Joint;
-                b.Append("<div class='card'><h2>ADIO v2 · selezione WB2" + (NitRun == null ? "" : " · ultimo tentativo") + "</h2><p>" + Html(j.Reason) + "</p>");
+                var history = NitRun != null ? NitRun.Maps : (j.Earlier ?? new List<JointRun>()).Concat(new[] {j}).ToList();
+                b.Append("<div class='card'><h2>ADIO v2 · selezione WB2</h2>");
+                if (j.Limits != null)
+                    b.AppendFormat(inv, "<p>Limiti · {0} candidati per mappa · {1} passaggi WB2 · {2} rifiniture · {3} minuti</p>",
+                        j.Limits.Candidates, j.Limits.WbPasses, j.Limits.Refinements, j.Limits.Minutes);
+                foreach (var h in history)
+                    b.AppendFormat(inv, "<p>{0} · {1} candidati · {2} aggiornamenti · {3}</p>",
+                        h.Refinement ? "Rifinitura WB2" : "Passaggio WB2",
+                        h.Trials.Count(t => t.Measurement != null && t.Measurement.Name.StartsWith("Prova")), h.Updates, Html(h.Reason));
+                b.Append("<h3>Ultima mappa WB2</h3>");
                 b.AppendFormat(inv, "<p>{0} · {1} configurazioni di mappatura · {2} combinazioni esaminate, incluse le rivalutazioni.</p>",
                     j.Reused ? "Mappa precedente riconfermata" : "Mappa della sessione", j.MappingTrials, j.Evaluated);
                 if (j.Controls != null) b.Append("<p>Ordine delle variazioni in tacche · " + Html(string.Join(", ", j.Controls)) + "</p>");
