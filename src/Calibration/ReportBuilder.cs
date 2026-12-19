@@ -26,6 +26,10 @@ namespace D65Cal {
         public SignalAuditResult SignalCheck;
         public DomainVerificationResult DomainVerification;
         public AdioTelemetry AdioTelemetry;
+        public DisplayResponse Response;
+        public List<Wb2Sample> Wb2Samples;
+        public DomainVerificationResult CandidateGate;
+        public string ReviewDecision;
         public string LutSessionSummary = "";
         int id;
 
@@ -127,6 +131,16 @@ namespace D65Cal {
                     Local.VerifiedOverwrite(FileName("signal-audit.json"), new JavaScriptSerializer().Serialize(dto));
                 } catch { }
             }
+            if (Response != null)
+                Local.VerifiedOverwrite(FileName("display-response.json"), new JavaScriptSerializer().Serialize(Response));
+            if (CandidateGate != null) {
+                try { Local.VerifiedOverwrite(FileName("candidate-verification.json"), new JavaScriptSerializer().Serialize(CandidateGate.ToDto())); }
+                catch (Exception ex) { Log("Esportazione candidata fallita · " + ex.Message); }
+            }
+            if (Wb2Samples != null && Wb2Samples.Count > 0) {
+                try { Local.VerifiedOverwrite(FileName("wb2-samples.json"), new JavaScriptSerializer().Serialize(Wb2Samples)); }
+                catch (Exception ex) { Log("Esportazione campioni WB2 fallita · " + ex.Message); }
+            }
             if (DomainVerification != null) {
                 try {
                     Local.VerifiedOverwrite(FileName("domain-verification.json"),
@@ -178,6 +192,30 @@ namespace D65Cal {
                 b.Append("<p class='" + LutSummaryClass(LutSessionSummary) + "' style='font-size:12.5px;margin:6px 0 0;font-weight:600'>" + Html(LutSessionSummary) + "</p>");
             }
             b.Append("</div>");
+
+            if (!string.IsNullOrEmpty(ReviewDecision))
+                b.Append("<div class='card'><h2>Decisione operatore</h2>" + Html(ReviewDecision) + "</div>");
+            if (Response != null) {
+                var m = Response;
+                b.Append("<div class='card'><h2>Risposta del display · SDR</h2>");
+                b.Append("<p>" + (m.Complete ? "Misure complete" : "Misure parziali") + " · " +
+                    (m.Restored ? "ripristino verificato" : "ripristino NON certificato") + "</p>");
+                if (m.Skipped.Count > 0) b.Append("<p>Controlli esclusi per limiti o indisponibilità · " + Html(string.Join(", ", m.Skipped)) + "</p>");
+                if (m.Complete) b.AppendFormat(inv, "<p>Scostamento massimo al ritorno · {0:F3} m-u′v′ · {1:F2}% Y</p>", m.MaxReturnUvMilli, m.MaxReturnYPct);
+                b.Append("<p>Variazioni per tacca. σ stima il rumore delle repliche. Un effetto vicino a σ richiede conferma.</p>");
+                b.Append("<table><tr><th>Controllo</th><th>Passo</th><th>Stimolo</th><th>Δu′ ×1000</th><th>Δv′ ×1000</th><th>σ uv ×1000</th><th>ΔY nit</th><th>σ Y nit</th><th>ΔY %</th></tr>");
+                foreach (var col in m.Jacobian)
+                    b.AppendFormat(inv, "<tr><td>{0}</td><td>±{1}</td><td>{2}%</td><td>{3:F3}</td><td>{4:F3}</td><td>{5:F3}</td><td>{6:F4}</td><td>{7:F4}</td><td>{8:F3}</td></tr>",
+                        Html(col.Control), col.Step, col.Level, col.DuMilli, col.DvMilli, col.SigmaUvMilli, col.DY, col.SigmaY, col.DYPercent);
+                b.Append("</table>");
+                if (m.Validation.Count > 0) {
+                    b.Append("<h3>Verifica indipendente · Gain B +1 e Offset B −1</h3><table><tr><th>Stimolo</th><th>Errore previsione m-u′v′</th><th>Errore previsione Y %</th></tr>");
+                    foreach (var v in m.Validation)
+                        b.AppendFormat(inv, "<tr><td>{0}%</td><td>{1:F3}</td><td>{2:F3}</td></tr>", v.Level, v.ErrorUvMilli, v.ErrorYPct);
+                    b.Append("</table>");
+                }
+                b.Append("</div>");
+            }
 
             // Recorded Signal Integrity Audit snapshot
             if (SignalCheck != null && SignalCheck.Items.Count > 0) {

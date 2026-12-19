@@ -24,6 +24,14 @@ namespace D65Cal {
         }
     }
 
+    // Hardware adapters must certify the complete restore, even when the acquisition token was cancelled.
+    public interface IVerifiedControlSession : IControls {
+        IDisposable Operation();
+        int[] RestoredSnapshot { get; }
+        RestoreCertificationLevel Certification { get; }
+        string BackupIdentity { get; }
+    }
+
     public sealed class Transaction {
         readonly IControls tv;
         readonly string context;
@@ -66,6 +74,8 @@ namespace D65Cal {
             }
         }
 
+        internal void VerifyCurrent() { Check(); }
+
         public void Set(int i, int v) {
             Check();
             if (v < tv.MinBound(i) || v > tv.MaxBound(i)) {
@@ -106,10 +116,9 @@ namespace D65Cal {
             // Real hardware: delegate to RestoreState which uses an independent proportional timeout token,
             // read-before-retry on transient network errors, and integral before/after certification!
             tv.RestoreState(values, log);
-            var real = tv as SamsungTvControls;
+            var real = tv as IVerifiedControlSession;
             last = (int[])(real == null ? tv.Snapshot() : real.RestoredSnapshot).Clone();
-            var cert = real != null ? real.LastRestoreVerification : null;
-            LastRestoreLevel = cert != null ? cert.Level : RestoreCertificationLevel.NotCertified;
+            LastRestoreLevel = real != null ? real.Certification : RestoreCertificationLevel.NotCertified;
             LastRestoreCertified = LastRestoreLevel == RestoreCertificationLevel.FullCertified;
             if (!LastRestoreCertified) throw new IOException("Rollback hardware senza verifica integrale.");
         }

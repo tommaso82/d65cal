@@ -13,7 +13,7 @@ using System.Web.Script.Serialization;
 using Fields = System.Collections.Generic.Dictionary<string, object>;
 
 namespace D65Cal {
-    public class Tests {
+    public partial class Tests {
         static int checks;
 
         static void Assert(bool valid, string name) {
@@ -4688,6 +4688,7 @@ namespace D65Cal {
                 FaseA3Tests();
                 AdioDiagnosticTests();
                 AdioMathUnitTests();
+                DisplayResponseTests();
                 BenchHardeningQ90tLiveTests();
                 AdioBenchmark.RunAll(Assert);
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");

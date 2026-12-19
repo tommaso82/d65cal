@@ -1,0 +1,178 @@
+// D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: GPL-3.0-or-later
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+
+namespace D65Cal {
+    // Each binding represents an individually reversible control, in native display steps.
+    // The host owns the transaction, including recovery after an ambiguous write.
+    public sealed class ResponseAxis {
+        public readonly string Id;
+        public readonly int Center, Min, Max, Radius;
+        public readonly Action<int> Set;
+        public ResponseAxis(string id, int center, int min, int max, int radius, Action<int> set) {
+            if (string.IsNullOrWhiteSpace(id) || set == null || center < min || center > max || radius < 1)
+                throw new ArgumentException("Controllo di caratterizzazione non valido.");
+            Id = id; Center = center; Min = min; Max = max; Set = set;
+            Radius = (int)Math.Min(radius, Math.Min((long)center - min, (long)max - center));
+        }
+    }
+
+    // Only adapters that can restore this control from their verified backup expose it.
+    public interface IPanelLightProbe {
+        ResponseAxis BindPanelLight();
+    }
+
+    public sealed class ResponsePoint {
+        public int Level, Replicas, ReadingId;
+        public double X, Y, Z, SigmaY, SigmaUvMilli;
+        public V Vector() { return new V(X, Y, Z); }
+        public static ResponsePoint From(int level, Reading r) {
+            if (r == null || !r.IsAutoCalValid || r.Raw.Length < 2 || !Reading.ValidXYZ(r.XYZ) || r.XYZ.Y <= 0)
+                throw new InvalidDataException("Misura instabile o incompleta al " + level + "%.");
+            V uv = Science.UV(r.XYZ);
+            double sy = 0, suv = 0;
+            foreach (V v in r.Raw) {
+                if (!Reading.ValidXYZ(v) || v.Y <= 0) throw new InvalidDataException("Replica XYZ non valida.");
+                double d = (Science.UV(v) - uv).Norm * 1000;
+                suv += d * d;
+                sy += (v.Y - r.XYZ.Y) * (v.Y - r.XYZ.Y);
+            }
+            double den = (double)r.Raw.Length * (r.Raw.Length - 1);
+            return new ResponsePoint { Level = level, ReadingId = r.Id, Replicas = r.Raw.Length,
+                X = r.XYZ.X, Y = r.XYZ.Y, Z = r.XYZ.Z, SigmaY = Math.Sqrt(sy / den), SigmaUvMilli = Math.Sqrt(suv / den) };
+        }
+    }
+
+    // Normal ADIO runs also yield partial observations. Keep exact IRE and the six
+    // controls together so rejected candidates and cross checks can be replayed offline.
+    public sealed class Wb2Sample {
+        public int ReadingId;
+        public string Phase;
+        public double Ire, X, Y, Z;
+        public int[] State;
+    }
+
+    public sealed class ResponseSlope {
+        public string Control;
+        public int Level, Step;
+        public double DX, DY, DZ, DYPercent, DuMilli, DvMilli, SigmaUvMilli, SigmaY, MidpointErrorUvMilli;
+    }
+
+    public sealed class ResponseScan {
+        public string Name;
+        public Dictionary<string, int> State;
+        public List<ResponsePoint> Points = new List<ResponsePoint>();
+        public ResponsePoint At(int level) { return Points.Single(p => p.Level == level); }
+    }
+
+    public sealed class PredictionCheck {
+        public int Level;
+        public double X, Y, Z, ErrorUvMilli, ErrorYPct;
+    }
+
+    public sealed class DisplayResponse {
+        public int Schema = 1;
+        public bool Complete, Restored, Hardware;
+        public string Context, ConditionsHash, BackupHash;
+        public List<string> Skipped = new List<string>();
+        public List<ResponseScan> Scans = new List<ResponseScan>();
+        public List<ResponseSlope> Jacobian = new List<ResponseSlope>();
+        public List<PredictionCheck> Validation = new List<PredictionCheck>();
+        public double MaxReturnUvMilli, MaxReturnYPct;
+
+        // Local XYZ superposition only within observed support. No missing column is imputed.
+        public V Predict(int level, IDictionary<string, int> delta) {
+            V xyz = Scans[0].At(level).Vector();
+            foreach (var kv in delta) {
+                if (kv.Value == 0) continue;
+                var col = Jacobian.SingleOrDefault(x => x.Level == level && x.Control == kv.Key);
+                if (col == null || Math.Abs((long)kv.Value) > col.Step)
+                    throw new ArgumentOutOfRangeException("delta", "Controllo o passo non caratterizzato.");
+                xyz = xyz + new V(col.DX, col.DY, col.DZ) * kv.Value;
+            }
+            if (!Reading.ValidXYZ(xyz) || xyz.Y <= 0) throw new InvalidDataException("Previsione XYZ non fisica.");
+            return xyz;
+        }
+
+        void AddColumn(ResponseAxis axis, ResponseScan minus, ResponseScan plus) {
+            foreach (var a in minus.Points) {
+                var b = plus.At(a.Level);
+                var center = Scans[0].At(a.Level);
+                double k = 0.5 / axis.Radius;
+                V d = (b.Vector() - a.Vector()) * k;
+                V uv = (Science.UV(b.Vector()) - Science.UV(a.Vector())) * (1000 * k);
+                V mid = (a.Vector() + b.Vector()) * 0.5;
+                Jacobian.Add(new ResponseSlope { Control = axis.Id, Level = a.Level, Step = axis.Radius,
+                    DX = d.X, DY = d.Y, DZ = d.Z, DYPercent = 100 * d.Y / center.Y,
+                    DuMilli = uv.X, DvMilli = uv.Y, SigmaY = k * Math.Sqrt(a.SigmaY*a.SigmaY + b.SigmaY*b.SigmaY),
+                    SigmaUvMilli = k * Math.Sqrt(a.SigmaUvMilli*a.SigmaUvMilli + b.SigmaUvMilli*b.SigmaUvMilli),
+                    MidpointErrorUvMilli = 1000 * (Science.UV(mid) - Science.UV(center.Vector())).Norm });
+            }
+        }
+
+        // Every trial is relative to the same operating point. The caller must restore in finally.
+        public void Acquire(IList<ResponseAxis> axes, int[] levels, IEnumerable<string> checkPair,
+            Func<string, int, ResponsePoint> read, Action<int, int, string> progress, CancellationToken stop) {
+            if (Scans.Count != 0 || axes.Count == 0 || axes.Select(a => a.Id).Distinct().Count() != axes.Count ||
+                levels.Length == 0 || levels.Distinct().Count() != levels.Length || levels.Any(l => l <= 0 || l > 100))
+                throw new ArgumentException("Piano di caratterizzazione non valido.");
+            var usable = axes.Where(a => a.Radius > 0).ToArray();
+            Skipped.AddRange(axes.Where(a => a.Radius == 0).Select(a => a.Id));
+            if (usable.Length == 0) throw new InvalidOperationException("Nessuna perturbazione simmetrica disponibile.");
+            var pair = usable.Where(a => checkPair != null && checkPair.Contains(a.Id)).ToArray();
+            int total = (2 + 2 * usable.Length + (pair.Length == 2 ? 1 : 0)) * levels.Length;
+            int done = 0;
+            var state = axes.ToDictionary(a => a.Id, a => a.Center);
+            Action<ResponseAxis, int> move = (axis, delta) => {
+                stop.ThrowIfCancellationRequested();
+                int target = checked(axis.Center + delta);
+                axis.Set(target);
+                state[axis.Id] = target;
+            };
+            Func<string, ResponseScan> scan = name => {
+                var run = new ResponseScan { Name = name, State = new Dictionary<string, int>(state) };
+                Scans.Add(run);
+                foreach (int l in levels) {
+                    stop.ThrowIfCancellationRequested();
+                    if (progress != null) progress(++done, total, name + " · " + l + "%");
+                    var p = read(name, l);
+                    if (p == null || p.Level != l || p.Replicas < 2 || !Reading.ValidXYZ(p.Vector()) || p.Y <= 0)
+                        throw new InvalidDataException("Campione non valido al " + l + "%.");
+                    run.Points.Add(p);
+                }
+                return run;
+            };
+            var baseline = scan("Base");
+            foreach (var a in usable) {
+                move(a, -a.Radius);
+                var minus = scan(a.Id + " -" + a.Radius);
+                move(a, a.Radius);
+                var plus = scan(a.Id + " +" + a.Radius);
+                move(a, 0);
+                AddColumn(a, minus, plus);
+            }
+            if (pair.Length == 2) {
+                var delta = new Dictionary<string, int> { { pair[0].Id, 1 }, { pair[1].Id, -1 } };
+                foreach (var a in pair) move(a, delta[a.Id]);
+                var test = scan("Verifica combinata");
+                foreach (var a in pair) move(a, 0);
+                foreach (var p in test.Points) {
+                    V pred = Predict(p.Level, delta);
+                    Validation.Add(new PredictionCheck { Level = p.Level, X = pred.X, Y = pred.Y, Z = pred.Z,
+                        ErrorUvMilli = 1000 * (Science.UV(pred) - Science.UV(p.Vector())).Norm,
+                        ErrorYPct = 100 * (pred.Y / p.Y - 1) });
+                }
+            }
+            foreach (var p in scan("Ritorno").Points) {
+                var start = baseline.At(p.Level);
+                MaxReturnUvMilli = Math.Max(MaxReturnUvMilli, 1000 * (Science.UV(p.Vector()) - Science.UV(start.Vector())).Norm);
+                MaxReturnYPct = Math.Max(MaxReturnYPct, Math.Abs(100 * (p.Y / start.Y - 1)));
+            }
+            stop.ThrowIfCancellationRequested();
+            Complete = true;
+        }
+    }
+}

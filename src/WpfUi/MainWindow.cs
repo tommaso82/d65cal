@@ -203,6 +203,7 @@ namespace D65Cal {
 
         // Page 7: Staged Automatic Calibration
         CheckBox chkStageEotf, chkStageWb2, chkStageWb20, chkStageCms, chkAutoRealTv, chkAdioWb2, chkMeasurePostBlack;
+        CheckBox chkMapExtended, chkMapLight, chkReviewAdio;
         TextBlock txtAutoStage, txtAutoStats;
         ProgressBar pbAuto;
         CieChart autoCie; RgbBalanceChart autoRgb; GammaChart autoGamma; DeltaChart autoDe;
@@ -952,6 +953,16 @@ namespace D65Cal {
 
             var topStack = new StackPanel();
             topStack.Children.Add(StripBox(ctrl));
+            var mapRow = new WrapPanel();
+            var mapButton = new Button { Content = "Mappa SDR · misura e ripristina", Margin = new Thickness(0, 0, 12, 0),
+                ToolTip = "Sessione separata. Gain e Offset RGB ±2, verifica combinata e ritorno al punto iniziale. Ignora gli stadi di AutoCal." };
+            mapButton.Click += (s, e) => RunStagedCalAsync(true, true);
+            chkMapExtended = new CheckBox { Content = "Aggiungi 20, 50 e 90%", Margin = new Thickness(0, 4, 12, 0) };
+            chkMapLight = new CheckBox { Content = "Backlight ±1 se disponibile", Margin = new Thickness(0, 4, 12, 0) };
+            chkReviewAdio = new CheckBox { Content = "ADIO · chiedi sui compromessi SDR", Margin = new Thickness(0, 4, 0, 0),
+                ToolTip = "Solo AutoCal ADIO SDR. Mostra una scelta per regressioni fotometriche limitate, dopo una seconda misura. Disattivato = guardie originali." };
+            mapRow.Children.Add(mapButton); mapRow.Children.Add(chkMapExtended); mapRow.Children.Add(chkMapLight); mapRow.Children.Add(chkReviewAdio);
+            topStack.Children.Add(StripBox(mapRow));
 
             var progBox = new DockPanel();
             txtAutoStage = new TextBlock { Text = "Pronto · Backup SHA-256 automatico prima della prima modifica.", FontWeight = FontWeights.SemiBold, FontSize = 12 };
@@ -2294,7 +2305,7 @@ namespace D65Cal {
             }
         }
 
-        async void RunStagedCalAsync(bool dryRun) {
+        async void RunStagedCalAsync(bool dryRun, bool map = false) {
             if (running != null) return;
             var cfg = setup.Clone();
             bool realTv = chkAutoRealTv.IsChecked == true;
@@ -2314,6 +2325,18 @@ namespace D65Cal {
                 MeasurePostBlack = !cfg.Hdr && cfg.RelativeSdr && chkMeasurePostBlack != null && chkMeasurePostBlack.IsChecked == true,
                 DryRun = dryRun
             };
+            bool review = !dryRun && opts.UseAdioWb2 && chkReviewAdio.IsChecked == true;
+            if (map) {
+                if (cfg.Hdr) { MessageBox.Show(this, "La mappa richiede SDR.", "Mappa display"); return; }
+                opts = new CalibrationOptions { DryRun = true, RunWb2 = true, RunEotf = false, RunCms = false,
+                    MapResponse = true, MapExtended = chkMapExtended.IsChecked == true, MapPanelLight = chkMapLight.IsChecked == true };
+                if (realTv && MessageBox.Show(this,
+                    "La mappa modifica temporaneamente Gain e Offset RGB (±2), prova Gain B +1 con Offset B −1" +
+                    (opts.MapPanelLight ? " e la retroilluminazione (±1 se disponibile)" : "") +
+                    ".\nLivelli " + (opts.MapExtended ? "20, 30, 50, 80, 90, 100%" : "30, 80, 100%") +
+                    ". Al termine ripristina e verifica il backup. Avviare?", "Mappa SDR · TV reale",
+                    MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+            }
             if (!opts.RunEotf && !opts.RunWb2 && !opts.RunWb20 && !opts.RunCms) {
                 MessageBox.Show(this, "Selezionare almeno uno stadio di calibrazione (EOTF, WB 2pt, WB 20pt o CMS) prima di avviare.", "Calibrazione");
                 return;
@@ -2329,7 +2352,8 @@ namespace D65Cal {
             var ct = running.Token;
             ClearPair(); liveReadings.Clear(); ccReadings.Clear(); allRows.Clear(); greyRows.Clear(); colorRows.Clear();
             pbAuto.Value = 0;
-            SetBusy(true, (dryRun ? "Dry-Run Calibrazione" : "Calibrazione a Stadi") + "…");
+            txtAutoStage.ToolTip = null;
+            SetBusy(true, (map ? "Mappa SDR" : dryRun ? "Dry-Run Calibrazione" : "Calibrazione a Stadi") + "…");
             txtAutoStage.Text = realTv
                 ? "Preparazione Q90T · acquisizione backup integrale pre-AutoCal (base + WB20 + CMS, ~2–3 min)…"
                 : "Avvio calibrazione simulata…";
@@ -2348,7 +2372,7 @@ namespace D65Cal {
                         cfg.Meter = "VirtualTv";
                         meter = sim; controls = sim;
                     }
-                    using (var report = new Report(cfg, dryRun ? "Dry-Run Calibrazione" : "Calibrazione a Stadi")) {
+                    using (var report = new Report(cfg, map ? "Mappa SDR" : dryRun ? "Dry-Run Calibrazione" : "Calibrazione a Stadi")) {
                         report.SignalCheck = baselineAudit;
                         report.Notify = (ph, r) => Dispatcher.Invoke(() => {
                             if (ph == "Prima") preReadings.Add(r);
@@ -2367,6 +2391,9 @@ namespace D65Cal {
                         var engine = BuildEngine(cfg, meter, report, ct, lutGuard);
                         engine.AbortOnInstability = true;
                         engine.OnPersistentInstability = PromptOnAutoCalInstability;
+                        if (review) engine.ReviewWarning = message => ShowSafeDialog(() =>
+                            MessageBox.Show(this, message, "ADIO · compromesso fotometrico", MessageBoxButton.YesNo,
+                                MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes);
                         engine.OnEnterTvIoStandby = () => {
                             if (!cfg.Hardware) return;
                             Dispatcher.Invoke(() => { if (surface != null) surface.EnterTvIoStandby(); });
@@ -2388,6 +2415,11 @@ namespace D65Cal {
                         }
                         engine.Progress = prog => Dispatcher.BeginInvoke(new Action(() => {
                             txtAutoStage.Text = prog.Stage + " · " + prog.Detail;
+                            if (map) {
+                                txtAutoStats.Text = prog.Stage == "Mappa SDR" ? prog.StageIndex + " / " + prog.StageCount + " patch" : "";
+                                pbAuto.Value = 100.0 * prog.StageIndex / Math.Max(1, prog.StageCount);
+                                return;
+                            }
                             string mLbl = string.IsNullOrEmpty(prog.CurrentMetricLabel) ? "RMS" : prog.CurrentMetricLabel;
                             txtAutoStats.Text = mLbl == "RMS"
                                 ? string.Format(CultureInfo.InvariantCulture, "Fase {0}/{1} · {2} prove ({3} patch) · RMS {4:F3} → {5:F3}",
@@ -2399,17 +2431,20 @@ namespace D65Cal {
                         string finalStatus = "Ripristinato";
                         try {
                             engine.Auto(controls, report.FileName("backup.json"), opts);
+                            if (map) {
+                                finalStatus = "Mappa SDR completata · ripristino verificato";
+                                Dispatcher.Invoke(() => {
+                                    txtAutoStage.Text = finalStatus;
+                                    txtAutoStats.Text = engine.PatchReads + " patch · " + engine.LastResponse.Jacobian.Count + " sensibilità";
+                                    pbAuto.Value = 100;
+                                });
+                                return;
+                            }
                             preRefWhite = engine.PreAnchor != null ? engine.PreAnchor.White : cfg.EffectiveWhite;
                             postRefWhite = engine.PostAnchor != null ? engine.PostAnchor.White : cfg.EffectiveWhite;
                             preRefBlack = engine.PreAnchor != null ? engine.PreAnchor.Black : cfg.EffectiveBlack;
                             preBlackFallback = cfg.BlackFallback; preBlackManual = cfg.OverrideSdrBlack || !cfg.RelativeSdr;
                             postRefBlack = engine.PostAnchor != null ? engine.PostAnchor.Black : cfg.EffectiveBlack;
-                            report.PreRefWhite = preRefWhite;
-                            report.PostRefWhite = postRefWhite;
-                            report.PreRefBlack = preRefBlack;
-                            report.PostRefBlack = postRefBlack;
-                            report.DomainVerification = engine.LastDomainVerification;
-                            report.AdioTelemetry = engine.LastAdioTelemetry;
                             finalStatus = engine.Accepted ? "Completata · accettata" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato");
                             Dispatcher.Invoke(() => {
                                 preSetup = postSetup = activeSessionSetup = cfg.Clone();
@@ -2418,14 +2453,34 @@ namespace D65Cal {
                                     RebuildActivePatch();
                                 }
                                 drawer.UpdateAnchorLabel();
-                                txtAutoStage.Text = engine.Accepted ? "Calibrazione completata e accettata" : (dryRun ? "Dry-run completato · ripristinato" : "Ripristinato · miglioramento insufficiente");
+                                txtAutoStage.Text = engine.ReviewDecision ?? (engine.Accepted ? "Calibrazione completata e accettata" : (dryRun ? "Dry-run completato · ripristinato" : "Ripristinato · miglioramento insufficiente"));
+                                if (!engine.Accepted && !dryRun && opts.UseAdioWb2 && engine.LastDomainVerification != null) {
+                                    string reasons = string.Join(" · ", engine.LastDomainVerification.RejectionReasons);
+                                    txtAutoStage.ToolTip = reasons;
+                                    if (reasons.Length > 0) AddLog("Ripristino · " + reasons);
+                                } else txtAutoStage.ToolTip = null;
                                 txtAutoStats.Text = string.Format(CultureInfo.InvariantCulture, "RMS {0:F4} → {1:F4} · {2} prove ({3} patch)", engine.Before, engine.After, engine.Trials, engine.PatchReads);
                                 pbAuto.Value = 100;
                             });
                         } catch (Exception ex) {
                             finalStatus = ct.IsCancellationRequested && !ex.Message.Contains("NON certificato") ? "Interrotta" : "Errore · " + ex.GetBaseException().Message;
+                            Dispatcher.Invoke(() => { txtAutoStage.Text = finalStatus; });
                             throw;
                         } finally {
+                            report.Response = engine.LastResponse;
+                            if (engine.PreAnchor != null) {
+                                report.PreRefWhite = engine.PreAnchor.White;
+                                report.PreRefBlack = engine.PreAnchor.Black;
+                            }
+                            if (engine.PostAnchor != null) {
+                                report.PostRefWhite = engine.PostAnchor.White;
+                                report.PostRefBlack = engine.PostAnchor.Black;
+                            }
+                            report.Wb2Samples = engine.Wb2Samples;
+                            report.DomainVerification = engine.LastDomainVerification;
+                            report.CandidateGate = engine.CandidateGate;
+                            report.ReviewDecision = engine.ReviewDecision;
+                            report.AdioTelemetry = engine.LastAdioTelemetry;
                             CloseSurface();
                             if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
                             report.LutSessionSummary = lutGuard != null
@@ -2435,7 +2490,10 @@ namespace D65Cal {
                             try {
                                 report.Complete(finalStatus);
                                 lastReportPath = report.FileName("report.html");
-                            } catch { }
+                            } catch (Exception saveError) {
+                                AddLog("Errore di salvataggio del report · " + saveError.Message);
+                                if (map && finalStatus.StartsWith("Mappa SDR completata", StringComparison.Ordinal)) throw;
+                            }
                         }
                     }
                 });

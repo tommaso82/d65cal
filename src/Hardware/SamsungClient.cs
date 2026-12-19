@@ -603,7 +603,10 @@ namespace D65Cal {
             int b = Math.Max(0, baseControlCount);
             int w = Math.Max(0, wb20NodeCount);
             int c = Math.Max(0, cmsAxisCount);
-            int restoreMs = 25000 + b * 2000 + w * 4500 + c * 4500;
+            // Budget for verified reads/writes, not just one RPC per grid node.
+            // One axis may need a mode check, a selector and all three RGB writes.
+            long estimate = 25000L + b * 8000L + w * 25000L + c * 35000L;
+            int restoreMs = (int)Math.Min(MaxRestoreTimeoutMs, estimate);
             if (restoreMs < MinRestorePhaseTimeoutMs) restoreMs = MinRestorePhaseTimeoutMs;
             if (restoreMs > MaxRestoreTimeoutMs) restoreMs = MaxRestoreTimeoutMs;
             return restoreMs;
@@ -2822,7 +2825,7 @@ namespace D65Cal {
     // Adapter exposing a real paired & unlocked Samsung TV to the Staged Calibration Engine (IControls).
     // Enforces the core invariant: NO modifiable parameter can EVER be written unless its real original value
     // has been acquired from the TV, validated in-range, persisted to disk (SchemaVersion=2 SHA-256), and reloaded/verified.
-    public sealed class SamsungTvControls : IControls {
+    public sealed class SamsungTvControls : IVerifiedControlSession, IPanelLightProbe {
         static readonly string[] Wb2Keys = { "R-Gain", "G-Gain", "B-Gain", "R-Offset", "G-Offset", "B-Offset" };
         static readonly string[] CmsAxes = { "Red", "Green", "Blue", "Cyan", "Magenta", "Yellow" };
         static readonly string[] CmsChKeys = { "colorSpace.Red", "colorSpace.Green", "colorSpace.Blue" };
@@ -2854,6 +2857,30 @@ namespace D65Cal {
         TvBackupRecord verifiedPreCalBackup;
         bool backupIsComplete;
         int observedFullCaptureMs;
+        bool panelLightTouched, panelLightBound, allowPanelLight;
+        int panelLightOriginal, panelLightCurrent;
+
+        public ResponseAxis BindPanelLight() {
+            if (!allowPanelLight || cfg.Hdr || !backupIsComplete || verifiedPreCalBackup == null || panelLightBound)
+                throw new InvalidOperationException("Retroilluminazione non disponibile per questa sessione.");
+            int value;
+            string raw;
+            var spec = SamsungProtocol.FindSpec("backlight");
+            if (spec == null || !verifiedPreCalBackup.Values.TryGetValue("backlight", out raw) ||
+                !TryParseInt(raw, out value) || value < spec.Min || value > spec.Max ||
+                verifiedPreCalBackup.NonRestorable.ContainsKey("backlight")) return null;
+            panelLightBound = true;
+            panelLightOriginal = panelLightCurrent = value;
+            var source = verifiedPreCalBackup;
+            return new ResponseAxis("Backlight", value, spec.Min, spec.Max, 1, target => {
+                ct.ThrowIfCancellationRequested();
+                if (!panelLightBound || verifiedPreCalBackup != source || !backupIsComplete || Math.Abs((long)target - value) > 1)
+                    throw new InvalidOperationException("Sonda retroilluminazione fuori sessione o fuori intervallo.");
+                panelLightTouched = true; // Include an RPC that reached the device but lost its reply.
+                tv.WriteVerified("backlight", target, tvContext, ct, null, panelLightCurrent);
+                panelLightCurrent = target;
+            });
+        }
 
         string initialColorSpace = "";
         string initialCmsAxis = "";
@@ -2870,7 +2897,11 @@ namespace D65Cal {
         public string ContextBackupPath { get { return contextBackupPath; } }
         public TvBackupRecord VerifiedPreCalBackup { get { return verifiedPreCalBackup; } }
         public RestoreVerificationReport LastRestoreVerification { get { return tv.LastRestoreVerification; } }
-        internal IDisposable Operation() { return tv.Operation(ct); }
+        public IDisposable Operation() { return tv.Operation(ct); }
+        public RestoreCertificationLevel Certification {
+            get { return LastRestoreVerification == null ? RestoreCertificationLevel.NotCertified : LastRestoreVerification.Level; }
+        }
+        public string BackupIdentity { get { return verifiedPreCalBackup == null ? "" : verifiedPreCalBackup.Digest; } }
         public bool IsRealHardware { get { return true; } }
 
         // Control index layout matches VirtualTv:
@@ -3239,6 +3270,8 @@ namespace D65Cal {
 
             backupIsComplete = true;
             verifiedPreCalBackup = verifiedRec;
+            panelLightTouched = panelLightBound = false;
+            allowPanelLight = opts != null && opts.MapResponse && opts.MapPanelLight && opts.DryRun;
             ApplySnapshotIntoMemory(fullSnap, true);
 
             if (log != null) {
@@ -3386,7 +3419,7 @@ namespace D65Cal {
 
         // Fast live read of WB2pt, active gamma, and shadow detail directly from TV so Transaction.Check() detects
         // external remote-control edits on real hardware instead of trusting in-memory cache!
-        internal int[] RestoredSnapshot { get; private set; }
+        public int[] RestoredSnapshot { get; private set; }
         internal int? OverrideRestoreBudgetMs { get; set; }
         internal int? OverrideVerifyBudgetMs { get; set; }
         internal DateTimeOffset? LastVerifyPhaseStartedUtc { get; private set; }
@@ -3473,6 +3506,8 @@ namespace D65Cal {
             }
             snap[6] = RequireValue(gammaKey, tv.ReadSingleValue(gammaKey, token));
             snap[7] = RequireValue("brightness", tv.ReadSingleValue("brightness", token));
+            if (panelLightBound && RequireValue("backlight", tv.ReadSingleValue("backlight", token)) != panelLightCurrent)
+                throw new IOException("Retroilluminazione variata durante la mappa.");
             token.ThrowIfCancellationRequested();
             return snap;
         }
@@ -3573,6 +3608,7 @@ namespace D65Cal {
         // single authoritative source of truth (verifiedPreCalBackup), honest NotAttempted vs Interrupted reporting,
         // preserved selector/toggle cleanup, and mandatory integral before/after certification!
         public void RestoreState(int[] targetValues, Action<string> log) {
+            panelLightBound = allowPanelLight = false;
             RestoredSnapshot = null;
             LastRestorePhaseEndedUtc = null;
             LastVerifyPhaseStartedUtc = null;
@@ -3634,7 +3670,7 @@ namespace D65Cal {
                 for (int i = 8; i < cache.Length; i++) authoritative[i] = initialOnActivate[i];
             }
 
-            int touchedBase = 0;
+            int touchedBase = panelLightTouched ? 1 : 0;
             for (int i = 0; i < 8 && i < touched.Length; i++) if (touched[i]) touchedBase++;
             int touchedCmsAxes = 0;
             for (int ax = 0; ax < 6; ax++) {
@@ -3721,6 +3757,15 @@ namespace D65Cal {
                         }
                     }
                 };
+
+                if (panelLightTouched) {
+                    safeStep("backlight", () => {
+                        bool wrote;
+                        tv.WriteVerifiedIdempotentWithRetry("backlight", panelLightOriginal, tvContext, rct, log, out wrote);
+                        panelLightCurrent = panelLightOriginal;
+                        if (wrote && log != null) log("TV · ripristino Backlight → " + panelLightOriginal);
+                    });
+                }
 
                 // 1) Base WB 2pt, EOTF & Shadow Detail — authoritative values from verified backup, honest cancellation accounting
                 for (int i = 0; i < 6; i++) {

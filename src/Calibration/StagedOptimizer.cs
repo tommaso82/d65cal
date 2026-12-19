@@ -15,6 +15,7 @@ namespace D65Cal {
         public bool RunCms;
         public bool DryRun;
         public bool UseAdioWb2;
+        public bool MapResponse, MapExtended, MapPanelLight;
         public double Wb2HighIreSdr;
         public double Wb2LowIreSdr;
         public bool MeasurePostBlack;
@@ -107,6 +108,11 @@ namespace D65Cal {
         public PhotometricAnchor PostAnchor { get; private set; }
         public PhotometricDecomposition LastPhotometricDecomposition { get; private set; }
         public DomainVerificationResult LastDomainVerification { get; private set; }
+        public Func<string, bool> ReviewWarning;
+        public string ReviewDecision { get; private set; }
+        public DomainVerificationResult CandidateGate { get; private set; }
+        public readonly List<Wb2Sample> Wb2Samples = new List<Wb2Sample>();
+        public DisplayResponse LastResponse { get; private set; }
         public AdioTelemetry LastAdioTelemetry { get; private set; }
 
         double floor;
@@ -859,6 +865,12 @@ namespace D65Cal {
                 return writes;
             }
 
+            void Remember(AdioWb2State curState, double level, Reading r) {
+                if (!r.IsAutoCalValid || !Reading.ValidXYZ(r.XYZ)) return;
+                eng.Wb2Samples.Add(new Wb2Sample { ReadingId = r.Id, Phase = r.Phase, Ire = level,
+                    X = r.XYZ.X, Y = r.XYZ.Y, Z = r.XYZ.Z, State = curState.ToArray() });
+            }
+
             public AdioObservation MeasureGray(AdioWb2State curState, double ire, string phase, double baselineYPre, bool isCandidateProbe) {
                 var p = Patterns.Gray(eng.C, ire);
                 var seq = new List<Patch> { p };
@@ -870,12 +882,14 @@ namespace D65Cal {
                 } else {
                     eng.Score(seq, phase, out reads);
                 }
+                Remember(curState, ire, reads[0]);
                 return AdioObservation.FromReading(curState, ire, 0, reads[0], baselineYPre);
             }
 
             public double MeasureWhite100(AdioWb2State curState, string phase) {
                 var wPatch = Patterns.Gray(eng.C, 100);
                 var r = eng.SampleCore(wPatch, phase, true, false, true, false);
+                Remember(curState, 100, r);
                 return r.IsPhotometricValid ? r.XYZ.Y : double.NaN;
             }
 
@@ -907,8 +921,63 @@ namespace D65Cal {
         // Stage 4: 6-Axis CMS (75% stimulus / 75% saturation single-patch per axis)
         // Stage 5: Independent Pre/Post Verification + Automatic Rollback Gate
         public void Auto(IControls tv, string file, CalibrationOptions opts) {
-            var samsung = tv as SamsungTvControls;
-            using (samsung == null ? null : samsung.Operation()) AutoCore(tv, file, opts);
+            var session = tv as IVerifiedControlSession;
+            if (tv != null && tv.IsRealHardware && session == null)
+                throw new InvalidOperationException("Adattatore hardware privo di ripristino certificato.");
+            using (session == null ? null : session.Operation()) AutoCore(tv, file, opts);
+        }
+
+        void MapDisplay(IControls tv, Transaction tx, CalibrationOptions opts, string context) {
+            var map = LastResponse = new DisplayResponse {
+                Hardware = tv.IsRealHardware, Context = context,
+                BackupHash = tv is IVerifiedControlSession ? ((IVerifiedControlSession)tv).BackupIdentity : Backup.Fingerprint(context, tx.Original),
+                ConditionsHash = Local.Hash(System.Text.Encoding.UTF8.GetBytes(C.AcquisitionKey()))
+            };
+            try {
+                var axes = new List<ResponseAxis>();
+                for (int i = 0; i < 6; i++) {
+                    int j = i;
+                    axes.Add(new ResponseAxis(VirtualTv.Label(j), tx.Original[j], tv.MinBound(j), tv.MaxBound(j),
+                        2, value => tx.Set(j, value)));
+                }
+                if (opts.MapPanelLight) {
+                    var provider = tv as IPanelLightProbe;
+                    var light = provider == null ? null : provider.BindPanelLight();
+                    if (light != null) axes.Add(light);
+                    else map.Skipped.Add("Backlight");
+                }
+                int[] levels = opts.MapExtended ? new[] {20, 30, 50, 80, 90, 100} : new[] {30, 80, 100};
+                map.Acquire(axes, levels, new[] { VirtualTv.Label(2), VirtualTv.Label(5) },
+                    (name, level) => {
+                        if (level == levels[0]) {
+                            VerifySignalBetweenStages("Mappa " + name);
+                            if (Log != null) Log("Mappa · " + name);
+                        }
+                        var r = SampleCore(Patterns.Gray(C, level), "Mappa " + name, true, false, true, false);
+                        return ResponsePoint.From(level, r);
+                    }, (n, count, label) => {
+                        CurrentPatchIndex = n;
+                        TotalPatchCount = count;
+                        EmitProgress("Mappa SDR", label, n, count, n, "patch");
+                    }, Stop);
+                VerifySignalBetweenStages("Fine mappa");
+                tx.VerifyCurrent();
+                Stop.ThrowIfCancellationRequested();
+            } catch (Exception ex) {
+                map.Complete = false;
+                if (Log != null) Log("Mappa interrotta · " + ex.Message);
+                throw;
+            } finally {
+                try {
+                    if (OnEnterTvIoStandby != null) OnEnterTvIoStandby();
+                    EmitProgress("Ripristino TV", "Verifica dello stato originale", 1, 1, 0);
+                } finally {
+                    tx.TryRestoreSafe(tx.Original);
+                    map.Restored = tx.LastRestoreCertified;
+                    if (!map.Restored)
+                        throw new IOException("Rollback NON certificato. Verificare il registro e il backup della sessione.");
+                }
+            }
         }
 
         void AutoCore(IControls tv, string file, CalibrationOptions opts) {
@@ -927,10 +996,20 @@ namespace D65Cal {
             LastPhotometricDecomposition = null;
             LastDomainVerification = null;
             LastAdioTelemetry = null;
+            LastResponse = null;
+            Wb2Samples.Clear();
+            CandidateGate = null;
+            ReviewDecision = null;
+            if (opts.MapResponse && (C.Hdr || !opts.DryRun || !opts.RunWb2 || opts.RunCms || opts.RunEotf || opts.RunWb20 || opts.UseAdioWb2))
+                throw new InvalidOperationException("Mappa disponibile solo come sessione SDR WB2 separata con ripristino.");
             ClearAnchorCache(); // Never reuse pre-DDC cached readings during AutoCal!
 
             string expectedContext = tv.IsRealHardware ? tv.Context : C.Context;
             var tx = new Transaction(tv, expectedContext, file, Log, opts);
+            if (opts.MapResponse) {
+                MapDisplay(tv, tx, opts, expectedContext);
+                return;
+            }
             if (!C.Hdr && C.RelativeSdr) {
                 EmitProgress("Ancoraggio SDR", "Misura bianco 100% e nero 0% reali (Relative Y)", 0, 5, 0);
                 AnchorSdr(true, true); // AutoCal always uses strict multi-sample anchor
@@ -1141,6 +1220,7 @@ namespace D65Cal {
                 bool useDomainGate = opts.EnforceDomainGate || opts.DomainGate != null || (!C.Hdr && opts.UseAdioWb2);
                 var gateCriteria = opts.DomainGate ?? (opts.AdioGuards != null ? opts.AdioGuards.ToDomainGateCriteria() : DomainGateCriteria.AdioSdrV1PreRegistered());
                 LastDomainVerification = Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, candIndep, gateCriteria);
+                if (useDomainGate) CandidateGate = LastDomainVerification;
                 LastPhotometricDecomposition = LastDomainVerification.Photometry;
 
                 if (Log != null && LastPhotometricDecomposition != null && LastPhotometricDecomposition.HasData && !C.Hdr) {
@@ -1153,17 +1233,22 @@ namespace D65Cal {
                         PostAnchor.BlackMeasured ? "misurato" : "ereditato da B0"));
                 }
 
-                bool keep = !opts.DryRun && (useDomainGate
+                bool review = !opts.DryRun && !C.Hdr && C.RelativeSdr && opts.UseAdioWb2 && opts.RunWb2 &&
+                    ReviewWarning != null && opts.DomainGate == null && opts.AdioGuards == null;
+                bool pending = review && PhotometricReview.Eligible(CandidateGate, independent.Count);
+                bool keep = pending || !opts.DryRun && (useDomainGate
                     ? LastDomainVerification.Passed
                     : Improves(Before, preFloor, After, candFloor));
                 if (!keep) {
+                    if (Log != null && useDomainGate && !LastDomainVerification.Passed)
+                        Log("Esito candidata prima del ripristino · " + string.Join(" | ", LastDomainVerification.RejectionReasons));
                     EmitProgress("Ripristino TV", "Ripristino e verifica integrale dei parametri originali…", currentStage, totalStages, After);
                     if (OnEnterTvIoStandby != null) OnEnterTvIoStandby();
                     try { tx.Restore(tx.Original); }
                     catch { restoreFailedInTry = true; throw; }
                 }
                 if (Log != null) {
-                    string gateMsg = keep
+                    string gateMsg = pending ? "avviso fotometrico · in attesa di conferma" : keep
                         ? (tv.IsRealHardware ? "accettata su TV" : "accettata SIM")
                         : (opts.DryRun ? "dry-run ripristinato"
                            : (useDomainGate && LastDomainVerification.RejectionReasons.Count > 0
@@ -1181,10 +1266,33 @@ namespace D65Cal {
                 bool confirmOk = true;
                 if (keep) {
                     if (useDomainGate) {
+                        if (review) {
+                            VerifySignalBetweenStages("Conferma ADIO SDR");
+                            PostAnchor = MeasurePostAnchor(PreAnchor, opts.MeasurePostBlack);
+                        }
                         var finalGate = Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, finalIndep, gateCriteria);
                         LastDomainVerification = finalGate;
                         LastPhotometricDecomposition = finalGate.Photometry;
                         confirmOk = finalGate.Passed;
+                        if (review && (pending || !confirmOk) &&
+                            (confirmOk || PhotometricReview.Eligible(finalGate, independent.Count))) {
+                            Stop.ThrowIfCancellationRequested();
+                            confirmOk = ReviewWarning(PhotometricReview.Prompt(CandidateGate, finalGate));
+                            Stop.ThrowIfCancellationRequested();
+                            if (confirmOk) {
+                                VerifySignalBetweenStages("Conferma operatore");
+                                if (CheckLutIntegrity != null) {
+                                    string issue = CheckLutIntegrity("Conferma operatore");
+                                    if (!string.IsNullOrEmpty(issue)) throw new InvalidOperationException(issue);
+                                }
+                                tx.VerifyCurrent();
+                            }
+                            Stop.ThrowIfCancellationRequested();
+                            ReviewDecision = confirmOk ? "Compromesso fotometrico accettato dall’operatore" : "Ripristino richiesto dall’operatore";
+                            if (Log != null) Log(ReviewDecision);
+                        }
+                        if (!confirmOk && Log != null)
+                            Log("Conferma finale · " + string.Join(" | ", finalGate.RejectionReasons));
                     } else {
                         confirmOk = Improves(Before, preFloor, finalScore, finalFloor);
                     }
