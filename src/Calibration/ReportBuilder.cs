@@ -28,6 +28,7 @@ namespace D65Cal {
         public AdioTelemetry AdioTelemetry;
         public DisplayResponse Response;
         public JointRun Joint;
+        public NitRun NitRun;
         public List<Wb2Sample> Wb2Samples;
         public DomainVerificationResult CandidateGate;
         public string ReviewDecision;
@@ -132,6 +133,10 @@ namespace D65Cal {
                     Local.VerifiedOverwrite(FileName("signal-audit.json"), new JavaScriptSerializer().Serialize(dto));
                 } catch { }
             }
+            if (NitRun != null) {
+                try { Local.VerifiedOverwrite(FileName("adio-nits.json"), new JavaScriptSerializer().Serialize(NitRun)); }
+                catch (Exception ex) { Log("Esportazione ciclo in nit fallita · " + ex.Message); }
+            }
             if (Joint != null) {
                 try { Local.VerifiedOverwrite(FileName("adio-joint.json"), new JavaScriptSerializer().Serialize(Joint)); }
                 catch (Exception ex) { Log("Esportazione ADIO v2 fallita · " + ex.Message); }
@@ -181,7 +186,7 @@ namespace D65Cal {
                 ? string.Format(inv, "BT.2020 PQ (Absolute Y) · ΔE ITP · Bianco diffuso {0:0} nit ({1})", c.HdrDiffuseWhite, Math.Abs(c.HdrDiffuseWhite - 203.0) < 1.0 ? "BT.2408" : "Spyder5")
                 : string.Format(inv, "Rec.709 · ΔE2000 · {0} · {1} (W={2:F1} nit, B={3:F4} nit)",
                     c.GammaShortLabel,
-                    c.RelativeSdr ? "Relative Y" : "Absolute Y", c.EffectiveWhite, c.EffectiveBlack);
+                    NitRun != null ? "Target SDR" : c.RelativeSdr ? "Relative Y" : "Absolute Y", NitRun != null ? NitRun.Goal.Target : c.EffectiveWhite, c.EffectiveBlack);
             b.AppendFormat(inv, "<p style='color:#7d93aa;font-size:12.5px;margin:0'>{0} · {1} · strategia {2} · repliche {3} chiaro / {4} scuro (&lt;{5:0.#} nit) · attesa {6} ms · timeout patch {7} s · intervallo prudenziale {8}–{9} cd/m² · CCSS {10}</p>",
                 modeSummary,
                 c.Limited ? (c.LimitedPassthrough ? "Limited (passthrough)" : "Limited (Studio)") : "Full",
@@ -222,9 +227,25 @@ namespace D65Cal {
                 b.Append("</div>");
             }
 
+            if (NitRun != null) {
+                var goal = NitRun.Goal;
+                b.Append("<div class='card'><h2>Target SDR · ricerca della luminanza</h2>");
+                b.AppendFormat(inv, "<p>Bianco iniziale {0:F2} nit · obiettivo {1:F2} ± {2:F2} nit · avviso fino a ±{3:F2} nit · {4} mappe</p>",
+                    NitRun.InitialWhite, goal.Target, goal.Tolerance, goal.Warning, NitRun.Maps.Count);
+                b.AppendFormat(inv, "<p>Obiettivo / avviso per i grigi · ΔE00 medio {0:F2} / {1:F2} · massimo {2:F2} / {3:F2} · errore EOTF {4:F2}% / {5:F2}%</p>",
+                    goal.MeanDe, goal.WarnMeanDe, goal.MaxDe, goal.WarnMaxDe, goal.Eotf, goal.WarnEotf);
+                b.Append("<table><tr><th>Fase</th><th>Luce</th><th>Bianco in nit</th><th>Scarto in nit</th><th>ΔE00 RMS</th></tr>");
+                foreach (var x in NitRun.Checks)
+                    b.AppendFormat(inv, "<tr><td>{0}</td><td>{1}</td><td>{2:F2}</td><td>{3:+0.00;-0.00;0}</td><td>{4}</td></tr>",
+                        Html(x.Phase), x.Light, x.White, x.White - goal.Target, x.Points.Count > 1 ? x.RmsDe.ToString("F2", inv) : "—");
+                b.Append("</table><p>Scelta locale · " + Html(NitRun.Best ?? "nessuna") + ". " +
+                    (NitRun.Accepted ? "Configurazione mantenuta." : NitRun.Restored ? "Backup ripristinato." : "Ripristino non certificato.") + "</p>");
+                foreach (string line in NitRun.Decisions.Concat(NitRun.Verification)) b.Append("<p>" + Html(line) + "</p>");
+                b.Append("</div>");
+            }
             if (Joint != null) {
                 var j = Joint;
-                b.Append("<div class='card'><h2>ADIO v2 · selezione WB2</h2><p>" + Html(j.Reason) + "</p>");
+                b.Append("<div class='card'><h2>ADIO v2 · selezione WB2" + (NitRun == null ? "" : " · ultimo tentativo") + "</h2><p>" + Html(j.Reason) + "</p>");
                 b.AppendFormat(inv, "<p>{0} · {1} configurazioni di mappatura · {2} combinazioni esaminate, incluse le rivalutazioni.</p>",
                     j.Reused ? "Mappa precedente riconfermata" : "Mappa della sessione", j.MappingTrials, j.Evaluated);
                 if (j.Controls != null) b.Append("<p>Ordine delle variazioni in tacche · " + Html(string.Join(", ", j.Controls)) + "</p>");
@@ -285,7 +306,7 @@ namespace D65Cal {
                 }
                 if (!c.Hdr && !double.IsNaN(PreRefWhite) && !double.IsNaN(PostRefWhite)) {
                     double wDiff = Math.Abs(PostRefWhite - PreRefWhite) / Math.Max(1.0, PreRefWhite) * 100.0;
-                    string wNote = wDiff > 2.0 ? " ⚠ (riferimenti bianco diversi del " + wDiff.ToString("F1", inv) + "%)" : " (riferimento coerente)";
+                    string wNote = NitRun != null ? " (bianco fisico della candidata, target fisso)" : wDiff > 2.0 ? " ⚠ (riferimenti bianco diversi del " + wDiff.ToString("F1", inv) + "%)" : " (riferimento coerente)";
                     string blkInfo = (!double.IsNaN(PreRefBlack) && !double.IsNaN(PostRefBlack))
                         ? string.Format(inv, " · Nero: B_pre = <strong>{0:F4} nit</strong> → B_post = <strong>{1:F4} nit</strong>", PreRefBlack, PostRefBlack)
                         : "";
@@ -309,7 +330,7 @@ namespace D65Cal {
                         ph.DeltaWhitePct, dv.PassDeltaWhite ? "good" : "bad");
                 }
                 if (ph != null && ph.HasData) {
-                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>MAPE Y Fisico Totale (vs W0,B0)</div><div class='val {3}'>{0:F2}% → {1:F2}% ({2:+0.00;-0.00;0.00} pp)</div></div>",
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>MAPE Y Fisico Totale (vs " + (NitRun == null ? "W0,B0" : "target,B0") + ")</div><div class='val {3}'>{0:F2}% → {1:F2}% ({2:+0.00;-0.00;0.00} pp)</div></div>",
                         ph.PreTotalMeanAbsYPct, ph.PostTotalMeanAbsYPct, ph.DeltaTotalMeanAbsYPct, dv.PassTotalY ? "good" : "bad");
                     b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>MAPE EOTF Relativa Pura (vs W1,B1)</div><div class='val {3}'>{0:F2}% → {1:F2}% ({2:+0.00;-0.00;0.00} pp)</div></div>",
                         ph.PrePureEotfMeanAbsYPct, ph.PostPureEotfMeanAbsYPct, ph.DeltaPureEotfMeanAbsYPct, dv.PassPureEotf ? "good" : "bad");

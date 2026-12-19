@@ -108,6 +108,8 @@ namespace D65Cal {
             if (!tv.IsRealHardware) {
                 Check();
                 for (int i = 0; i < values.Length; i++) Set(i, values[i]);
+                var sim = tv as ISimulatedPanelLight;
+                if (sim != null) sim.RestoreLight();
                 Check();
                 LastRestoreLevel = RestoreCertificationLevel.FullCertified;
                 LastRestoreCertified = true;

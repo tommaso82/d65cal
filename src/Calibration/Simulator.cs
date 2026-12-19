@@ -18,7 +18,9 @@ namespace D65Cal {
         int Bound(int index);
     }
 
-    public sealed class VirtualTv : IControls, IMeter {
+    internal interface ISimulatedPanelLight : ITargetPanelLight { void RestoreLight(); }
+
+    public sealed class VirtualTv : IControls, IMeter, ISimulatedPanelLight {
         public readonly Setup C;
         public string Context { get; set; }
         public bool IsRealHardware { get { return false; } }
@@ -57,7 +59,25 @@ namespace D65Cal {
         }
 
         public void SetJournalPath(string path) { }
-        public void PrepareForCalibration(CalibrationOptions opts, string journalPath, Action<string> log) { }
+        double initialWhite;
+        int lightStep;
+        bool targeting;
+        public void PrepareForCalibration(CalibrationOptions opts, string journalPath, Action<string> log) {
+            targeting = opts != null && opts.Nits != null;
+            initialWhite = PanelWhite;
+            lightStep = 0;
+        }
+        public ResponseAxis BindTargetLight() {
+            if (!targeting) throw new InvalidOperationException("Luce simulata non abilitata.");
+            return new ResponseAxis("PanelLight", 0, -NitGoal.Travel, NitGoal.Travel, NitGoal.Travel, v => {
+                if (Math.Abs(v - lightStep) != 1 || Math.Abs(v) > NitGoal.Travel) throw new ArgumentOutOfRangeException("v");
+                lightStep = v;
+                PanelWhite = initialWhite * (1 + 0.04 * v);
+            });
+        }
+        void ISimulatedPanelLight.RestoreLight() {
+            if (targeting) { PanelWhite = initialWhite; lightStep = 0; }
+        }
         public void PrepareStage(bool enableWb20, bool enableCms, Action<string> log) { }
 
         public void RestoreState(int[] targetValues, Action<string> log) {

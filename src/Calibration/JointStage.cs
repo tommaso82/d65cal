@@ -38,7 +38,7 @@ namespace D65Cal {
                 tx.VerifyCurrent();
                 if (!state.Take(6).SequenceEqual(axes.Take(6).Select(a => a.Center)))
                     throw new IOException("Ritorno WB2 incompleto.");
-                if (Log != null) Log("ADIO v2 · " + reason + " · ritorno ad ADIO v1.2");
+                if (Log != null) Log("ADIO v2 · " + reason + (opts.Nits == null ? " · ritorno ad ADIO v1.2" : " · mantenimento centro WB2"));
                 return false;
             };
             if (guards.MaxPatchReads < 2 * levels.Length + 3 || guards.MaxPhysicalMoves < 2)
@@ -67,7 +67,7 @@ namespace D65Cal {
                 return scan;
             };
             // A preceding EOTF change invalidates the response even if the backup still matches.
-            if (state.SequenceEqual(tx.Original) && MatchesProfile(opts.PreviousMap, run.Profile, axes, levels)) {
+            if (opts.Nits == null && state.SequenceEqual(tx.Original) && MatchesProfile(opts.PreviousMap, run.Profile, axes, levels)) {
                 var probe = read("Controllo mappa");
                 run.ProfileCheck = probe;
                 if (JointWb2.Consistent(opts.PreviousMap.Scans.Last(), probe, levels)) {

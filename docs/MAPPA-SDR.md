@@ -46,6 +46,37 @@ La scansione ha un costo esplicito di 45–102 patch con tutti i controlli dispo
 
 Il report HTML e `adio-joint.json` mostrano sorgente della mappa, configurazioni, previsioni, misure, esiti e ragione di un eventuale ritorno a v1.2. Le variazioni sono relative allo stato all'ingresso del WB2. `Selected` indica la selezione locale. Per conoscere l'esito sulla TV consulta lo stato finale del report e la verifica di ripristino. `Profile.Restored` riguarda soltanto la mappatura separata. In caso di riuso gli identificatori delle letture nel profilo si riferiscono alla sessione originale.
 
+## Target SDR in nit
+
+Attiva **Target SDR in nit · luce ±6** nella pagina Calibrazione a stadi, con SDR e Relative Y selezionati. È una modalità sperimentale, disattivata all’avvio. Seleziona automaticamente ADIO v2 e sostituisce la sonda Backlight ±1 con una regolazione dedicata. Il pulsante di mappatura separata ignora questo ciclo. Il simulatore usa una variazione del 4% del bianco iniziale per tacca. Il driver Samsung usa il valore fisico letto dal backup e verifica ogni scrittura.
+
+Per una prima prova controlla ingresso, modalità immagine, stato dei registri e backup. Lascia disattivati EOTF, WB20 e CMS per isolare il WB2. Avvia **Dry-Run**. Anche in questa modalità la TV riceve modifiche reali e temporanee. Al termine controlla la certificazione di ripristino nel report. In modalità normale la configurazione accettata rimane sul televisore.
+
+### Soglie iniziali modificabili
+
+| Misura sulla verifica indipendente | Obiettivo | Limite per proporre un avviso |
+|---|---:|---:|
+| Bianco al 100% | 120 ± 2 nit | ±5 nit dal target |
+| ΔE00 medio dei grigi | ≤ 1 | ≤ 2 |
+| ΔE00 massimo dei grigi | ≤ 2 | ≤ 3 |
+| Errore medio assoluto EOTF dei grigi | ≤ 2% | ≤ 5% |
+
+I valori sono sperimentali. Imposta il bianco desiderato entro l’intervallo della sonda prima dell’avvio. Il target resta fisso nel calcolo di ΔE00 e Y durante l’intera calibrazione. La forma della curva viene verificata usando il bianco fisico di ciascuna serie e il nero di riferimento, eventualmente rimisurato se richiesto. Una variazione intenzionale del bianco rispetto alla partenza può quindi essere accettata.
+
+### Sequenza e limiti
+
+1. Il motore conserva un unico backup iniziale, misura gli ancoraggi e la serie di controllo indipendente. Porta il bianco verso il target una tacca per volta, entro i limiti del driver e al massimo sei tacche in entrambe le direzioni rispetto al backup. Misura il bianco a ogni passo. Si ferma entro la tolleranza, al superamento del target o al primo passo senza miglioramento. In quest’ultimo caso torna alla tacca precedente.
+2. Esegue EOTF se selezionato. Per ogni passaggio WB2 acquisisce una nuova mappa RGB di 45 patch, oppure 90 con i livelli aggiuntivi. Durante la ricerca confronta i grigi normalizzati al bianco della prova. Permette una variazione temporanea del bianco fino al 15% rispetto all’inizio del passaggio. Le verifiche della previsione usano XYZ fisico. Se la mappa è inattendibile conserva il centro del passaggio.
+3. Rimisura la regolazione RGB scelta, recupera il bianco con la luce e ricontrolla i livelli della mappa. Una variazione oltre 0,75 m-u′v′ o 1,5% di Y normalizzata fa ripetere la caratterizzazione se rimangono tempo e prove. Se attivo, anche lo stadio EOTF può ripartire. Il motore può affinare ulteriormente un risultato ancora lontano dagli obiettivi.
+4. Tra le configurazioni locali misurate privilegia quelle entro gli obiettivi, poi quelle entro i limiti di avviso. A parità di fascia usa il ΔE00 RMS sulla griglia, con margine di 0,05. Se deve tornare a un passaggio precedente, ripristina i suoi valori di luce, WB2, gamma e ombre e li rimisura. WB20 e CMS opzionali seguono questa scelta, con un ultimo controllo della luce. La serie indipendente resta esclusa dall’ottimizzazione.
+5. Il motore verifica la candidata e, prima di mantenerla, ripete la serie indipendente e il bianco. Restano attive le verifiche di miglioramento dei grigi, non regressione dei colori, Y ed EOTF. Sul limite di regressione Y si aggiunge il solo scostamento percentuale del bianco misurato entro la tolleranza. La guardia di forma EOTF rimane attiva anche se il bianco è perfetto.
+
+La ricerca consente da 1 a 3 passaggi e da 1 a 120 minuti (valori iniziali 3 e 45). Il limite globale delle prove può ridurre i passaggi. Il tempo è controllato tra le operazioni, dalla prima regolazione della luce fino alla fine degli stadi. Backup, misure iniziali, verifica indipendente finale e ripristino sono esclusi. Un timeout causa il ripristino, come un errore di comunicazione o un’interruzione.
+
+**ADIO · chiedi sui compromessi SDR** consente la conferma manuale solo entro i limiti di avviso e con due serie complete. Sono inoltre necessari il superamento delle guardie sui grigi, sui colori e sulla forma EOTF, un ΔE00 RMS complessivo migliore, colori senza aumento di RMS e regressione Y entro 2 punti percentuali più lo scarto percentuale del bianco dal target. La conferma è facoltativa e viene registrata separatamente. Se manca o se una misura supera i limiti il motore ripristina il backup. In Dry-Run verifica la candidata, ripristina e misura lo stato ripristinato.
+
+Nel report HTML consulta **Target SDR**. Il file `adio-nits.json` contiene le soglie, le mappe dei passaggi, le misure per tacca, le decisioni e l’esito. `CurrentLight` indica l’ultima tacca di ricerca prima dell’eventuale ripristino. `Accepted` e `Restored` descrivono l’esito della sessione. `adio-joint.json` contiene l’ultimo tentativo WB2. Una selezione locale può essere respinta dalla verifica indipendente.
+
 ## AutoCal ADIO SDR
 
 Le normali sessioni registrano in `wb2-samples.json` anche le misure valide delle prove scartate, le letture incrociate e W100. L'ordine dei sei registri è Gain R, G, B seguito da Offset R, G, B. `ReadingId` collega le repliche ai CSV. `candidate-verification.json` conserva la valutazione prima della conferma o del ripristino. La valutazione effettiva del motore resta in `domain-verification.json`.
@@ -57,3 +88,5 @@ I limiti sperimentali per chiedere una decisione sono |ΔW| ≤ 5%, peggiorament
 ## Integrazione di altri display
 
 Il modello `DisplayResponse` riceve controlli nominati con centro, intervallo, passo e operazione di modifica, più una funzione di misura. I driver hardware di AutoCal implementano `IVerifiedControlSession` per l'esclusione delle operazioni concorrenti, il backup e la certificazione. Il percorso WB2 corrente associa i primi sei controlli RGB del contratto D65Cal. `IPanelLightProbe` è opzionale e richiede una retroilluminazione con origine verificata e ripristino gestito dal driver. Per altri marchi serve un adattatore e il collegamento alla selezione dispositivo.
+
+Per il ciclo con obiettivo in nit il driver deve implementare anche `ITargetPanelLight`, con origine verificata, controllo dei limiti e dei passi, rilettura e ripristino dalla stessa sessione. La disponibilità della sola sonda ±1 non abilita la ricerca estesa.

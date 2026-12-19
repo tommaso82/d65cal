@@ -203,7 +203,9 @@ namespace D65Cal {
 
         // Page 7: Staged Automatic Calibration
         CheckBox chkStageEotf, chkStageWb2, chkStageWb20, chkStageCms, chkAutoRealTv, chkAdioWb2, chkMeasurePostBlack;
-        CheckBox chkMapExtended, chkMapLight, chkReviewAdio, chkJoint;
+        CheckBox chkMapExtended, chkMapLight, chkReviewAdio, chkJoint, chkNitGoal;
+        TextBox nitWhite, nitTol, nitWarn, nitMean, nitMeanWarn, nitMax, nitMaxWarn, nitShape, nitShapeWarn;
+        TextBox nitPasses, nitMinutes;
         DisplayResponse previousMap;
         TextBlock txtAutoStage, txtAutoStats;
         ProgressBar pbAuto;
@@ -915,6 +917,33 @@ namespace D65Cal {
             return dock;
         }
 
+        static TextBox NitField(WrapPanel row, string label, string initial) {
+            row.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center });
+            var box = new TextBox { Text = initial, Width = 45, Margin = new Thickness(5, 2, 10, 2) };
+            row.Children.Add(box);
+            return box;
+        }
+
+        static double NitValue(TextBox field) {
+            double value;
+            if (!double.TryParse(field.Text.Trim().Replace(',', '.'), NumberStyles.AllowDecimalPoint,
+                CultureInfo.InvariantCulture, out value) || !(value > 0) || double.IsInfinity(value))
+                throw new FormatException("Controlla i valori del target SDR. Usa numeri positivi.");
+            return value;
+        }
+
+        NitGoal ReadNitGoal(Setup cfg) {
+            double rounds = NitValue(nitPasses), minutes = NitValue(nitMinutes);
+            if (rounds != Math.Truncate(rounds) || rounds > 3 || minutes != Math.Truncate(minutes) || minutes > 120)
+                throw new FormatException("Usa da 1 a 3 passaggi e da 1 a 120 minuti interi.");
+            var goal = new NitGoal { Target = NitValue(nitWhite), Tolerance = NitValue(nitTol), Warning = NitValue(nitWarn),
+                MeanDe = NitValue(nitMean), WarnMeanDe = NitValue(nitMeanWarn), MaxDe = NitValue(nitMax),
+                WarnMaxDe = NitValue(nitMaxWarn), Eotf = NitValue(nitShape), WarnEotf = NitValue(nitShapeWarn),
+                Passes = (int)rounds, Minutes = (int)minutes };
+            goal.Validate(cfg);
+            return goal;
+        }
+
         // PAGE 7: Staged Automatic Calibration
         UIElement BuildPage7StagedCal() {
             var dock = new DockPanel();
@@ -968,7 +997,33 @@ namespace D65Cal {
             chkAdioWb2.Unchecked += (s, e) => { chkJoint.IsChecked = false; };
             mapRow.Children.Add(chkJoint);
             mapRow.Children.Add(mapButton); mapRow.Children.Add(chkMapExtended); mapRow.Children.Add(chkMapLight); mapRow.Children.Add(chkReviewAdio);
+            chkNitGoal = new CheckBox { Content = "Target SDR in nit · luce ±6", Margin = new Thickness(12, 4, 0, 0),
+                ToolTip = "Sperimentale. Regola la luce pannello di una tacca alla volta e ripete WB2 se serve. Richiede Relative Y. La mappa separata ignora questo ciclo." };
+            mapRow.Children.Add(chkNitGoal);
             topStack.Children.Add(StripBox(mapRow));
+            var nitRow = new WrapPanel();
+            nitWhite = NitField(nitRow, "Bianco (nit)", "120");
+            nitTol = NitField(nitRow, "±", "2");
+            nitWarn = NitField(nitRow, "Avviso ±", "5");
+            nitMean = NitField(nitRow, "Grigi ΔE00 medio", "1");
+            nitMeanWarn = NitField(nitRow, "Avviso", "2");
+            nitMax = NitField(nitRow, "ΔE00 max", "2");
+            nitMaxWarn = NitField(nitRow, "Avviso", "3");
+            nitShape = NitField(nitRow, "EOTF %", "2");
+            nitShapeWarn = NitField(nitRow, "Avviso", "5");
+            nitPasses = NitField(nitRow, "Passaggi WB2", "3");
+            nitMinutes = NitField(nitRow, "Minuti ricerca", "45");
+            var nitBox = StripBox(nitRow);
+            nitBox.Visibility = Visibility.Collapsed;
+            topStack.Children.Add(nitBox);
+            chkNitGoal.Checked += (s, e) => {
+                chkJoint.IsChecked = true;
+                chkMapLight.IsChecked = false;
+                chkMapLight.IsEnabled = false;
+                nitBox.Visibility = Visibility.Visible;
+            };
+            chkNitGoal.Unchecked += (s, e) => { chkMapLight.IsEnabled = true; nitBox.Visibility = Visibility.Collapsed; };
+            chkJoint.Unchecked += (s, e) => { chkNitGoal.IsChecked = false; };
 
             var progBox = new DockPanel();
             txtAutoStage = new TextBlock { Text = "Pronto · Backup SHA-256 automatico prima della prima modifica.", FontWeight = FontWeights.SemiBold, FontSize = 12 };
@@ -1238,6 +1293,10 @@ namespace D65Cal {
             if (chkAdioWb2 != null) {
                 chkAdioWb2.IsEnabled = !setup.Hdr;
                 if (chkJoint != null) chkJoint.IsEnabled = !setup.Hdr;
+                if (chkNitGoal != null) {
+                    chkNitGoal.IsEnabled = !setup.Hdr && setup.RelativeSdr;
+                    if (!chkNitGoal.IsEnabled) chkNitGoal.IsChecked = false;
+                }
                 if (setup.Hdr) chkAdioWb2.IsChecked = false;
             }
             if (chkMeasurePostBlack != null) {
@@ -2337,7 +2396,19 @@ namespace D65Cal {
                 opts.MapPanelLight = chkMapLight.IsChecked == true;
                 opts.MapExtended = chkMapExtended.IsChecked == true;
                 opts.PreviousMap = previousMap;
-                if (realTv && MessageBox.Show(this,
+                if (chkNitGoal.IsChecked == true) {
+                    try { opts.Nits = ReadNitGoal(cfg); }
+                    catch (FormatException ex) { MessageBox.Show(this, ex.Message); return; }
+                    catch (InvalidOperationException ex) { MessageBox.Show(this, ex.Message); return; }
+                    opts.PreviousMap = null;
+                    opts.MapPanelLight = false;
+                    if (realTv && MessageBox.Show(this, string.Format(CultureInfo.InvariantCulture,
+                        "Target SDR {0:F2} ± {1:F2} nit. La retroilluminazione può spostarsi fino a ±{2} tacche rispetto al backup, una alla volta.\n" +
+                        "Fino a {3} passaggi WB2 con nuove mappe da {4} patch. Ricerca limitata a {5} minuti, escluse verifiche e ripristino.\n{6} Avviare?",
+                        opts.Nits.Target, opts.Nits.Tolerance, NitGoal.Travel, opts.Nits.Passes, opts.MapExtended ? 90 : 45, opts.Nits.Minutes,
+                        dryRun ? "Dry-run con modifiche temporanee e ripristino." : "Le modifiche accettate restano sulla TV."),
+                        "Target SDR · TV reale", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+                } else if (realTv && MessageBox.Show(this,
                     "ADIO v2 verifica la mappa disponibile o la misura da zero. Prova combinazioni di Gain e Offset RGB" +
                     (opts.MapPanelLight ? " e può modificare anche la retroilluminazione di una tacca" : "") +
                     ". Oltre alle misure AutoCal, la mappa può richiedere fino a " +
@@ -2467,9 +2538,21 @@ namespace D65Cal {
                             preRefBlack = engine.PreAnchor != null ? engine.PreAnchor.Black : cfg.EffectiveBlack;
                             preBlackFallback = cfg.BlackFallback; preBlackManual = cfg.OverrideSdrBlack || !cfg.RelativeSdr;
                             postRefBlack = engine.PostAnchor != null ? engine.PostAnchor.Black : cfg.EffectiveBlack;
+                            if (opts.Nits != null && engine.Accepted && engine.PostAnchor != null) {
+                                cfg.MeasuredWhite = engine.PostAnchor.White;
+                                if (engine.PostAnchor.BlackMeasured) {
+                                    cfg.MeasuredBlack = engine.PostAnchor.Black;
+                                    cfg.BlackBelowFloor = engine.PostAnchor.BlackBelowFloor;
+                                }
+                            }
                             finalStatus = engine.Accepted ? "Completata · accettata" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato");
                             Dispatcher.Invoke(() => {
                                 preSetup = postSetup = activeSessionSetup = cfg.Clone();
+                                if (opts.Nits != null) {
+                                    preSetup = cfg.Clone();
+                                    postSetup = cfg.Clone();
+                                    preSetup.ActiveGoal = postSetup.ActiveGoal = opts.Nits;
+                                }
                                 if (cfg.Hardware == setup.Hardware && !setup.PatternOnly) {
                                     setup.CopySdrAnchor(cfg);
                                     RebuildActivePatch();
@@ -2491,6 +2574,7 @@ namespace D65Cal {
                         } finally {
                             report.Response = engine.LastResponse;
                             report.Joint = engine.LastJoint;
+                            report.NitRun = engine.LastNitRun;
                             if (engine.PreAnchor != null) {
                                 report.PreRefWhite = engine.PreAnchor.White;
                                 report.PreRefBlack = engine.PreAnchor.Black;

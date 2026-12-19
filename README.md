@@ -19,6 +19,8 @@ Read the [consolidation audit and Q90T test procedure](docs/AUDIT-2026-12-18.md)
 
 See the [operator guide](docs/MAPPA-SDR.md) for a separate, reversible multi-level WB2 response scan, optional panel light probing, joint XYZ prediction checks, and opt-in review of photometric warnings. The physical adapter currently targets Samsung. New drivers can implement the verified session and optional light interfaces. Enable **ADIO v2 · scelta congiunta** for bounded joint RGB Gain/Offset selection, with optional Backlight ±1. The solver measures a new response or optically rechecks a matching verified standalone scan from this app instance. It remeasures the best candidate, retains the independent final gate and falls back to v1.2 if the model is unreliable. Hardware validation is pending.
 
+For an absolute SDR white goal, enable **Target SDR in nit · luce ±6** in staged calibration with Relative Y. This separate opt-in mode can adjust panel light one step at a time, remap WB2 up to three times, and compare the final grayscale to configurable accuracy and warning bands. [Target workflow, limits and recovery](docs/MAPPA-SDR.md#target-sdr-in-nit). Tested with simulated displays and a mock Samsung transport only.
+
 ### ADIO v1.2 · experimental SDR WB2
 
 Enable **ADIO v1.2 WB2** with two-point white balance. The optimizer alternates Gain and Offset when either correction disturbs the other anchor. It stops on target or noise floor, lack of progress, or the existing limits of 24 candidate probes and 36 WB2 patch reads. Each refinement block can use up to four probes. The remaining stage budget still takes precedence.

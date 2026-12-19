@@ -2825,7 +2825,7 @@ namespace D65Cal {
     // Adapter exposing a real paired & unlocked Samsung TV to the Staged Calibration Engine (IControls).
     // Enforces the core invariant: NO modifiable parameter can EVER be written unless its real original value
     // has been acquired from the TV, validated in-range, persisted to disk (SchemaVersion=2 SHA-256), and reloaded/verified.
-    public sealed class SamsungTvControls : IVerifiedControlSession, IPanelLightProbe {
+    public sealed class SamsungTvControls : IVerifiedControlSession, IPanelLightProbe, ITargetPanelLight {
         static readonly string[] Wb2Keys = { "R-Gain", "G-Gain", "B-Gain", "R-Offset", "G-Offset", "B-Offset" };
         static readonly string[] CmsAxes = { "Red", "Green", "Blue", "Cyan", "Magenta", "Yellow" };
         static readonly string[] CmsChKeys = { "colorSpace.Red", "colorSpace.Green", "colorSpace.Blue" };
@@ -2857,10 +2857,14 @@ namespace D65Cal {
         TvBackupRecord verifiedPreCalBackup;
         bool backupIsComplete;
         int observedFullCaptureMs;
-        bool panelLightTouched, panelLightBound, allowPanelLight;
+        bool panelLightTouched, panelLightBound, allowPanelLight, allowTargetLight;
         int panelLightOriginal, panelLightCurrent;
 
-        public ResponseAxis BindPanelLight() {
+        public ResponseAxis BindPanelLight() { return BindLight(false); }
+        public ResponseAxis BindTargetLight() { return BindLight(true); }
+
+        ResponseAxis BindLight(bool targeting) {
+            if (targeting != allowTargetLight) throw new InvalidOperationException("Profilo luce non autorizzato.");
             if (!allowPanelLight || cfg.Hdr || !backupIsComplete || verifiedPreCalBackup == null || panelLightBound)
                 throw new InvalidOperationException("Retroilluminazione non disponibile per questa sessione.");
             int value;
@@ -2872,9 +2876,11 @@ namespace D65Cal {
             panelLightBound = true;
             panelLightOriginal = panelLightCurrent = value;
             var source = verifiedPreCalBackup;
-            return new ResponseAxis("Backlight", value, spec.Min, spec.Max, 1, target => {
+            int range = targeting ? NitGoal.Travel : 1;
+            return new ResponseAxis("Backlight", value, spec.Min, spec.Max, range, target => {
                 ct.ThrowIfCancellationRequested();
-                if (!panelLightBound || verifiedPreCalBackup != source || !backupIsComplete || Math.Abs((long)target - value) > 1)
+                if (!panelLightBound || verifiedPreCalBackup != source || !backupIsComplete || Math.Abs((long)target - value) > range ||
+                    target < spec.Min || target > spec.Max || (targeting && Math.Abs((long)target - panelLightCurrent) != 1))
                     throw new InvalidOperationException("Sonda retroilluminazione fuori sessione o fuori intervallo.");
                 panelLightTouched = true; // Include an RPC that reached the device but lost its reply.
                 tv.WriteVerified("backlight", target, tvContext, ct, null, panelLightCurrent);
@@ -3271,7 +3277,8 @@ namespace D65Cal {
             backupIsComplete = true;
             verifiedPreCalBackup = verifiedRec;
             panelLightTouched = panelLightBound = false;
-            allowPanelLight = opts != null && opts.MapPanelLight &&
+            allowTargetLight = opts != null && opts.Nits != null && opts.UseJointWb2 && !opts.MapResponse;
+            allowPanelLight = opts != null && (opts.MapPanelLight || allowTargetLight) &&
                 ((opts.MapResponse && opts.DryRun) || (opts.UseJointWb2 && opts.RunWb2 && opts.UseAdioWb2));
             ApplySnapshotIntoMemory(fullSnap, true);
 

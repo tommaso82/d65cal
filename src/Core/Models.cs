@@ -195,8 +195,10 @@ namespace D65Cal {
             get { return !Hdr && RelativeSdr && !double.IsNaN(MeasuredWhite) && !double.IsInfinity(MeasuredWhite) && MeasuredWhite > 1.0; }
         }
 
+        // Scoped to one AutoCal operation. MeasuredWhite always remains the actual pre-calibration reading.
+        internal NitGoal ActiveGoal;
         public double EffectiveWhite {
-            get { return HasSdrAnchor ? MeasuredWhite : White; }
+            get { return ActiveGoal != null ? ActiveGoal.Target : HasSdrAnchor ? MeasuredWhite : White; }
         }
 
         public string BlackReferenceLabel {
@@ -974,6 +976,8 @@ namespace D65Cal {
             var preList = preReadings == null ? new List<Reading>() : preReadings.Where(r => r != null && r.P != null && r.P.Grey && r.IsPhotometricValid && !double.IsNaN(r.XYZ.Y) && r.XYZ.Y > 0.0).ToList();
             var postList = postReadings == null ? new List<Reading>() : postReadings.Where(r => r != null && r.P != null && r.P.Grey && r.IsPhotometricValid && !double.IsNaN(r.XYZ.Y) && r.XYZ.Y > 0.0).ToList();
 
+            var goal = baseSetup.ActiveGoal;
+            var targetAnchor = goal == null ? null : new PhotometricAnchor { White = goal.Target, Black = preAnchor.Black };
             var postQueues = new Dictionary<string, Queue<Reading>>(StringComparer.OrdinalIgnoreCase);
             foreach (var r in postList) {
                 string key = PatchKey(r.P);
@@ -993,9 +997,10 @@ namespace D65Cal {
                 double yRef1 = postAnchor != null ? DecodeForAnchor(baseSetup, postAnchor, sig) : yRef0;
                 if (yRef0 <= 0.0 || yRef1 <= 0.0 || double.IsNaN(yRef0) || double.IsNaN(yRef1)) continue;
 
+                double purePre = 100.0 * (preR.XYZ.Y / yRef0 - 1.0);
+                if (targetAnchor != null) yRef0 = DecodeForAnchor(baseSetup, targetAnchor, sig);
                 double totPre = 100.0 * (preR.XYZ.Y / yRef0 - 1.0);
                 double totPost = 100.0 * (postR.XYZ.Y / yRef0 - 1.0);
-                double purePre = totPre; // Pre anchor IS (W_0, B_0)
                 double purePost = 100.0 * (postR.XYZ.Y / yRef1 - 1.0);
                 res.Levels.Add(new PhotometricLevelDelta {
                     Name = preR.P.Name,
@@ -1106,20 +1111,32 @@ namespace D65Cal {
             } else {
                 res.PassDeltaWhite = !double.IsNaN(res.Photometry.DeltaWhitePct)
                     && res.Photometry.DeltaWhitePct >= -crit.MaxWhiteLossPct - 1e-9;
-                if (!res.PassDeltaWhite) {
+                if (baseSetup.ActiveGoal != null)
+                    res.PassDeltaWhite = postAnchor != null && Math.Abs(postAnchor.White - baseSetup.ActiveGoal.Target) <= baseSetup.ActiveGoal.Tolerance;
+                if (!res.PassDeltaWhite && baseSetup.ActiveGoal != null) {
+                    res.RejectionReasons.Add(string.Format(inv, "Bianco fuori obiettivo {0:F2} ± {1:F2} nit.",
+                        baseSetup.ActiveGoal.Target, baseSetup.ActiveGoal.Tolerance));
+                } else if (!res.PassDeltaWhite) {
                     res.RejectionReasons.Add(string.Format(inv,
                         "Guardia δ_W violata: ΔW = {0:+0.00;-0.00;0.00}% (limite minimo -{1:0.0}%)",
                         res.Photometry.DeltaWhitePct, crit.MaxWhiteLossPct));
                 }
 
+                // Only the measured uniform white offset within the operator's tolerance is
+                // allowed on top of the original Y budget. Shape still has its own strict gate.
+                double totalLimit = crit.MaxTotalYRegressionPp;
+                if (baseSetup.ActiveGoal != null && postAnchor != null) {
+                    var g = baseSetup.ActiveGoal;
+                    totalLimit += 100 * Math.Min(g.Tolerance, Math.Abs(postAnchor.White - g.Target)) / g.Target;
+                }
                 res.PassTotalY = res.Photometry.HasData
                     && !double.IsNaN(res.Photometry.DeltaTotalMeanAbsYPct)
-                    && res.Photometry.DeltaTotalMeanAbsYPct <= crit.MaxTotalYRegressionPp + 1e-9;
+                    && res.Photometry.DeltaTotalMeanAbsYPct <= totalLimit + 1e-9;
                 if (!res.PassTotalY) {
                     res.RejectionReasons.Add(string.Format(inv,
                         "Guardia δ_Y,tot violata: MAPE Y fisico {0:0.00}% → {1:0.00}% ({2:+0.00;-0.00;0.00} pp > +{3:0.00} pp)",
                         res.Photometry.PreTotalMeanAbsYPct, res.Photometry.PostTotalMeanAbsYPct,
-                        res.Photometry.DeltaTotalMeanAbsYPct, crit.MaxTotalYRegressionPp));
+                        res.Photometry.DeltaTotalMeanAbsYPct, totalLimit));
                 }
 
                 res.PassPureEotf = res.Photometry.HasData

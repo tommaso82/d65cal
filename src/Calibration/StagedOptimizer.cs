@@ -17,6 +17,7 @@ namespace D65Cal {
         public bool UseAdioWb2;
         public bool MapResponse, MapExtended, MapPanelLight, UseJointWb2;
         internal DisplayResponse PreviousMap;
+        public NitGoal Nits;
         public double Wb2HighIreSdr;
         public double Wb2LowIreSdr;
         public bool MeasurePostBlack;
@@ -261,6 +262,7 @@ namespace D65Cal {
             bool allowOperatorPromptInStrict, bool allowCandidateDrop) {
             Stop.ThrowIfCancellationRequested();
 
+            CheckNitTime();
             // Safe anchor reuse: ONLY in non-AutoCal series when physical PatchKey + gamma + context + meter + CCSS + signal fingerprint match!
             EnsureAnchorCacheGammaValid();
             if (allowAnchorReuse && !forceStrict) {
@@ -925,7 +927,12 @@ namespace D65Cal {
             var session = tv as IVerifiedControlSession;
             if (tv != null && tv.IsRealHardware && session == null)
                 throw new InvalidOperationException("Adattatore hardware privo di ripristino certificato.");
-            using (session == null ? null : session.Operation()) AutoCore(tv, file, opts);
+            try {
+                using (session == null ? null : session.Operation()) AutoCore(tv, file, opts);
+            } finally {
+                nitClock = null;
+                if (C != null) C.ActiveGoal = null;
+            }
         }
 
         DisplayResponse NewResponse(IControls tv, Transaction tx, string context) {
@@ -999,6 +1006,31 @@ namespace D65Cal {
             }
         }
 
+        void RunEotfStage(IControls tv, Transaction tx, int[] state, int stage, int stages, int lim) {
+            var eotfAnchors = C.Hdr
+                ? new List<Patch> { Patterns.Gray(C, 2), Patterns.Gray(C, 15), Patterns.Gray(C, 60), Patterns.Gray(C, 160) }
+                : new List<Patch> { Patterns.Gray(C, 10), Patterns.Gray(C, 30), Patterns.Gray(C, 60), Patterns.Gray(C, 90) };
+            List<Reading> eotfBase;
+            Score(eotfAnchors, "Base", out eotfBase);
+            double eotfFloor, eotfBaseUv;
+            double eotfScore = EvaluatePhotometricScore(eotfBase, out eotfFloor, out eotfBaseUv);
+            double meanRel = eotfBase.Average(r => r.Relative);
+            double lowRel = eotfBase.Take(2).Average(r => r.Relative);
+            // Positive meanRel (too bright) -> increase gamma (+1), decrease shadow detail (-1); negative (too dark) -> opposite
+            int gammaHint = meanRel >= 0.0 ? 1 : -1;
+            int shadowHint = lowRel >= 0.0 ? -1 : 1;
+            EmitProgress("Fase · EOTF e Ombre", "Calibrazione fotometrica EOTF", stage, stages, eotfScore, "EOTF%");
+            eotfScore = OptimizeControlPhotometric(tx, tv, state, 6, eotfAnchors, 2, gammaHint,
+                "Fase · EOTF e Ombre", stage, stages, eotfScore, eotfFloor, eotfBaseUv, lim);
+            // Refresh photometric baseline before shadow detail control
+            Score(eotfAnchors, "Base", out eotfBase);
+            eotfScore = EvaluatePhotometricScore(eotfBase, out eotfFloor, out eotfBaseUv);
+            lowRel = eotfBase.Take(2).Average(r => r.Relative);
+            shadowHint = lowRel >= 0.0 ? -1 : 1;
+            OptimizeControlPhotometric(tx, tv, state, 7, eotfAnchors, 2, shadowHint,
+                "Fase · EOTF e Ombre", stage, stages, eotfScore, eotfFloor, eotfBaseUv, lim);
+        }
+
         void AutoCore(IControls tv, string file, CalibrationOptions opts) {
             if (C.Repeat < 2) throw new InvalidOperationException("La calibrazione automatica richiede almeno 2 repliche per stimare il rumore.");
             if (tv == null) throw new ArgumentNullException("tv");
@@ -1017,6 +1049,13 @@ namespace D65Cal {
             LastAdioTelemetry = null;
             LastResponse = null;
             LastJoint = null;
+            LastNitRun = null;
+            if (opts.Nits != null) {
+                opts.Nits.Validate(C);
+                if (!opts.UseJointWb2 || opts.MapPanelLight || !(tv is ITargetPanelLight) || opts.AdioGuards != null ||
+                    opts.DomainGate != null || C.Limit < 15)
+                    throw new InvalidOperationException("Il target in nit richiede ADIO v2 SDR, controllo luce dedicato, almeno 15 prove e guardie standard.");
+            }
             if (opts.UseJointWb2 && (opts.MapResponse || C.Hdr || !opts.RunWb2 || !opts.UseAdioWb2 ||
                 opts.Wb2HighIreSdr != 80 || opts.Wb2LowIreSdr != 30))
                 throw new InvalidOperationException("ADIO v2 richiede WB2 SDR 30/80.");
@@ -1040,6 +1079,8 @@ namespace D65Cal {
                 if (OnAnchorUpdated != null) OnAnchorUpdated(C.Clone());
             }
             PreAnchor = PhotometricAnchor.FromSetup(C, !C.Hdr && C.RelativeSdr && !C.OverrideSdrBlack && !C.BlackFallback && !double.IsNaN(C.MeasuredBlack));
+            C.ActiveGoal = opts.Nits;
+            C.ValidateSdrReference();
             var independent = Patterns.Fit(C, true);
             int[] state = tv.Snapshot();
             bool doWb20 = opts.RunWb20 && state.Length > 26;
@@ -1061,33 +1102,13 @@ namespace D65Cal {
                 double preFloor = floor;
                 if (Log != null) Log(string.Format(CultureInfo.InvariantCulture, "Calibrazione a stadi avviata · RMS iniziale = {0:F4}", Before));
 
+                ResponseAxis light = opts.Nits == null ? null : StartNitCycle(tv, tx, opts, state, capWb2);
                 // ── STAGE 1: EOTF / Gamma & Shadow Detail (pure photometric objective + measured direction hint) ──
                 if (opts.RunEotf && Trials < C.Limit) {
                     VerifySignalBetweenStages("EOTF e Ombre");
                     currentStage++;
                     int lim = (!opts.RunWb2 && !opts.RunCms && !doWb20) ? C.Limit : capEotf;
-                    var eotfAnchors = C.Hdr
-                        ? new List<Patch> { Patterns.Gray(C, 2), Patterns.Gray(C, 15), Patterns.Gray(C, 60), Patterns.Gray(C, 160) }
-                        : new List<Patch> { Patterns.Gray(C, 10), Patterns.Gray(C, 30), Patterns.Gray(C, 60), Patterns.Gray(C, 90) };
-                    List<Reading> eotfBase;
-                    Score(eotfAnchors, "Base", out eotfBase);
-                    double eotfFloor, eotfBaseUv;
-                    double eotfScore = EvaluatePhotometricScore(eotfBase, out eotfFloor, out eotfBaseUv);
-                    double meanRel = eotfBase.Average(r => r.Relative);
-                    double lowRel = eotfBase.Take(2).Average(r => r.Relative);
-                    // Positive meanRel (too bright) -> increase gamma (+1), decrease shadow detail (-1); negative (too dark) -> opposite
-                    int gammaHint = meanRel >= 0.0 ? 1 : -1;
-                    int shadowHint = lowRel >= 0.0 ? -1 : 1;
-                    EmitProgress("Fase · EOTF e Ombre", "Calibrazione fotometrica EOTF", currentStage, totalStages, eotfScore, "EOTF%");
-                    eotfScore = OptimizeControlPhotometric(tx, tv, state, 6, eotfAnchors, 2, gammaHint,
-                        "Fase · EOTF e Ombre", currentStage, totalStages, eotfScore, eotfFloor, eotfBaseUv, lim);
-                    // Refresh photometric baseline before shadow detail control
-                    Score(eotfAnchors, "Base", out eotfBase);
-                    eotfScore = EvaluatePhotometricScore(eotfBase, out eotfFloor, out eotfBaseUv);
-                    lowRel = eotfBase.Take(2).Average(r => r.Relative);
-                    shadowHint = lowRel >= 0.0 ? -1 : 1;
-                    OptimizeControlPhotometric(tx, tv, state, 7, eotfAnchors, 2, shadowHint,
-                        "Fase · EOTF e Ombre", currentStage, totalStages, eotfScore, eotfFloor, eotfBaseUv, lim);
+                    RunEotfStage(tv, tx, state, currentStage, totalStages, lim);
                 }
 
                 // ── STAGE 2: 2-Point White Balance (High Gain / Low Offset) ──
@@ -1098,7 +1119,9 @@ namespace D65Cal {
                     double hiIre = opts.Wb2HighIreSdr > 0.0 ? opts.Wb2HighIreSdr : 80.0;
                     double loIre = opts.Wb2LowIreSdr > 0.0 ? opts.Wb2LowIreSdr : 30.0;
 
-                    if (!C.Hdr && opts.UseAdioWb2) {
+                    if (opts.Nits != null) {
+                        RunNitCycle(tv, tx, opts, state, expectedContext, light, lim, currentStage, totalStages);
+                    } else if (!C.Hdr && opts.UseAdioWb2) {
                         var guards = opts.AdioGuards ?? AdioGuards.PreRegisteredSdrV1();
                         var initVals = new int[6];
                         var minB = new int[6];
@@ -1172,7 +1195,7 @@ namespace D65Cal {
                     tx.PrepareStage(true, false);
                     state = tv.Snapshot();
                     currentStage++;
-                    int lim = opts.RunCms ? capWb20 : C.Limit;
+                    int lim = opts.RunCms ? capWb20 : opts.Nits == null ? C.Limit : Math.Max(0, C.Limit - NitGoal.Travel);
                     double tol = C.Hdr ? 0.55 : 0.25;
                     var activeNodes = new List<Tuple<int, Patch, Reading>>();
                     // Dynamic HDR WB20 ceiling: bounded by probe Ceiling AND TV linear PQ knee (not hardcoded to 195 nit!)
@@ -1214,27 +1237,36 @@ namespace D65Cal {
                     }
                 }
 
+                int cmsLimit = opts.Nits == null ? C.Limit : Math.Max(0, C.Limit - NitGoal.Travel);
                 // ── STAGE 4: 6-Axis CMS (75% Stimulus / 75% Saturation, Single-Patch Per Axis!) ──
-                if (opts.RunCms && Trials < C.Limit) {
+                if (opts.RunCms && Trials < cmsLimit) {
                     VerifySignalBetweenStages("CMS 6 Assi");
                     tx.PrepareStage(false, true);
                     state = tv.Snapshot();
                     currentStage++;
                     double tol = C.Hdr ? 0.50 : 0.22;
-                    for (int pass = 0; pass < 2 && Trials < C.Limit; pass++) {
-                        for (int axis = 0; axis < 6 && Trials < C.Limit; axis++) {
+                    for (int pass = 0; pass < 2 && Trials < cmsLimit; pass++) {
+                        for (int axis = 0; axis < 6 && Trials < cmsLimit; axis++) {
                             var patchList = new List<Patch> { Patterns.Colour75(C, axis, 0.75) };
                             double sc = Score(patchList, "Base");
                             if (sc <= tol) continue;
                             EmitProgress("Fase · CMS 6 Assi", "Asse " + Patterns.Six[axis] + " (passata " + (pass + 1) + ")", currentStage, totalStages, sc);
-                            for (int ch = 0; ch < 3 && Trials < C.Limit; ch++) {
+                            for (int ch = 0; ch < 3 && Trials < cmsLimit; ch++) {
                                 sc = OptimizeControl(tx, tv, state, 8 + axis * 3 + ch, patchList, pass == 0 ? 3 : 1, -1,
-                                    "Fase · CMS 6 Assi", currentStage, totalStages, sc, C.Limit);
+                                    "Fase · CMS 6 Assi", currentStage, totalStages, sc, cmsLimit);
                             }
                         }
                     }
                 }
 
+                if (opts.Nits != null) {
+                    if (doWb20 || opts.RunCms) {
+                        double white = NitMeasure(tx, state, new[] {100}, "Bianco dopo gli stadi").White;
+                        TuneLight(tx, light, state, white, C.Limit);
+                    }
+                    CheckNitTime();
+                    nitClock = null; // Independent confirmation and recovery are outside the search budget.
+                }
                 // ── STAGE 5: Independent Verification, Post-Anchor Decomposition & Rollback Gate ──
                 VerifySignalBetweenStages("Verifica Post-Calibrazione");
                 currentStage++;
@@ -1263,7 +1295,9 @@ namespace D65Cal {
 
                 bool review = !opts.DryRun && !C.Hdr && C.RelativeSdr && opts.UseAdioWb2 && opts.RunWb2 &&
                     ReviewWarning != null && opts.DomainGate == null && opts.AdioGuards == null;
-                bool pending = review && PhotometricReview.Eligible(CandidateGate, independent.Count);
+                bool candidateWarning = opts.Nits == null ? PhotometricReview.Eligible(CandidateGate, independent.Count)
+                    : CheckNitGate(CandidateGate, candIndep, independent.Count, "Candidata");
+                bool pending = review && candidateWarning;
                 bool keep = pending || !opts.DryRun && (useDomainGate
                     ? LastDomainVerification.Passed
                     : Improves(Before, preFloor, After, candFloor));
@@ -1302,11 +1336,15 @@ namespace D65Cal {
                         var finalGate = Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, finalIndep, gateCriteria);
                         LastDomainVerification = finalGate;
                         LastPhotometricDecomposition = finalGate.Photometry;
+                        bool finalWarning = opts.Nits == null ? PhotometricReview.Eligible(finalGate, independent.Count)
+                            : CheckNitGate(finalGate, finalIndep, independent.Count, "Conferma");
                         confirmOk = finalGate.Passed;
                         if (review && (pending || !confirmOk) &&
-                            (confirmOk || PhotometricReview.Eligible(finalGate, independent.Count))) {
+                            (confirmOk || finalWarning)) {
                             Stop.ThrowIfCancellationRequested();
-                            confirmOk = ReviewWarning(PhotometricReview.Prompt(CandidateGate, finalGate));
+                            confirmOk = ReviewWarning(opts.Nits == null ? PhotometricReview.Prompt(CandidateGate, finalGate) :
+                                string.Join("\n", LastNitRun.Verification) + "\n\n" +
+                                PhotometricReview.Prompt(CandidateGate, finalGate).Replace("riferimento iniziale", "target in nit"));
                             Stop.ThrowIfCancellationRequested();
                             if (confirmOk) {
                                 VerifySignalBetweenStages("Conferma operatore");
@@ -1343,6 +1381,10 @@ namespace D65Cal {
                 }
                 After = finalScore;
                 Accepted = keep;
+                if (LastNitRun != null) {
+                    LastNitRun.Accepted = keep;
+                    LastNitRun.Restored = !keep && tx.LastRestoreCertified;
+                }
                 EmitProgress("Completata", keep ? "Calibrazione accettata" : "Stato originale ripristinato", totalStages, totalStages, keep ? finalScore : Before);
             } catch (Exception failure) {
                 if (Log != null) {
@@ -1353,6 +1395,10 @@ namespace D65Cal {
                         try { OnEnterTvIoStandby(); } catch { }
                     }
                     tx.TryRestoreSafe(tx.Original);
+                }
+                if (LastNitRun != null) {
+                    Accepted = LastNitRun.Accepted = false;
+                    LastNitRun.Restored = tx.LastRestoreCertified;
                 }
                 if (tv.IsRealHardware && !tx.LastRestoreCertified)
                     throw new IOException("Rollback NON certificato. Verificare contesto, registro e tv-journal.json prima di continuare.");

@@ -35,6 +35,7 @@ namespace D65Cal {
         readonly V[,] slopes;
         readonly double[,] noise;
         readonly double white, margin;
+        readonly int whiteIndex;
         readonly JointRun run;
         readonly CancellationToken stop;
         readonly HashSet<int> visited = new HashSet<int>();
@@ -66,6 +67,7 @@ namespace D65Cal {
         public JointWb2(Setup cfg, AdioGuards limits, double w0, ResponseAxis[] controls, int[] grid,
             JointRun trace, CancellationToken token) {
             setup = cfg; guards = limits; white = w0; axes = controls; levels = grid; run = trace; stop = token;
+            whiteIndex = Array.IndexOf(levels, 100);
             actual = new int[axes.Length];
             targets = levels.Select(l => Patterns.Gray(cfg, l).Target).ToArray();
             origin = levels.Select(l => run.Baseline.At(l).Vector()).ToArray();
@@ -92,15 +94,26 @@ namespace D65Cal {
         Score Evaluate(V[] values, ResponseScan scan = null) {
             var s = new Score { Allowed = true };
             double de2 = 0, uv2 = 0;
+            // In target mode only, compare curve shape at a common W100 while the outer
+            // loop controls absolute light. Prediction residuals always use raw XYZ.
+            bool relative = setup.ActiveGoal != null;
+            double w = relative ? values[whiteIndex].Y : white;
+            double start = relative ? origin[whiteIndex].Y : white;
+            if (relative && (!(w > 5) || Math.Abs(w / start - 1) > 0.15)) return new Score();
             for (int i = 0; i < levels.Length; i++) {
                 V v = values[i];
                 if (!Reading.ValidXYZ(v) || !(v.Y > 0) || v.Y >= setup.Ceiling) return new Score();
+                V baseline = origin[i];
+                if (relative) {
+                    v = v * (setup.EffectiveWhite / w);
+                    baseline = baseline * (setup.EffectiveWhite / start);
+                }
                 double err = 100 * (v.Y / targets[i].Y - 1);
-                double pre = 100 * (origin[i].Y / targets[i].Y - 1);
-                double drift = 100 * (v.Y / origin[i].Y - 1);
+                double pre = 100 * (baseline.Y / targets[i].Y - 1);
+                double drift = 100 * (v.Y / baseline.Y - 1);
                 bool pass = true;
                 if (levels[i] == 100) {
-                    pass = 100 * (v.Y / white - 1) >= -guards.MaxWhiteLossPct;
+                    pass = relative || 100 * (v.Y / white - 1) >= -guards.MaxWhiteLossPct;
                 } else if (levels[i] == 30 || levels[i] == 80) {
                     bool high = levels[i] == 80;
                     double limit = high ? guards.MaxLocalY80DriftPct : guards.MaxLocalY30DriftPct;
