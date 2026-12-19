@@ -33,7 +33,11 @@ namespace D65Cal {
                 Tuple.Create("Architettura operativa D65Cal",
                     "• Sidebar sinistra: seleziona la pagina di analisi o calibrazione.\n" +
                     "• Barra superiore destra (Meter · Source · Display · DDC · Targets): apre il pannello laterale richiudibile senza coprire i grafici.\n" +
-                    "• Barra inferiore fissa: controlli di misura sempre attivi (Singola [Spazio], Continua [C], Serie, Auto-Calibra, Stop [Esc]) e telemetria live."),
+                    "• Barra inferiore fissa: controlli di misura sempre attivi (Singola [Spazio], Continua [C], Serie, AutoCal, Stop [Esc]) e telemetria live."),
+                Tuple.Create("Calibrazione automatica",
+                    "AutoCal apre il piano. Meter determina la destinazione. Per la TV seleziona la sonda con pattern HDMI e sblocca le scritture in Display.\n" +
+                    "Il profilo iniziale in SDR Relative Y misura il bianco al 100% e lo mantiene come obiettivo, con luce regolabile di ±6 tacche. Puoi anche impostare un valore o una fascia.\n" +
+                    "Al termine indica cosa fare del risultato. Anche Ripristina sempre modifica temporaneamente la TV. Controlla la certificazione di ripristino nel report."),
                 Tuple.Create("Metrologia SDR (Relative Y) & HDR10 (BT.2408)",
                     "• SDR Relative Y (default): ancora BT.1886 e ΔE2000 al bianco 100% e nero 0% reali misurati sul TV (come HCFR), evitando falsi errori di luminanza se il backlight differisce dal target nominale. In Targets è possibile forzare Absolute Y o misurare subito W/B.\n" +
                     "• HDR10 (ST.2084 PQ): sempre in luminanza assoluta (ΔE ITP BT.2124). Bianco diffuso configurabile tra 100 nit (50.8% PQ, conservativo Spyder5) e 203 nit (58% PQ, ITU-R BT.2408).\n" +

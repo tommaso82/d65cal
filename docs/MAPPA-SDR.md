@@ -4,7 +4,31 @@ La mappa misura la risposta locale del display. Il modello predice XYZ a più li
 
 ## Prima prova
 
-Nella pagina Calibrazione a stadi, lascia disattivata la casella **Samsung TV Reale** e premi **Mappa SDR · misura e ripristina** per provare il simulatore. Per il televisore, verifica ingresso e modalità, seleziona la sonda e la correzione, abilita la scrittura e seleziona **Samsung TV Reale**. La finestra di conferma elenca le variazioni previste.
+Apri **AutoCal** dalla barra inferiore. La pagina 7 mostra la destinazione scelta in **Meter**. Per una prova offline usa **Simulatore offline**. Per il televisore seleziona **Sonda ArgyllCMS + Pattern HDMI**, verifica sonda e correzione, poi associa il televisore e sblocca le scritture in **Display**. Con **Solo Pattern HDMI** o con il televisore bloccato l’avvio hardware è disabilitato.
+
+Per testare il WB2 lascia **Bilanciamento del bianco**, **Mantieni il bianco misurato** e **Ripristina sempre (Dry-Run)** in SDR Relative Y. Controlla il riepilogo, poi premi **Avvia prova e ripristina**. La conferma per la TV mostra l’indirizzo, l’ingresso e la modalità letti al momento, il controllo del segnale e le regolazioni consentite. Anche la prova scrive temporaneamente sul televisore. Verifica sempre l’esito del ripristino.
+
+| Profilo | Operazioni |
+|---|---|
+| Bilanciamento del bianco | WB2 e gestione della luce secondo la scelta in Luminanza |
+| Rapida · WB2 | ADIO v1.2 in SDR, senza mappa e senza controllo luce |
+| Scala di grigi | Gamma, ombre, WB2 e WB20 |
+| Completa | Scala di grigi e CMS |
+| Personalizzata | Scelta indipendente degli stadi |
+| Caratterizzazione SDR | Misura la mappa RGB e ripristina il backup, con prova luce ±1 facoltativa sulla TV |
+
+**Impostazioni avanzate** raccoglie motore WB2, livelli della mappa, nero finale, soglie e limiti di ricerca. Appaiono solo i controlli applicabili. HDR10 usa il motore classico. In SDR con ADIO v2 la mappa estesa a sei livelli è preselezionata.
+
+In **Al termine** scegli una delle quattro politiche.
+
+- **Ripristina sempre (Dry-Run)** ripristina il backup dopo la prova.
+- **Mantieni se conforme** conserva soltanto una soluzione accettata e riconfermata.
+- **Chiedi sui compromessi** richiede una decisione nei soli casi di avviso ammessi con ADIO SDR Relative Y. Mantiene automaticamente i risultati conformi.
+- **Chiedi sempre** richiede una decisione anche sui risultati conformi. Se è già stato confermato un compromesso non ripete la domanda. Un risultato respinto dalle verifiche obbligatorie viene ripristinato direttamente.
+
+## Caratterizzazione separata
+
+Scegli **Caratterizzazione SDR**, controlla i livelli in **Impostazioni avanzate** e premi **Misura e ripristina**. Questa procedura è facoltativa.
 
 La mappa usa lo stato presente all'avvio come centro. Se una sessione precedente si è chiusa con un ripristino non certificato, confronta lo stato con il backup originale prima di sceglierlo come riferimento. Lascia stabili impostazioni, dimensioni della finestra, sfondo, segnale e posizione della sonda. Sorveglia la prova reale.
 
@@ -30,7 +54,7 @@ Confronta l'effetto con il rumore delle repliche, la deriva al ritorno e l'error
 
 ## AutoCal con ADIO v2
 
-Nella pagina Calibrazione a stadi seleziona **ADIO v2 · scelta congiunta**. Questa opzione attiva anche ADIO WB2 e il bilanciamento a due punti. Le caselle per i tre livelli aggiuntivi e per la retroilluminazione valgono sia per la mappa separata sia per la scelta congiunta. Per isolare il WB2 durante il collaudo, disattiva EOTF, WB20 e CMS. **Dry-Run** esegue le prove e richiede il ripristino finale. **Avvia Calibrazione a Stadi** può mantenere sul televisore anche la variazione della retroilluminazione se autorizzata e accettata.
+Per la ricerca congiunta di un singolo passaggio seleziona **ADIO v2 · congiunto** nelle impostazioni avanzate e scegli **Lascia fissa la luce** oppure **Luce congiunta ±1** su hardware reale. Per l’ottimizzazione iterativa con controllo in nit vedi [Target SDR in nit](#target-sdr-in-nit).
 
 Il comando di mappatura separata è facoltativo. Con ADIO v2 il motore acquisisce la risposta nella fase WB2, dopo eventuali regolazioni EOTF. Può riutilizzare l'ultima mappa separata completata e ripristinata nella stessa istanza dell'app se corrispondono identità del backup, contesto, impostazioni di acquisizione, livelli, registri e passi. Una nuova misura di tutti i livelli controlla la deriva prima del riuso. Una variazione di EOTF o delle altre regolazioni rispetto al backup impedisce il riuso. Alla chiusura dell'app la cache viene persa. I file JSON sono diagnostici.
 
@@ -48,20 +72,24 @@ Il report HTML e `adio-joint.json` mostrano sorgente della mappa, configurazioni
 
 ## Target SDR in nit
 
-Attiva **Target SDR in nit · luce ±6** nella pagina Calibrazione a stadi, con SDR e Relative Y selezionati. È una modalità sperimentale, disattivata all’avvio. Seleziona automaticamente ADIO v2 e sostituisce la sonda Backlight ±1 con una regolazione dedicata. Il pulsante di mappatura separata ignora questo ciclo. Il simulatore usa una variazione del 4% del bianco iniziale per tacca. Il driver Samsung usa il valore fisico letto dal backup e verifica ogni scrittura.
+In SDR Relative Y il motore ADIO v2 offre tre obiettivi in nit. Il controllo dedicato della luce è incluso in queste tre scelte. Prima di confermare la TV controlla la voce **luce ±6 tacche** nel piano.
 
-Per una prima prova controlla ingresso, modalità immagine, stato dei registri e backup. Lascia disattivati EOTF, WB20 e CMS per isolare il WB2. Avvia **Dry-Run**. Anche in questa modalità la TV riceve modifiche reali e temporanee. Al termine controlla la certificazione di ripristino nel report. In modalità normale la configurazione accettata rimane sul televisore.
+- **Mantieni il bianco misurato** è la scelta iniziale. Il motore usa il bianco al 100% appena misurato dopo il backup. Lo congela per tutti i passaggi della sessione. Una misura precedente in Targets viene ignorata.
+- **Imposta un valore** mostra il campo Bianco (nit). Il valore iniziale modificabile è 120 nit.
+- **Intervallo** mostra Min e Max (inizialmente 110–130 nit). Se il bianco è nella fascia il motore lascia la luce invariata. Fuori fascia cerca il limite più vicino. L’avviso è misurato dal bordo superato. I tentativi sono valutati al rispettivo bianco entro i limiti. Prima della verifica una nuova misura al 100% determina il riferimento comune, limitato alla fascia. La serie iniziale viene ricalcolata con lo stesso riferimento, usando le repliche originali a parità di codici e sfondo. Il CSV conserva i valori al momento dell’acquisizione.
+
+Il simulatore usa una variazione del 4% del bianco iniziale per tacca. Il driver Samsung usa il valore fisico letto dal backup e verifica ogni scrittura.
 
 ### Soglie iniziali modificabili
 
 | Misura sulla verifica indipendente | Obiettivo | Limite per proporre un avviso |
 |---|---:|---:|
-| Bianco al 100% | 120 ± 2 nit | ±5 nit dal target |
+| Bianco al 100% | Bianco iniziale o manuale ±2 nit, oppure intervallo | 5 nit oltre il riferimento o il bordo |
 | ΔE00 medio dei grigi | ≤ 1 | ≤ 2 |
 | ΔE00 massimo dei grigi | ≤ 2 | ≤ 3 |
 | Errore medio assoluto EOTF dei grigi | ≤ 2% | ≤ 5% |
 
-I valori sono sperimentali. Imposta il bianco desiderato entro l’intervallo della sonda prima dell’avvio. Il target resta fisso nel calcolo di ΔE00 e Y durante l’intera calibrazione. La forma della curva viene verificata usando il bianco fisico di ciascuna serie e il nero di riferimento, eventualmente rimisurato se richiesto. Una variazione intenzionale del bianco rispetto alla partenza può quindi essere accettata.
+I valori sono sperimentali. Imposta il bianco desiderato entro l’intervallo della sonda prima dell’avvio. Nelle modalità misurata e manuale il target resta fisso nel calcolo di ΔE00 e Y durante l’intera calibrazione. La forma della curva viene verificata usando il bianco fisico di ciascuna serie e il nero di riferimento, eventualmente rimisurato se richiesto. Una variazione intenzionale del bianco rispetto alla partenza può quindi essere accettata.
 
 ### Sequenza e limiti
 
@@ -73,7 +101,7 @@ I valori sono sperimentali. Imposta il bianco desiderato entro l’intervallo de
 
 La ricerca consente da 1 a 3 passaggi e da 1 a 120 minuti (valori iniziali 3 e 45). Il limite globale delle prove può ridurre i passaggi. Il tempo è controllato tra le operazioni, dalla prima regolazione della luce fino alla fine degli stadi. Backup, misure iniziali, verifica indipendente finale e ripristino sono esclusi. Un timeout causa il ripristino, come un errore di comunicazione o un’interruzione.
 
-**ADIO · chiedi sui compromessi SDR** consente la conferma manuale solo entro i limiti di avviso e con due serie complete. Sono inoltre necessari il superamento delle guardie sui grigi, sui colori e sulla forma EOTF, un ΔE00 RMS complessivo migliore, colori senza aumento di RMS e regressione Y entro 2 punti percentuali più lo scarto percentuale del bianco dal target. La conferma è facoltativa e viene registrata separatamente. Se manca o se una misura supera i limiti il motore ripristina il backup. In Dry-Run verifica la candidata, ripristina e misura lo stato ripristinato.
+**Chiedi sui compromessi** consente la conferma manuale solo entro i limiti di avviso e con due serie complete. Sono inoltre necessari il superamento delle guardie sui grigi, sui colori e sulla forma EOTF, un ΔE00 RMS complessivo migliore, colori senza aumento di RMS e regressione Y entro 2 punti percentuali più lo scarto percentuale del bianco dal target. La conferma è facoltativa e viene registrata separatamente. Se manca o se una misura supera i limiti il motore ripristina il backup. In Dry-Run verifica la candidata, ripristina e misura lo stato ripristinato.
 
 Nel report HTML consulta **Target SDR**. Il file `adio-nits.json` contiene le soglie, le mappe dei passaggi, le misure per tacca, le decisioni e l’esito. `CurrentLight` indica l’ultima tacca di ricerca prima dell’eventuale ripristino. `Accepted` e `Restored` descrivono l’esito della sessione. `adio-joint.json` contiene l’ultimo tentativo WB2. Una selezione locale può essere respinta dalla verifica indipendente.
 
@@ -81,7 +109,7 @@ Nel report HTML consulta **Target SDR**. Il file `adio-nits.json` contiene le so
 
 Le normali sessioni registrano in `wb2-samples.json` anche le misure valide delle prove scartate, le letture incrociate e W100. L'ordine dei sei registri è Gain R, G, B seguito da Offset R, G, B. `ReadingId` collega le repliche ai CSV. `candidate-verification.json` conserva la valutazione prima della conferma o del ripristino. La valutazione effettiva del motore resta in `domain-verification.json`.
 
-**ADIO · chiedi sui compromessi SDR** è facoltativo e disattivato all'avvio. Vale per ADIO WB2 SDR Relative Y con criteri predefiniti. Le guardie locali del solver restano attive. Nella verifica finale, un avviso fotometrico può arrivare all'operatore solo dopo una seconda serie con nuova misura del bianco. Servono verifiche complete, grigi migliorati oltre il margine di rumore, colori senza aumento di ΔE00 RMS e miglioramento complessivo per la serie che genera l'avviso. L'altra serie deve superare la verifica standard o rientrare anch'essa nella fascia di avviso.
+**Chiedi sui compromessi** è facoltativo e disattivato all'avvio. Vale per ADIO WB2 SDR Relative Y con criteri predefiniti. Le guardie locali del solver restano attive. Nella verifica finale, un avviso fotometrico può arrivare all'operatore solo dopo una seconda serie con nuova misura del bianco. Servono verifiche complete, grigi migliorati oltre il margine di rumore, colori senza aumento di ΔE00 RMS e miglioramento complessivo per la serie che genera l'avviso. L'altra serie deve superare la verifica standard o rientrare anch'essa nella fascia di avviso.
 
 I limiti sperimentali per chiedere una decisione sono |ΔW| ≤ 5%, peggioramento medio Y ≤ 2 punti percentuali ed EOTF ≤ 1,5 punti. Il messaggio mostra i risultati e gli errori per livello. **No** è la scelta predefinita e ripristina il backup. L'eventuale accettazione manuale è registrata separatamente e non trasforma in superata una verifica fallita. In dry-run il ripristino resta obbligatorio.
 

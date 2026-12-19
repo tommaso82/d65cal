@@ -397,6 +397,13 @@ namespace D65Cal {
             }
         }
 
+        internal Patch WithReference(Setup c) {
+            var copy = (Patch)MemberwiseClone();
+            copy.Linear = Codes.Map(c.Signal).Map(c.Decode);
+            copy.Target = c.RGB.Apply(copy.Linear);
+            return copy;
+        }
+
         public bool Hot(Setup c) {
             return c.Hdr && Math.Max(Linear.Max, Area < 100 ? c.Decode(c.Signal(Back)) : 0) > 250.0;
         }
@@ -1112,10 +1119,9 @@ namespace D65Cal {
                 res.PassDeltaWhite = !double.IsNaN(res.Photometry.DeltaWhitePct)
                     && res.Photometry.DeltaWhitePct >= -crit.MaxWhiteLossPct - 1e-9;
                 if (baseSetup.ActiveGoal != null)
-                    res.PassDeltaWhite = postAnchor != null && Math.Abs(postAnchor.White - baseSetup.ActiveGoal.Target) <= baseSetup.ActiveGoal.Tolerance;
+                    res.PassDeltaWhite = postAnchor != null && baseSetup.ActiveGoal.Contains(postAnchor.White);
                 if (!res.PassDeltaWhite && baseSetup.ActiveGoal != null) {
-                    res.RejectionReasons.Add(string.Format(inv, "Bianco fuori obiettivo {0:F2} ± {1:F2} nit.",
-                        baseSetup.ActiveGoal.Target, baseSetup.ActiveGoal.Tolerance));
+                    res.RejectionReasons.Add("Bianco fuori obiettivo · " + baseSetup.ActiveGoal.Description());
                 } else if (!res.PassDeltaWhite) {
                     res.RejectionReasons.Add(string.Format(inv,
                         "Guardia δ_W violata: ΔW = {0:+0.00;-0.00;0.00}% (limite minimo -{1:0.0}%)",

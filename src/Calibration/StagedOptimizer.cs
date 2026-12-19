@@ -18,6 +18,8 @@ namespace D65Cal {
         public bool MapResponse, MapExtended, MapPanelLight, UseJointWb2;
         internal DisplayResponse PreviousMap;
         public NitGoal Nits;
+        public bool AskBeforeKeep;
+        internal CalibrationOptions Copy() { return (CalibrationOptions)MemberwiseClone(); }
         public double Wb2HighIreSdr;
         public double Wb2LowIreSdr;
         public bool MeasurePostBlack;
@@ -88,6 +90,9 @@ namespace D65Cal {
         public Func<string> CheckSignalHealth;
         public Func<string, string> CheckLutIntegrity;
         public Action<Setup> OnAnchorUpdated;
+        public Action<string> Explain;
+        public Func<string, bool> ConfirmKeep;
+        internal Action<List<Reading>> OnRebased;
         public Action OnEnterTvIoStandby;
         public int MaxInstabilityRetries = 2;
         public int MaxConsecutiveCandidateDrops = 3;
@@ -928,7 +933,7 @@ namespace D65Cal {
             if (tv != null && tv.IsRealHardware && session == null)
                 throw new InvalidOperationException("Adattatore hardware privo di ripristino certificato.");
             try {
-                using (session == null ? null : session.Operation()) AutoCore(tv, file, opts);
+                using (session == null ? null : session.Operation()) AutoCore(tv, file, opts.Copy());
             } finally {
                 nitClock = null;
                 if (C != null) C.ActiveGoal = null;
@@ -1050,6 +1055,8 @@ namespace D65Cal {
             LastResponse = null;
             LastJoint = null;
             LastNitRun = null;
+            if (opts.AskBeforeKeep && (ConfirmKeep == null || opts.DryRun || opts.MapResponse))
+                throw new InvalidOperationException("Conferma finale non disponibile.");
             if (opts.Nits != null) {
                 opts.Nits.Validate(C);
                 if (!opts.UseJointWb2 || opts.MapPanelLight || !(tv is ITargetPanelLight) || opts.AdioGuards != null ||
@@ -1079,6 +1086,7 @@ namespace D65Cal {
                 if (OnAnchorUpdated != null) OnAnchorUpdated(C.Clone());
             }
             PreAnchor = PhotometricAnchor.FromSetup(C, !C.Hdr && C.RelativeSdr && !C.OverrideSdrBlack && !C.BlackFallback && !double.IsNaN(C.MeasuredBlack));
+            if (opts.Nits != null) opts.Nits = opts.Nits.Resolve(C, PreAnchor.White);
             C.ActiveGoal = opts.Nits;
             C.ValidateSdrReference();
             var independent = Patterns.Fit(C, true);
@@ -1189,6 +1197,9 @@ namespace D65Cal {
                     }
                 }
 
+                if (C.ActiveGoal != null && C.ActiveGoal.Mode == WhiteMode.Range && (doWb20 || opts.RunCms))
+                    C.ActiveGoal.Target = C.ActiveGoal.Nearest(NitMeasure(tx, state, new[] {100}, "Bianco per gli stadi successivi").White);
+
                 // ── STAGE 3: 20-Point White Balance (Monotonic Sweep with Fresh Baseline, BEFORE CMS!) ──
                 if (doWb20 && Trials < C.Limit) {
                     VerifySignalBetweenStages("WB 20 Punti");
@@ -1264,6 +1275,7 @@ namespace D65Cal {
                         double white = NitMeasure(tx, state, new[] {100}, "Bianco dopo gli stadi").White;
                         TuneLight(tx, light, state, white, C.Limit);
                     }
+                    FreezeRange(state, tx, ref independent, ref preIndep);
                     CheckNitTime();
                     nitClock = null; // Independent confirmation and recovery are outside the search budget.
                 }
@@ -1311,7 +1323,7 @@ namespace D65Cal {
                 }
                 if (Log != null) {
                     string gateMsg = pending ? "avviso fotometrico · in attesa di conferma" : keep
-                        ? (tv.IsRealHardware ? "accettata su TV" : "accettata SIM")
+                        ? "candidata ammessa alla conferma"
                         : (opts.DryRun ? "dry-run ripristinato"
                            : (useDomainGate && LastDomainVerification.RejectionReasons.Count > 0
                               ? "rifiutata da gate multi-dominio (" + string.Join("; ", LastDomainVerification.RejectionReasons) + "), ripristino"
@@ -1364,13 +1376,29 @@ namespace D65Cal {
                         confirmOk = Improves(Before, preFloor, finalScore, finalFloor);
                     }
                 }
+                // An eligible warning already required a decision. A hard failure can never be overridden.
+                if (keep && confirmOk && opts.AskBeforeKeep && ReviewDecision == null) {
+                    Stop.ThrowIfCancellationRequested();
+                    tx.VerifyCurrent();
+                    string details = LastNitRun != null ? string.Join("\n", LastNitRun.Verification) :
+                        string.Format(CultureInfo.InvariantCulture, "Errore RMS indipendente {0:F3} → {1:F3}", Before, finalScore);
+                    confirmOk = ConfirmKeep(details + "\n\nMantenere le modifiche? Con No viene ripristinato il backup.");
+                    Stop.ThrowIfCancellationRequested();
+                    if (confirmOk) {
+                        VerifySignalBetweenStages("Conferma finale operatore");
+                        AssertLutClean("Conferma finale operatore");
+                        tx.VerifyCurrent();
+                    }
+                    ReviewDecision = confirmOk ? "Risultato confermato dall’operatore" : "Ripristino richiesto dall’operatore";
+                    if (Log != null) Log(ReviewDecision);
+                }
                 if (keep && !confirmOk) {
-                    EmitProgress("Ripristino TV", "Conferma finale insufficiente · ripristino stato originale…", currentStage, totalStages, finalScore);
+                    EmitProgress("Ripristino TV", ReviewDecision ?? "Conferma finale insufficiente · ripristino stato originale…", currentStage, totalStages, finalScore);
                     if (OnEnterTvIoStandby != null) OnEnterTvIoStandby();
                     try { tx.Restore(tx.Original); }
                     catch { restoreFailedInTry = true; throw; }
                     keep = false;
-                    if (Log != null) Log("Conferma finale insufficiente · ripristino eseguito");
+                    if (Log != null) Log("Ripristino finale eseguito");
                     finalScore = Score(independent, "Ripristino");
                 }
                 if (keep && opts.UseJointWb2) {

@@ -1,0 +1,103 @@
+// D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: GPL-3.0-or-later
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+
+namespace D65Cal {
+    internal enum CalProfile { Balance, Quick, Grayscale, Full, Custom, Map }
+    internal enum CalEngine { Joint, Adaptive, Legacy }
+    internal enum CalResult { Restore, Keep, Review, Ask }
+    internal enum LightChoice { Measured, Manual, Range, Fixed, Probe }
+
+    // One source of truth for the preview, the confirmation and the actual session.
+    internal sealed class AutoCalPlan {
+        internal CalProfile Profile;
+        internal CalEngine Solver;
+        internal LightChoice Light;
+        internal CalResult Result;
+        internal bool Eotf, Wb2 = true, Wb20, Cms, Extended, ProbeMap, PostBlack;
+        internal NitGoal Goal;
+        internal bool Map { get { return Profile == CalProfile.Map; } }
+        internal bool HasWb { get { return !Map && (Profile != CalProfile.Custom || Wb2); } }
+        internal CalEngine Motor(Setup cfg) {
+            if (cfg.Hdr || !HasWb) return CalEngine.Legacy;
+            return Profile == CalProfile.Quick ? CalEngine.Adaptive : Solver;
+        }
+        internal bool CanTarget(Setup cfg) { return cfg.RelativeSdr && Motor(cfg) == CalEngine.Joint; }
+        internal bool UsesGoal(Setup cfg) {
+            return CanTarget(cfg) && (Light == LightChoice.Measured || Light == LightChoice.Manual || Light == LightChoice.Range);
+        }
+        internal bool CanReview(Setup cfg) { return cfg.RelativeSdr && Motor(cfg) != CalEngine.Legacy; }
+
+        internal static string BlockReason(Setup cfg, bool paired, bool unlocked) {
+            if (cfg.PatternOnly) return "Solo pattern. In Meter seleziona la sonda oppure il simulatore.";
+            if (!cfg.Hardware) return null;
+            if (!paired) return "Associa il televisore in Display.";
+            if (!unlocked) return "Abilita la scrittura in Display per usare il televisore.";
+            return null;
+        }
+
+        internal CalibrationOptions Build(Setup cfg) {
+            if (!Enum.IsDefined(typeof(CalProfile), Profile) || !Enum.IsDefined(typeof(CalEngine), Solver) ||
+                !Enum.IsDefined(typeof(CalResult), Result) || !Enum.IsDefined(typeof(LightChoice), Light))
+                throw new InvalidOperationException("Completa la selezione del profilo e del risultato.");
+            if (Map) {
+                if (cfg.Hdr) throw new InvalidOperationException("La caratterizzazione richiede SDR.");
+                return new CalibrationOptions { MapResponse = true, MapExtended = Extended, MapPanelLight = ProbeMap && cfg.Hardware,
+                    RunEotf = false, RunWb2 = true, RunCms = false, DryRun = true };
+            }
+            bool custom = Profile == CalProfile.Custom;
+            bool gray = Profile == CalProfile.Full || Profile == CalProfile.Grayscale;
+            var motor = Motor(cfg);
+            var o = new CalibrationOptions {
+                RunEotf = custom ? Eotf : gray, RunWb2 = HasWb, RunWb20 = custom ? Wb20 : gray,
+                RunCms = custom ? Cms : Profile == CalProfile.Full, UseAdioWb2 = motor != CalEngine.Legacy,
+                UseJointWb2 = motor == CalEngine.Joint, MapExtended = motor == CalEngine.Joint && Extended,
+                MeasurePostBlack = !cfg.Hdr && cfg.RelativeSdr && !cfg.OverrideSdrBlack && PostBlack,
+                MapPanelLight = motor == CalEngine.Joint && Light == LightChoice.Probe && cfg.Hardware,
+                DryRun = Result == CalResult.Restore, AskBeforeKeep = Result == CalResult.Ask
+            };
+            if (!o.RunEotf && !o.RunWb2 && !o.RunWb20 && !o.RunCms)
+                throw new InvalidOperationException("Scegli almeno uno stadio nel profilo personalizzato.");
+            if (Result == CalResult.Review && !CanReview(cfg))
+                throw new InvalidOperationException("La richiesta sui compromessi richiede ADIO e SDR Relative Y.");
+            if (UsesGoal(cfg)) {
+                if (cfg.Limit < 15) throw new InvalidOperationException("Servono almeno 15 prove per il ciclo di luminanza.");
+                o.Nits = Goal == null ? new NitGoal() : Goal.Copy();
+                o.Nits.Mode = Light == LightChoice.Measured ? WhiteMode.Measured :
+                    Light == LightChoice.Range ? WhiteMode.Range : WhiteMode.Manual;
+                o.Nits.Validate(cfg);
+            }
+            return o;
+        }
+
+        internal string Summary(Setup cfg, CalibrationOptions o) {
+            var steps = new List<string> { "Backup" };
+            if (!Map) steps.Add("misure iniziali");
+            var g = o.Nits;
+            if (g != null) steps.Add("luce ±" + NitGoal.Travel + " tacche");
+            if (o.RunEotf) steps.Add("gamma e ombre");
+            if (o.MapResponse || o.UseJointWb2) {
+                steps.Add("mappa " + (o.MapExtended ? "20/30/50/80/90/100%" : "30/80/100%"));
+                if (o.MapPanelLight) steps.Add("luce ±1 se disponibile");
+            }
+            if (!Map && o.RunWb2) steps.Add("WB2 " + (o.UseJointWb2 ? "ADIO v2" : o.UseAdioWb2 ? "ADIO v1.2" : "classico"));
+            if (g != null) steps.Add("ricontrollo luce");
+            if (o.RunWb20) steps.Add("WB20");
+            if (o.RunCms) steps.Add("CMS");
+            if (!Map) steps.Add(o.MeasurePostBlack ? "verifica e nero" : "verifica");
+            steps.Add(o.DryRun ? "ripristino" : o.AskBeforeKeep ? "conferma manuale" :
+                Result == CalResult.Review ? "chiedi sui compromessi" : "mantieni solo se conforme");
+            string detail = "";
+            if (g != null) {
+                string white = g.Mode == WhiteMode.Measured ? "bianco iniziale ±" + g.Tolerance.ToString("0.##", CultureInfo.InvariantCulture) + " nit" : g.Description();
+                detail = string.Format(CultureInfo.InvariantCulture,
+                    "{0} · fino a {1} passaggi, {2} patch per mappa · ricerca max {3} min", white, g.Passes, o.MapExtended ? 90 : 45, g.Minutes);
+            } else if (Map || o.UseJointWb2) {
+                detail = "Fino a " + ((o.MapPanelLight ? 51 : 45) * (o.MapExtended ? 2 : 1)) + " patch per mappa · Gain e Offset RGB ±2";
+            }
+            string target = cfg.Hdr ? "HDR10 · PQ" : "SDR · D65 · " + cfg.GammaShortLabel;
+            return target + (detail == "" ? "" : " · " + detail) + "\n" + string.Join(" → ", steps);
+        }
+    }
+}

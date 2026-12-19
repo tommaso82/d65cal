@@ -32,6 +32,7 @@ namespace D65Cal {
         public List<Wb2Sample> Wb2Samples;
         public DomainVerificationResult CandidateGate;
         public string ReviewDecision;
+        internal void RebasePre(List<Reading> rows) { series["Prima"] = new List<Reading>(rows); }
         public string LutSessionSummary = "";
         int id;
 
@@ -230,14 +231,16 @@ namespace D65Cal {
             if (NitRun != null) {
                 var goal = NitRun.Goal;
                 b.Append("<div class='card'><h2>Target SDR · ricerca della luminanza</h2>");
-                b.AppendFormat(inv, "<p>Bianco iniziale {0:F2} nit · obiettivo {1:F2} ± {2:F2} nit · avviso fino a ±{3:F2} nit · {4} mappe</p>",
-                    NitRun.InitialWhite, goal.Target, goal.Tolerance, goal.Warning, NitRun.Maps.Count);
+                b.AppendFormat(inv, "<p>Bianco iniziale {0:F2} nit · obiettivo {1} · avviso fino a {3:F2} nit di scarto · {4} mappe · riferimento {2:F2} nit</p>",
+                    NitRun.InitialWhite, Html(goal.Description()), goal.Target, goal.Warning, NitRun.Maps.Count);
                 b.AppendFormat(inv, "<p>Obiettivo / avviso per i grigi · ΔE00 medio {0:F2} / {1:F2} · massimo {2:F2} / {3:F2} · errore EOTF {4:F2}% / {5:F2}%</p>",
                     goal.MeanDe, goal.WarnMeanDe, goal.MaxDe, goal.WarnMaxDe, goal.Eotf, goal.WarnEotf);
+                if (goal.Mode == WhiteMode.Range)
+                    b.Append("<p>Il confronto usa lo stesso bianco per entrambe le serie. Il CSV iniziale conserva il riferimento di acquisizione.</p>");
                 b.Append("<table><tr><th>Fase</th><th>Luce</th><th>Bianco in nit</th><th>Scarto in nit</th><th>ΔE00 RMS</th></tr>");
                 foreach (var x in NitRun.Checks)
                     b.AppendFormat(inv, "<tr><td>{0}</td><td>{1}</td><td>{2:F2}</td><td>{3:+0.00;-0.00;0}</td><td>{4}</td></tr>",
-                        Html(x.Phase), x.Light, x.White, x.White - goal.Target, x.Points.Count > 1 ? x.RmsDe.ToString("F2", inv) : "—");
+                        Html(x.Phase), x.Light, x.White, x.White - goal.Nearest(x.White), x.Points.Count > 1 ? x.RmsDe.ToString("F2", inv) : "—");
                 b.Append("</table><p>Scelta locale · " + Html(NitRun.Best ?? "nessuna") + ". " +
                     (NitRun.Accepted ? "Configurazione mantenuta." : NitRun.Restored ? "Backup ripristinato." : "Ripristino non certificato.") + "</p>");
                 foreach (string line in NitRun.Decisions.Concat(NitRun.Verification)) b.Append("<p>" + Html(line) + "</p>");

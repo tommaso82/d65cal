@@ -12,7 +12,40 @@ namespace D65Cal {
         ResponseAxis BindTargetLight();
     }
 
+    public enum WhiteMode { Manual, Measured, Range }
+
     public sealed class NitGoal {
+        public WhiteMode Mode;
+        public double Low = 110, High = 130;
+
+        internal NitGoal Copy() { return (NitGoal)MemberwiseClone(); }
+
+        // Resolve once on a private copy. Never reuse a previous run's measured anchor.
+        internal NitGoal Resolve(Setup c, double white) {
+            Validate(c);
+            if (!(white > 5 && white > c.Floor && white < c.Ceiling))
+                throw new InvalidOperationException("Bianco iniziale fuori intervallo.");
+            var g = Copy();
+            if (Mode == WhiteMode.Measured) g.Target = white;
+            if (Mode == WhiteMode.Range) g.Target = g.Nearest(white);
+            if (!(g.Warning < g.Target)) throw new InvalidOperationException("Avviso incompatibile con il bianco misurato.");
+            return g;
+        }
+
+        internal double Nearest(double white) {
+            return Mode == WhiteMode.Range ? Math.Max(Low, Math.Min(High, white)) : Target;
+        }
+        internal double Distance(double white) { return Math.Abs(white - Nearest(white)); }
+        internal bool Contains(double white) {
+            return Distance(white) <= (Mode == WhiteMode.Range ? 0 : Tolerance) + 1e-8;
+        }
+        public string Description() {
+            if (Mode == WhiteMode.Range)
+                return string.Format(CultureInfo.InvariantCulture, "{0:F2}–{1:F2} nit", Low, High);
+            return string.Format(CultureInfo.InvariantCulture, "{0:F2} ± {1:F2} nit{2}", Target, Tolerance,
+                Mode == WhiteMode.Measured ? " (bianco iniziale)" : "");
+        }
+
         public const int Travel = 6;
         public double Target = 120, Tolerance = 2, Warning = 5;
         public double MeanDe = 1, WarnMeanDe = 2, MaxDe = 2, WarnMaxDe = 3;
@@ -23,8 +56,11 @@ namespace D65Cal {
             return good > 0 && good <= warn && !double.IsInfinity(warn);
         }
         public void Validate(Setup c) {
-            if (c.Hdr || !c.RelativeSdr || !(Target > 5 && Target < c.Ceiling && Target > c.Floor) ||
-                !Band(Tolerance, Warning) || !(Warning < Target) || !Band(MeanDe, WarnMeanDe) ||
+            bool valid = Mode == WhiteMode.Measured ||
+                (Mode == WhiteMode.Manual && Target > Math.Max(5, c.Floor) && Target < c.Ceiling && Warning < Target) ||
+                (Mode == WhiteMode.Range && Low > Math.Max(5, c.Floor) && Low < High && High < c.Ceiling && Warning < Low);
+            if (c.Hdr || !c.RelativeSdr || !valid ||
+                !Band(Mode == WhiteMode.Range ? Warning : Tolerance, Warning) || !Band(MeanDe, WarnMeanDe) ||
                 !Band(MaxDe, WarnMaxDe) || !Band(Eotf, WarnEotf) || MaxDe < MeanDe || WarnMaxDe < WarnMeanDe ||
                 Passes < 1 || Passes > 3 || Minutes < 1 || Minutes > 120)
                 throw new InvalidOperationException("Target SDR non valido. Usa Relative Y, un bianco entro le soglie della sonda e limiti positivi e ordinati.");
@@ -38,8 +74,8 @@ namespace D65Cal {
         public double White, RmsDe, MeanDe, MaxDe, MaxUv, Shape;
         public List<ResponsePoint> Points = new List<ResponsePoint>();
         internal int Rank(NitGoal goal) {
-            double error = Math.Abs(White - goal.Target);
-            if (error <= goal.Tolerance && MeanDe <= goal.MeanDe && MaxDe <= goal.MaxDe && Shape <= goal.Eotf) return 0;
+            double error = goal.Distance(White);
+            if (goal.Contains(White) && MeanDe <= goal.MeanDe && MaxDe <= goal.MaxDe && Shape <= goal.Eotf) return 0;
             if (error <= goal.Warning && MeanDe <= goal.WarnMeanDe && MaxDe <= goal.WarnMaxDe && Shape <= goal.WarnEotf) return 1;
             return 2;
         }
@@ -68,6 +104,7 @@ namespace D65Cal {
         void NitNote(string text) {
             LastNitRun.Decisions.Add(text);
             if (Log != null) Log("ADIO · " + text);
+            if (Explain != null) Explain(text);
         }
 
         // All measurements for optimization use the training grid. Holdout patches never
@@ -94,6 +131,16 @@ namespace D65Cal {
                 result.MaxUv = Math.Max(result.MaxUv, 1000 * (r.UV - r.TargetUV).Norm);
             }
             if (!(result.White > 5 && result.White < C.Ceiling)) throw new InvalidDataException("Bianco fuori intervallo.");
+            // Compare each in-band configuration at its own white during training.
+            if (LastNitRun.Goal.Mode == WhiteMode.Range && levels.Length > 1) {
+                var value = C.Clone();
+                value.ActiveGoal = null;
+                value.MeasuredWhite = LastNitRun.Goal.Nearest(result.White);
+                var errors = result.Points.Select(x => value.Delta(x.Vector(), Patterns.Gray(value, x.Level).Target)).ToArray();
+                sum = errors.Sum(x => x * x);
+                result.MeanDe = errors.Average();
+                result.MaxDe = errors.Max();
+            }
             result.RmsDe = Math.Sqrt(sum / levels.Length);
             if (levels.Length > 1) {
                 var physical = C.Clone();
@@ -128,24 +175,26 @@ namespace D65Cal {
         void TuneLight(Transaction tx, ResponseAxis axis, int[] state, double white, int limit) {
             var run = LastNitRun;
             var goal = run.Goal;
-            int dir = Math.Sign(goal.Target - white);
-            while (Trials < limit && Math.Abs(white - goal.Target) > goal.Tolerance) {
+            int dir = Math.Sign(goal.Nearest(white) - white);
+            while (Trials < limit && !goal.Contains(white)) {
                 int old = run.CurrentLight;
                 int next = old + dir;
                 if (next < axis.Min || next > axis.Max || Math.Abs(next - axis.Center) > NitGoal.Travel) {
                     NitNote("Limite della luce raggiunto");
                     break;
                 }
+                NitNote(string.Format(CultureInfo.InvariantCulture, "Bianco {0:F2} nit fuori obiettivo. Luce {1} → {2}, poi rimisuro il bianco.", white, old, next));
                 LightStep(tx, axis, next);
                 Trials++;
                 double measured = NitMeasure(tx, state, new[] {100}, "Regolazione luce").White;
-                if (Math.Abs(measured - goal.Target) >= Math.Abs(white - goal.Target)) {
+                if (goal.Distance(measured) >= goal.Distance(white)) {
+                    NitNote("La nuova tacca non avvicina il bianco all’obiettivo. Torno al valore precedente.");
                     LightStep(tx, axis, old);
                     NitMeasure(tx, state, new[] {100}, "Ritorno luce");
                     break;
                 }
                 white = measured;
-                if (Math.Sign(goal.Target - white) != dir) break;
+                if (Math.Sign(goal.Nearest(white) - white) != dir) break;
             }
         }
 
@@ -169,6 +218,7 @@ namespace D65Cal {
             if (axis == null) throw new InvalidOperationException("Luce pannello non verificata nel backup.");
             LastNitRun = new NitRun { Goal = opts.Nits, DryRun = opts.DryRun, InitialWhite = PreAnchor.White, CurrentLight = axis.Center, InitialLight = axis.Center };
             nitClock = Stopwatch.StartNew();
+            NitNote("Obiettivo della sessione · " + opts.Nits.Description());
             EmitProgress("Target SDR", "Regolazione iniziale del bianco", 0, 1, PreAnchor.White, "nit");
             TuneLight(tx, axis, state, PreAnchor.White, limit);
             return axis;
@@ -220,6 +270,22 @@ namespace D65Cal {
             }
         }
 
+        // Choose the working white before the independent series. Keep codes, APL background,
+        // replicas and IDs identical when evaluating the original measurements on that reference.
+        void FreezeRange(int[] state, Transaction tx, ref List<Patch> patches, ref List<Reading> before) {
+            var g = C.ActiveGoal;
+            if (g == null || g.Mode != WhiteMode.Range) return;
+            var w = NitMeasure(tx, state, new[] {100}, "Bianco scelto").White;
+            g.Target = g.Nearest(w);
+            var reference = patches.Select(p => p.WithReference(C)).ToList();
+            patches = reference;
+            before = before.Select((r,i) => new Reading(C, reference[i], r.Raw, r.Phase) { Id = r.Id }).ToList();
+            if (before.Any(r => !r.IsAutoCalValid)) throw new InvalidDataException("Serie iniziale non confrontabile.");
+            Before = Math.Sqrt(before.Average(r => r.Delta * r.Delta));
+            NitNote(string.Format(CultureInfo.InvariantCulture, "Riferimento comune fissato a {0:F2} nit prima della verifica.", g.Target));
+            if (OnRebased != null) OnRebased(before);
+        }
+
         // Absolute targets and non-regression checks are both required. Warnings can
         // only be reviewed with two complete independent series and operator consent.
         bool CheckNitGate(DomainVerificationResult gate, List<Reading> rows, int expected, string label) {
@@ -230,10 +296,10 @@ namespace D65Cal {
                 gate.GrayCount + gate.ColorCount == expected && p.LevelCount == gray.Count;
             double mean = gray.Count == 0 ? double.NaN : gray.Average(r => r.Delta);
             double peak = gray.Count == 0 ? double.NaN : gray.Max(r => r.Delta);
-            double err = Math.Abs(p.PostAnchor.White - g.Target);
+            double err = g.Distance(p.PostAnchor.White);
             var note = string.Format(CultureInfo.InvariantCulture,
-                "{0} · bianco {1:F2} nit (obiettivo {2:F2} ± {3:F2}) · ΔE00 grigi medio {4:F2}, massimo {5:F2} · EOTF {6:F2}%",
-                label, p.PostAnchor.White, g.Target, g.Tolerance, mean, peak, p.PostPureEotfMeanAbsYPct);
+                "{0} · bianco {1:F2} nit (obiettivo {2}) · ΔE00 grigi medio {3:F2}, massimo {4:F2} · EOTF {5:F2}%",
+                label, p.PostAnchor.White, g.Description(), mean, peak, p.PostPureEotfMeanAbsYPct);
             LastNitRun.Verification.Add(note);
             if (Log != null) Log(note);
             if (!complete || !(mean <= g.MeanDe && peak <= g.MaxDe && p.PostPureEotfMeanAbsYPct <= g.Eotf)) {

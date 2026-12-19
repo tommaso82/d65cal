@@ -92,7 +92,7 @@ namespace D65Cal {
         public string Valore { get; set; }
     }
 
-    public sealed class MainWindow : Window {
+    public sealed partial class MainWindow : Window {
         readonly ResourceDictionary theme;
         readonly Setup setup = new Setup();
         VirtualTv sim;
@@ -202,10 +202,6 @@ namespace D65Cal {
         CheckBox chkCmsStim75, chkCmsUv, chkCmsZoom;
 
         // Page 7: Staged Automatic Calibration
-        CheckBox chkStageEotf, chkStageWb2, chkStageWb20, chkStageCms, chkAutoRealTv, chkAdioWb2, chkMeasurePostBlack;
-        CheckBox chkMapExtended, chkMapLight, chkReviewAdio, chkJoint, chkNitGoal;
-        TextBox nitWhite, nitTol, nitWarn, nitMean, nitMeanWarn, nitMax, nitMaxWarn, nitShape, nitShapeWarn;
-        TextBox nitPasses, nitMinutes;
         DisplayResponse previousMap;
         TextBlock txtAutoStage, txtAutoStats;
         ProgressBar pbAuto;
@@ -294,7 +290,7 @@ namespace D65Cal {
 
         void OnKeyShortcut(object sender, KeyEventArgs e) {
             if (e.Key == Key.Escape && running != null) { CancelRun(); e.Handled = true; return; }
-            if (Keyboard.FocusedElement is TextBox) return;
+            if (Keyboard.FocusedElement is TextBox || (currentPage == 7 && Keyboard.FocusedElement is Control)) return;
             if (e.Key == Key.Space && running == null) { e.Handled = true; RunSinglePatchAsync(activePatch); }
             else if (e.Key == Key.C) { e.Handled = true; ToggleContinuous(); }
         }
@@ -499,8 +495,8 @@ namespace D65Cal {
             btnReadCont.Click += (s, e) => ToggleContinuous();
             btnReadSeries = new Button { Content = "▦ Leggi Serie", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 0, 5, 0), Padding = new Thickness(12, 6, 12, 6), ToolTip = "Esegue la serie di misura della pagina corrente" };
             btnReadSeries.Click += (s, e) => RunActivePageSeries();
-            btnBottomAuto = new Button { Content = "⚡ Auto-Calibra", Margin = new Thickness(0, 0, 5, 0), Padding = new Thickness(10, 6, 10, 6) };
-            btnBottomAuto.Click += (s, e) => { SelectPage(7); RunStagedCalAsync(false); };
+            btnBottomAuto = new Button { Content = "AutoCal", ToolTip = "Apri la configurazione della calibrazione automatica", Margin = new Thickness(0, 0, 5, 0), Padding = new Thickness(10, 6, 10, 6) };
+            btnBottomAuto.Click += (s, e) => SelectPage(7);
             btnStop = new Button { Content = "■ Stop", Style = (Style)Resources["DangerButton"], IsEnabled = false, Margin = new Thickness(0, 0, 8, 0), Padding = new Thickness(10, 6, 10, 6), ToolTip = "Interrompi subito (Esc)" };
             btnStop.Click += (s, e) => CancelRun();
 
@@ -917,133 +913,6 @@ namespace D65Cal {
             return dock;
         }
 
-        static TextBox NitField(WrapPanel row, string label, string initial) {
-            row.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center });
-            var box = new TextBox { Text = initial, Width = 45, Margin = new Thickness(5, 2, 10, 2) };
-            row.Children.Add(box);
-            return box;
-        }
-
-        static double NitValue(TextBox field) {
-            double value;
-            if (!double.TryParse(field.Text.Trim().Replace(',', '.'), NumberStyles.AllowDecimalPoint,
-                CultureInfo.InvariantCulture, out value) || !(value > 0) || double.IsInfinity(value))
-                throw new FormatException("Controlla i valori del target SDR. Usa numeri positivi.");
-            return value;
-        }
-
-        NitGoal ReadNitGoal(Setup cfg) {
-            double rounds = NitValue(nitPasses), minutes = NitValue(nitMinutes);
-            if (rounds != Math.Truncate(rounds) || rounds > 3 || minutes != Math.Truncate(minutes) || minutes > 120)
-                throw new FormatException("Usa da 1 a 3 passaggi e da 1 a 120 minuti interi.");
-            var goal = new NitGoal { Target = NitValue(nitWhite), Tolerance = NitValue(nitTol), Warning = NitValue(nitWarn),
-                MeanDe = NitValue(nitMean), WarnMeanDe = NitValue(nitMeanWarn), MaxDe = NitValue(nitMax),
-                WarnMaxDe = NitValue(nitMaxWarn), Eotf = NitValue(nitShape), WarnEotf = NitValue(nitShapeWarn),
-                Passes = (int)rounds, Minutes = (int)minutes };
-            goal.Validate(cfg);
-            return goal;
-        }
-
-        // PAGE 7: Staged Automatic Calibration
-        UIElement BuildPage7StagedCal() {
-            var dock = new DockPanel();
-            var ctrl = new DockPanel();
-            var checks = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            chkStageEotf = new CheckBox { Content = "1 · EOTF/Ombre", IsChecked = true, Margin = new Thickness(0, 0, 12, 2) };
-            chkStageWb2 = new CheckBox { Content = "2 · WB 2pt", IsChecked = true, Margin = new Thickness(0, 0, 12, 2) };
-            chkStageWb20 = new CheckBox { Content = "3 · WB 20pt", IsChecked = false, Margin = new Thickness(0, 0, 12, 2) };
-            chkStageCms = new CheckBox { Content = "4 · CMS 6 Assi", IsChecked = true, Margin = new Thickness(0, 0, 14, 2) };
-            chkAdioWb2 = new CheckBox {
-                Content = "ADIO WB2 (SDR)",
-                IsChecked = false,
-                Margin = new Thickness(0, 0, 14, 2),
-                ToolTip = "Cicli adattivi Gain/Offset, recupero del miglior stato verificato e guardie fotometriche pre-registrate (δ_Y,tot +0,5 pp, δ_W -2,0%). Seleziona automaticamente 2 · WB 2pt."
-            };
-            chkAdioWb2.Checked += (s, e) => { if (chkStageWb2 != null) chkStageWb2.IsChecked = true; };
-            chkStageWb2.Unchecked += (s, e) => { if (chkAdioWb2 != null) chkAdioWb2.IsChecked = false; };
-            chkMeasurePostBlack = new CheckBox {
-                Content = "Ri-misura B_post 0%",
-                IsChecked = false,
-                Margin = new Thickness(0, 0, 14, 2),
-                ToolTip = "Opzionale: ri-misura il nero 0% IRE a fine calibrazione SDR per la decomposizione fotometrica (altrimenti eredita B_0 e lo dichiara)."
-            };
-            chkAutoRealTv = new CheckBox { Content = "Samsung TV Reale", IsEnabled = false, Margin = new Thickness(0, 0, 8, 2) };
-            checks.Children.Add(chkStageEotf); checks.Children.Add(chkStageWb2); checks.Children.Add(chkStageWb20);
-            checks.Children.Add(chkStageCms); checks.Children.Add(chkAdioWb2); checks.Children.Add(chkMeasurePostBlack);
-            checks.Children.Add(chkAutoRealTv);
-
-            var btns = new StackPanel { Orientation = Orientation.Horizontal };
-            var bDry = new Button { Content = "Dry-Run (ripristina)", Margin = new Thickness(0, 0, 6, 0) };
-            bDry.Click += (s, e) => RunStagedCalAsync(true);
-            var bRun = new Button { Content = "⚡ Avvia Calibrazione a Stadi", Style = (Style)Resources["PrimaryButton"] };
-            bRun.Click += (s, e) => RunStagedCalAsync(false);
-            btns.Children.Add(bDry); btns.Children.Add(bRun);
-            DockPanel.SetDock(btns, Dock.Right);
-            ctrl.Children.Add(btns); ctrl.Children.Add(checks);
-
-            var topStack = new StackPanel();
-            topStack.Children.Add(StripBox(ctrl));
-            var mapRow = new WrapPanel();
-            var mapButton = new Button { Content = "Mappa SDR · misura e ripristina", Margin = new Thickness(0, 0, 12, 0),
-                ToolTip = "Sessione separata. Gain e Offset RGB ±2, verifica combinata e ritorno al punto iniziale. Ignora gli stadi di AutoCal." };
-            mapButton.Click += (s, e) => RunStagedCalAsync(true, true);
-            chkMapExtended = new CheckBox { Content = "Aggiungi 20, 50 e 90%", Margin = new Thickness(0, 4, 12, 0) };
-            chkMapLight = new CheckBox { Content = "Backlight ±1 se disponibile", Margin = new Thickness(0, 4, 12, 0) };
-            chkReviewAdio = new CheckBox { Content = "ADIO · chiedi sui compromessi SDR", Margin = new Thickness(0, 4, 0, 0),
-                ToolTip = "Solo AutoCal ADIO SDR. Mostra una scelta per regressioni fotometriche limitate, dopo una seconda misura. Disattivato = guardie originali." };
-            chkJoint = new CheckBox { Content = "ADIO v2 · scelta congiunta", Margin = new Thickness(0, 4, 12, 0),
-                ToolTip = "AutoCal SDR · usa la mappa verificata o la misura durante WB2. Prova fino a tre configurazioni e riconferma la migliore. Seleziona Backlight solo per consentirne la regolazione." };
-            chkJoint.Checked += (s, e) => { chkAdioWb2.IsChecked = true; };
-            chkAdioWb2.Unchecked += (s, e) => { chkJoint.IsChecked = false; };
-            mapRow.Children.Add(chkJoint);
-            mapRow.Children.Add(mapButton); mapRow.Children.Add(chkMapExtended); mapRow.Children.Add(chkMapLight); mapRow.Children.Add(chkReviewAdio);
-            chkNitGoal = new CheckBox { Content = "Target SDR in nit · luce ±6", Margin = new Thickness(12, 4, 0, 0),
-                ToolTip = "Sperimentale. Regola la luce pannello di una tacca alla volta e ripete WB2 se serve. Richiede Relative Y. La mappa separata ignora questo ciclo." };
-            mapRow.Children.Add(chkNitGoal);
-            topStack.Children.Add(StripBox(mapRow));
-            var nitRow = new WrapPanel();
-            nitWhite = NitField(nitRow, "Bianco (nit)", "120");
-            nitTol = NitField(nitRow, "±", "2");
-            nitWarn = NitField(nitRow, "Avviso ±", "5");
-            nitMean = NitField(nitRow, "Grigi ΔE00 medio", "1");
-            nitMeanWarn = NitField(nitRow, "Avviso", "2");
-            nitMax = NitField(nitRow, "ΔE00 max", "2");
-            nitMaxWarn = NitField(nitRow, "Avviso", "3");
-            nitShape = NitField(nitRow, "EOTF %", "2");
-            nitShapeWarn = NitField(nitRow, "Avviso", "5");
-            nitPasses = NitField(nitRow, "Passaggi WB2", "3");
-            nitMinutes = NitField(nitRow, "Minuti ricerca", "45");
-            var nitBox = StripBox(nitRow);
-            nitBox.Visibility = Visibility.Collapsed;
-            topStack.Children.Add(nitBox);
-            chkNitGoal.Checked += (s, e) => {
-                chkJoint.IsChecked = true;
-                chkMapLight.IsChecked = false;
-                chkMapLight.IsEnabled = false;
-                nitBox.Visibility = Visibility.Visible;
-            };
-            chkNitGoal.Unchecked += (s, e) => { chkMapLight.IsEnabled = true; nitBox.Visibility = Visibility.Collapsed; };
-            chkJoint.Unchecked += (s, e) => { chkNitGoal.IsChecked = false; };
-
-            var progBox = new DockPanel();
-            txtAutoStage = new TextBlock { Text = "Pronto · Backup SHA-256 automatico prima della prima modifica.", FontWeight = FontWeights.SemiBold, FontSize = 12 };
-            txtAutoStats = new TextBlock { Text = "", FontFamily = StudioTheme.MonoFontFamily, FontSize = 11 };
-            txtAutoStats.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
-            DockPanel.SetDock(txtAutoStats, Dock.Right);
-            progBox.Children.Add(txtAutoStats); progBox.Children.Add(txtAutoStage);
-            var progWrap = new StackPanel();
-            progWrap.Children.Add(progBox);
-            pbAuto = new ProgressBar { Height = 5, Margin = new Thickness(0, 5, 0, 0), Minimum = 0, Maximum = 100 };
-            progWrap.Children.Add(pbAuto);
-            topStack.Children.Add(StripBox(progWrap));
-            DockPanel.SetDock(topStack, Dock.Top);
-            dock.Children.Add(topStack);
-
-            autoCie = new CieChart(); autoRgb = new RgbBalanceChart(); autoGamma = new GammaChart(); autoDe = new DeltaChart();
-            dock.Children.Add(Grid2x2(autoCie, autoRgb, autoGamma, autoDe));
-            return dock;
-        }
-
         // PAGE 8: 24-Patch ColorChecker Validation
         UIElement BuildPage8ColorChecker() {
             var g = new Grid();
@@ -1253,6 +1122,8 @@ namespace D65Cal {
         public void SelectPage(int idx) {
             currentPage = Math.Max(0, Math.Min(pages.Length - 1, idx));
             txtPageTitle.Text = PageNames[currentPage];
+            btnReadSeries.Visibility = btnBottomAuto.Visibility = currentPage == 7 ? Visibility.Collapsed : Visibility.Visible;
+            if (currentPage == 7) UpdatePlan();
             for (int i = 0; i < pages.Length; i++) {
                 bool on = i == currentPage;
                 pages[i].Visibility = on ? Visibility.Visible : Visibility.Collapsed;
@@ -1287,22 +1158,7 @@ namespace D65Cal {
             drawer.BtnTvRestore.IsEnabled = unlocked && hasBkp && running == null;
             drawer.BtnTvUnlock.Content = unlocked ? "Blocca Scrittura" : "Sblocca Scrittura";
 
-            bool canRealAuto = setup.Hardware && !setup.PatternOnly && unlocked;
-            chkAutoRealTv.IsEnabled = canRealAuto;
-            if (!canRealAuto) chkAutoRealTv.IsChecked = false;
-            if (chkAdioWb2 != null) {
-                chkAdioWb2.IsEnabled = !setup.Hdr;
-                if (chkJoint != null) chkJoint.IsEnabled = !setup.Hdr;
-                if (chkNitGoal != null) {
-                    chkNitGoal.IsEnabled = !setup.Hdr && setup.RelativeSdr;
-                    if (!chkNitGoal.IsEnabled) chkNitGoal.IsChecked = false;
-                }
-                if (setup.Hdr) chkAdioWb2.IsChecked = false;
-            }
-            if (chkMeasurePostBlack != null) {
-                chkMeasurePostBlack.IsEnabled = !setup.Hdr && setup.RelativeSdr;
-                if (setup.Hdr || !setup.RelativeSdr) chkMeasurePostBlack.IsChecked = false;
-            }
+            UpdatePlan();
 
             if (modePill != null && txtModePill != null) {
                 if (!setup.Hardware) {
@@ -1310,7 +1166,7 @@ namespace D65Cal {
                     txtModePill.Foreground = StudioTheme.Accent;
                     modePill.BorderBrush = StudioTheme.Accent;
                     modePill.Background = StudioTheme.AccentSubtle;
-                } else if (unlocked) {
+                } else if (unlocked && !setup.PatternOnly) {
                     txtModePill.Text = "TV REALE · SCRITTURA ATTIVA";
                     txtModePill.Foreground = StudioTheme.Warn;
                     modePill.BorderBrush = StudioTheme.Warn;
@@ -1406,7 +1262,7 @@ namespace D65Cal {
                 case 4:
                 case 5: RunSeriesAsync(1, "Grayscale"); break;
                 case 6: RunSeriesAsync(setup.CmsStimulus75 ? 12 : 3, "CMS"); break;
-                case 7: RunStagedCalAsync(false); break;
+                case 7: break; // Measurement shortcuts must never trigger TV writes.
                 case 8: RunSeriesAsync(4, "ColorChecker"); break;
                 case 9: RunSeriesAsync(11, "Dopo"); break;
                 default: RunSeriesAsync(11, "Misura"); break;
@@ -2371,86 +2227,59 @@ namespace D65Cal {
             }
         }
 
-        async void RunStagedCalAsync(bool dryRun, bool map = false) {
+        async void RunStagedCalAsync() {
             if (running != null) return;
             var cfg = setup.Clone();
-            bool realTv = chkAutoRealTv.IsChecked == true;
-            if (realTv && (!cfg.Hardware || cfg.PatternOnly || tvClient == null || !tvClient.WriteUnlocked)) {
-                MessageBox.Show(this, "Per AutoCal reale servono sonda, segnale e TV sbloccato.", "Calibrazione");
-                return;
-            }
-            if (!realTv) { cfg.Hardware = cfg.PatternOnly = false; cfg.Correction = ""; cfg.CorrectionIdentity = ""; }
+            var plan = ReadPlan();
+            string block = CalBlock(cfg);
+            if (block != null) { UpdatePlan(); MessageBox.Show(this, block); return; }
+            CalibrationOptions opts;
+            try { opts = OptionsFor(cfg, plan); }
+            catch (FormatException ex) { MessageBox.Show(this, ex.Message); return; }
+            catch (InvalidOperationException ex) { MessageBox.Show(this, ex.Message); return; }
+            bool realTv = cfg.Hardware;
+            bool map = opts.MapResponse, dryRun = opts.DryRun;
+            bool review = !dryRun && plan.CanReview(cfg) && (plan.Result == CalResult.Review || opts.AskBeforeKeep);
+            if (!realTv) { cfg.Correction = ""; cfg.CorrectionIdentity = ""; }
             cfg.Strategy = AcquisitionStrategy.StrictLab;
             cfg.RetryOnInstability = true;
-            var opts = new CalibrationOptions {
-                RunEotf = chkStageEotf.IsChecked == true,
-                RunWb2 = chkStageWb2.IsChecked == true || (!cfg.Hdr && chkAdioWb2 != null && chkAdioWb2.IsChecked == true),
-                RunWb20 = chkStageWb20.IsChecked == true,
-                RunCms = chkStageCms.IsChecked == true,
-                UseAdioWb2 = !cfg.Hdr && chkAdioWb2 != null && chkAdioWb2.IsChecked == true,
-                MeasurePostBlack = !cfg.Hdr && cfg.RelativeSdr && chkMeasurePostBlack != null && chkMeasurePostBlack.IsChecked == true,
-                DryRun = dryRun
-            };
-            if (!map && opts.UseAdioWb2 && chkJoint.IsChecked == true) {
-                opts.UseJointWb2 = true;
-                opts.MapPanelLight = chkMapLight.IsChecked == true;
-                opts.MapExtended = chkMapExtended.IsChecked == true;
-                opts.PreviousMap = previousMap;
-                if (chkNitGoal.IsChecked == true) {
-                    try { opts.Nits = ReadNitGoal(cfg); }
-                    catch (FormatException ex) { MessageBox.Show(this, ex.Message); return; }
-                    catch (InvalidOperationException ex) { MessageBox.Show(this, ex.Message); return; }
-                    opts.PreviousMap = null;
-                    opts.MapPanelLight = false;
-                    if (realTv && MessageBox.Show(this, string.Format(CultureInfo.InvariantCulture,
-                        "Target SDR {0:F2} ± {1:F2} nit. La retroilluminazione può spostarsi fino a ±{2} tacche rispetto al backup, una alla volta.\n" +
-                        "Fino a {3} passaggi WB2 con nuove mappe da {4} patch. Ricerca limitata a {5} minuti, escluse verifiche e ripristino.\n{6} Avviare?",
-                        opts.Nits.Target, opts.Nits.Tolerance, NitGoal.Travel, opts.Nits.Passes, opts.MapExtended ? 90 : 45, opts.Nits.Minutes,
-                        dryRun ? "Dry-run con modifiche temporanee e ripristino." : "Le modifiche accettate restano sulla TV."),
-                        "Target SDR · TV reale", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
-                } else if (realTv && MessageBox.Show(this,
-                    "ADIO v2 verifica la mappa disponibile o la misura da zero. Prova combinazioni di Gain e Offset RGB" +
-                    (opts.MapPanelLight ? " e può modificare anche la retroilluminazione di una tacca" : "") +
-                    ". Oltre alle misure AutoCal, la mappa può richiedere fino a " +
-                    ((opts.MapPanelLight ? 51 : 45) * (opts.MapExtended ? 2 : 1)) + " patch.\n" +
-                    (dryRun ? "Dry-run con ripristino." : "Una calibrazione accettata rimane sul TV.") + " Avviare?",
-                    "ADIO v2 · TV reale", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
-            }
-            bool review = !dryRun && opts.UseAdioWb2 && chkReviewAdio.IsChecked == true;
-            if (map) {
-                previousMap = null;
-                if (cfg.Hdr) { MessageBox.Show(this, "La mappa richiede SDR.", "Mappa display"); return; }
-                opts = new CalibrationOptions { DryRun = true, RunWb2 = true, RunEotf = false, RunCms = false,
-                    MapResponse = true, MapExtended = chkMapExtended.IsChecked == true, MapPanelLight = chkMapLight.IsChecked == true };
-                if (realTv && MessageBox.Show(this,
-                    "La mappa modifica temporaneamente Gain e Offset RGB (±2), prova Gain B +1 con Offset B −1" +
-                    (opts.MapPanelLight ? " e la retroilluminazione (±1 se disponibile)" : "") +
-                    ".\nLivelli " + (opts.MapExtended ? "20, 30, 50, 80, 90, 100%" : "30, 80, 100%") +
-                    ". Al termine ripristina e verifica il backup. Avviare?", "Mappa SDR · TV reale",
-                    MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
-            }
-            if (!opts.RunEotf && !opts.RunWb2 && !opts.RunWb20 && !opts.RunCms) {
-                MessageBox.Show(this, "Selezionare almeno uno stadio di calibrazione (EOTF, WB 2pt, WB 20pt o CMS) prima di avviare.", "Calibrazione");
-                return;
-            }
             if (opts.RunWb20) {
                 cfg.Multipoint = true;
                 if (!realTv && sim.Snapshot().Length <= 26) sim = new VirtualTv(cfg);
             }
             if (!realTv && sim != null) sim.Context = cfg.Context;
-            if (realTv && !ConfirmHardware(cfg)) return;
-
+            var client = tvClient;
             running = new CancellationTokenSource();
             var ct = running.Token;
-            ClearPair(); liveReadings.Clear(); ccReadings.Clear(); allRows.Clear(); greyRows.Clear(); colorRows.Clear();
             pbAuto.Value = 0;
+            txtAutoStats.Text = "";
+            explanation.Text = "";
             txtAutoStage.ToolTip = null;
             SetBusy(true, (map ? "Mappa SDR" : dryRun ? "Dry-Run Calibrazione" : "Calibrazione a Stadi") + "…");
             txtAutoStage.Text = realTv
-                ? "Preparazione Q90T · acquisizione backup integrale pre-AutoCal (base + WB20 + CMS, ~2–3 min)…"
+                ? "Verifica di ingresso e modalità TV…"
                 : "Avvio calibrazione simulata…";
             IMeter meter = null; bool owns = false; GpuLutGuard lutGuard = null;
+            string approvedContext = null;
             try {
+                if (realTv) {
+                    approvedContext = await Task.Run(() => client.ReadActiveContext(ct));
+                    if (string.IsNullOrEmpty(approvedContext) || approvedContext.Split('|').Take(2).Any(x => string.IsNullOrWhiteSpace(x) || x == "?"))
+                        throw new InvalidOperationException("Impossibile identificare ingresso e modalità immagine attivi.");
+                    ct.ThrowIfCancellationRequested();
+                    if (client != tvClient || !client.IsPaired || !client.WriteUnlocked)
+                        throw new InvalidOperationException("La connessione TV è cambiata.");
+                    if (!ConfirmAutoCal(cfg, plan, opts, client.Ip, approvedContext)) {
+                        txtAutoStage.Text = "Avvio annullato. Nessuna modifica.";
+                        return;
+                    }
+                    ct.ThrowIfCancellationRequested();
+                    destination.Text = "TV Samsung · " + client.Ip + " · " + approvedContext.Replace("|", " / ");
+                    txtAutoStage.Text = "Acquisizione e verifica del backup integrale…";
+                    explanation.Text = "Memorizzo anche WB20 e CMS per poter ripristinare lo stato iniziale.";
+                }
+                if (map) previousMap = null;
+                ClearPair(); liveReadings.Clear(); ccReadings.Clear(); allRows.Clear(); greyRows.Clear(); colorRows.Clear();
                 await Task.Run(() => {
                     Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
                     var baselineAudit = realTv ? SignalAudit.Inspect(cfg.Panel, cfg.Hdr) : lastSignalAudit;
@@ -2459,7 +2288,10 @@ namespace D65Cal {
                         meter = AcquireMeter(cfg, ct, out owns);
                         OpenSurface(cfg, running);
                         lutGuard = TryCreateLutGuard(cfg);
-                        controls = new SamsungTvControls(tvClient, cfg, ct);
+                        var samsung = new SamsungTvControls(client, cfg, ct);
+                        if (!string.Equals(samsung.InitialTvContext, approvedContext, StringComparison.Ordinal))
+                            throw new InvalidOperationException("Ingresso o modalità TV diversi dalla conferma. Riavvia AutoCal.");
+                        controls = samsung;
                     } else {
                         cfg.Meter = "VirtualTv";
                         meter = sim; controls = sim;
@@ -2483,6 +2315,14 @@ namespace D65Cal {
                         var engine = BuildEngine(cfg, meter, report, ct, lutGuard);
                         engine.AbortOnInstability = true;
                         engine.OnPersistentInstability = PromptOnAutoCalInstability;
+                        engine.Explain = message => Dispatcher.Invoke(() => { explanation.Text = message; });
+                        engine.OnRebased = rows => {
+                            report.RebasePre(rows);
+                            Dispatcher.Invoke(() => { preReadings.Clear(); preReadings.AddRange(rows); });
+                        };
+                        if (opts.AskBeforeKeep) engine.ConfirmKeep = message => ShowSafeDialog(() =>
+                            MessageBox.Show(this, message, "AutoCal · conferma risultato", MessageBoxButton.YesNo,
+                                MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes);
                         if (review) engine.ReviewWarning = message => ShowSafeDialog(() =>
                             MessageBox.Show(this, message, "ADIO · compromesso fotometrico", MessageBoxButton.YesNo,
                                 MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes);
@@ -2495,6 +2335,10 @@ namespace D65Cal {
                             preSetup = anchored.Clone();
                             preRefWhite = anchored.EffectiveWhite;
                             preRefBlack = anchored.EffectiveBlack;
+                            if (opts.Nits != null && opts.Nits.Mode == WhiteMode.Measured) {
+                                preview.Text = plan.Summary(cfg, opts).Replace("bianco iniziale",
+                                    "bianco iniziale " + preRefWhite.ToString("F2", CultureInfo.InvariantCulture));
+                            }
                             if (anchored.Hardware == setup.Hardware && !setup.PatternOnly) {
                                 setup.CopySdrAnchor(anchored);
                                 RebuildActivePatch();
@@ -2507,6 +2351,13 @@ namespace D65Cal {
                         }
                         engine.Progress = prog => Dispatcher.BeginInvoke(new Action(() => {
                             txtAutoStage.Text = prog.Stage + " · " + prog.Detail;
+                            if (prog.Stage == "Mappa SDR") explanation.Text = "Misuro come ogni controllo cambia i diversi livelli di grigio.";
+                            else if (prog.Stage == "ADIO v2") explanation.Text = "Confronto la risposta reale con la previsione della mappa.";
+                            else if (prog.Stage == "Pre-Calibrazione") explanation.Text = "Queste patch restano escluse dalla scelta delle regolazioni.";
+                            else if (prog.Stage == "Verifica Post-Calibrazione") explanation.Text = "Verifico grigi, colori e luminanza su una serie indipendente.";
+                            else if (prog.Stage == "Ripristino TV") explanation.Text = "Ripristino i valori del backup e controllo la rilettura.";
+                            else if (prog.Stage == "Completata") explanation.Text = "";
+                            else if (prog.Stage.StartsWith("Fase")) explanation.Text = "Conservo una modifica solo dopo averne misurato l’effetto.";
                             if (map || prog.Stage == "Mappa SDR") {
                                 txtAutoStats.Text = prog.Stage == "Mappa SDR" ? prog.StageIndex + " / " + prog.StageCount + " patch" : "";
                                 pbAuto.Value = 100.0 * prog.StageIndex / Math.Max(1, prog.StageCount);
@@ -2528,6 +2379,7 @@ namespace D65Cal {
                                 Dispatcher.Invoke(() => {
                                     previousMap = engine.LastResponse;
                                     txtAutoStage.Text = finalStatus;
+                                    explanation.Text = "";
                                     txtAutoStats.Text = engine.PatchReads + " patch · " + engine.LastResponse.Jacobian.Count + " sensibilità";
                                     pbAuto.Value = 100;
                                 });
@@ -2551,7 +2403,7 @@ namespace D65Cal {
                                 if (opts.Nits != null) {
                                     preSetup = cfg.Clone();
                                     postSetup = cfg.Clone();
-                                    preSetup.ActiveGoal = postSetup.ActiveGoal = opts.Nits;
+                                    preSetup.ActiveGoal = postSetup.ActiveGoal = engine.LastNitRun.Goal;
                                 }
                                 if (cfg.Hardware == setup.Hardware && !setup.PatternOnly) {
                                     setup.CopySdrAnchor(cfg);
@@ -2559,10 +2411,15 @@ namespace D65Cal {
                                 }
                                 drawer.UpdateAnchorLabel();
                                 txtAutoStage.Text = engine.ReviewDecision ?? (engine.Accepted ? "Calibrazione completata e accettata" : (dryRun ? "Dry-run completato · ripristinato" : "Ripristinato · miglioramento insufficiente"));
+                                explanation.Text = engine.LastNitRun != null && engine.LastNitRun.Verification.Count > 0
+                                    ? engine.LastNitRun.Verification.Last() : "";
                                 if (!engine.Accepted && !dryRun && opts.UseAdioWb2 && engine.LastDomainVerification != null) {
                                     string reasons = string.Join(" · ", engine.LastDomainVerification.RejectionReasons);
                                     txtAutoStage.ToolTip = reasons;
-                                    if (reasons.Length > 0) AddLog("Ripristino · " + reasons);
+                                    if (reasons.Length > 0) {
+                                        AddLog("Ripristino · " + reasons);
+                                        explanation.Text = engine.LastDomainVerification.RejectionReasons[0];
+                                    }
                                 } else txtAutoStage.ToolTip = null;
                                 txtAutoStats.Text = string.Format(CultureInfo.InvariantCulture, "RMS {0:F4} → {1:F4} · {2} prove ({3} patch)", engine.Before, engine.After, engine.Trials, engine.PatchReads);
                                 pbAuto.Value = 100;
@@ -2607,6 +2464,8 @@ namespace D65Cal {
             } catch (Exception ex) {
                 ClearPair();
                 CloseSurface();
+                txtAutoStage.Text = ct.IsCancellationRequested && !ex.Message.Contains("NON certificato") ? "Interrotta" : "Errore di calibrazione";
+                explanation.Text = ex.Message;
                 if (!ct.IsCancellationRequested || ex.Message.Contains("NON certificato"))
                     MessageBox.Show(this, ex.GetBaseException().Message, "Calibrazione");
             } finally {
