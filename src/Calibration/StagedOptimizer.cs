@@ -13,6 +13,7 @@ namespace D65Cal {
         public bool RunWb2;
         public bool RunWb20;
         public bool RunCms;
+        internal bool JointColor { get { return UseJointWb2 && RunCms; } }
         public bool DryRun;
         public bool UseAdioWb2;
         public bool MapResponse, MapExtended, MapPanelLight, UseJointWb2;
@@ -1055,6 +1056,9 @@ namespace D65Cal {
             LastResponse = null;
             LastJoint = null;
             LastNitRun = null;
+            LastCms = null;
+            if (opts.JointColor && C.Limit < JointCms.MinimumTrials)
+                throw new InvalidOperationException(JointCms.BudgetMessage);
             if (opts.AskBeforeKeep && (ConfirmKeep == null || opts.DryRun || opts.MapResponse))
                 throw new InvalidOperationException("Conferma finale non disponibile.");
             if (opts.Nits != null) {
@@ -1090,6 +1094,8 @@ namespace D65Cal {
             C.ActiveGoal = opts.Nits;
             C.ValidateSdrReference();
             var independent = Patterns.Fit(C, true);
+            if (opts.JointColor)
+                for (int i = 0; i < 24; i++) independent.Add(Patterns.ColorCheckerPatch(C, i, C.ColorReferenceLevel));
             int[] state = tv.Snapshot();
             bool doWb20 = opts.RunWb20 && state.Length > 26;
             int totalStages = (opts.RunEotf ? 1 : 0) + (opts.RunWb2 ? 1 : 0) +
@@ -1102,6 +1108,11 @@ namespace D65Cal {
             int capWb2  = Math.Min(C.Limit, capEotf + Math.Max(22, (int)(C.Limit * (doWb20 ? 0.22 : 0.34))));
             int capWb20 = doWb20 ? Math.Min(C.Limit, capWb2 + Math.Max(30, (int)(C.Limit * 0.30))) : capWb2;
 
+            if (opts.JointColor) {
+                int beforeCms = C.Limit - JointCms.SweepBudget;
+                capWb2 = Math.Min(capWb2, beforeCms);
+                capWb20 = Math.Min(capWb20, beforeCms);
+            }
             bool restoreFailedInTry = false;
             try {
                 EmitProgress("Pre-Calibrazione", "Misura serie indipendente iniziale", 0, totalStages, 0);
@@ -1250,7 +1261,16 @@ namespace D65Cal {
 
                 int cmsLimit = opts.Nits == null ? C.Limit : Math.Max(0, C.Limit - NitGoal.Travel);
                 // ── STAGE 4: 6-Axis CMS (75% Stimulus / 75% Saturation, Single-Patch Per Axis!) ──
-                if (opts.RunCms && Trials < cmsLimit) {
+                if (opts.JointColor) {
+                    // Finish any white/light changes before learning the CMS response.
+                    if (light != null) {
+                        var white = NitMeasure(tx, state, new[] {100}, "Bianco prima del CMS").White;
+                        TuneLight(tx, light, state, white, C.Limit - JointCms.SweepBudget);
+                        if (C.ActiveGoal.Mode == WhiteMode.Range)
+                            C.ActiveGoal.Target = C.ActiveGoal.Nearest(NitMeasure(tx, state, new[] {100}, "Riferimento CMS").White);
+                    }
+                    RunJointCms(tv, tx, state, ++currentStage, totalStages);
+                } else if (opts.RunCms && Trials < cmsLimit) {
                     VerifySignalBetweenStages("CMS 6 Assi");
                     tx.PrepareStage(false, true);
                     state = tv.Snapshot();
@@ -1271,7 +1291,7 @@ namespace D65Cal {
                 }
 
                 if (opts.Nits != null) {
-                    if (doWb20 || opts.RunCms) {
+                    if (!opts.JointColor && (doWb20 || opts.RunCms)) {
                         double white = NitMeasure(tx, state, new[] {100}, "Bianco dopo gli stadi").White;
                         TuneLight(tx, light, state, white, C.Limit);
                     }
@@ -1292,6 +1312,7 @@ namespace D65Cal {
                 bool useDomainGate = opts.EnforceDomainGate || opts.DomainGate != null || (!C.Hdr && opts.UseAdioWb2);
                 var gateCriteria = opts.DomainGate ?? (opts.AdioGuards != null ? opts.AdioGuards.ToDomainGateCriteria() : DomainGateCriteria.AdioSdrV1PreRegistered());
                 LastDomainVerification = Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, candIndep, gateCriteria);
+                if (opts.JointColor) CheckCmsGroups(LastDomainVerification, preIndep, candIndep, gateCriteria, "Candidata");
                 if (useDomainGate) CandidateGate = LastDomainVerification;
                 LastPhotometricDecomposition = LastDomainVerification.Photometry;
 
@@ -1346,6 +1367,7 @@ namespace D65Cal {
                             PostAnchor = MeasurePostAnchor(PreAnchor, opts.MeasurePostBlack);
                         }
                         var finalGate = Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, finalIndep, gateCriteria);
+                        if (opts.JointColor) CheckCmsGroups(finalGate, preIndep, finalIndep, gateCriteria, "Conferma");
                         LastDomainVerification = finalGate;
                         LastPhotometricDecomposition = finalGate.Photometry;
                         bool finalWarning = opts.Nits == null ? PhotometricReview.Eligible(finalGate, independent.Count)
@@ -1409,6 +1431,10 @@ namespace D65Cal {
                 }
                 After = finalScore;
                 Accepted = keep;
+                if (LastCms != null) {
+                    LastCms.Accepted = keep;
+                    LastCms.Restored = !keep && tx.LastRestoreCertified;
+                }
                 if (LastNitRun != null) {
                     LastNitRun.Accepted = keep;
                     LastNitRun.Restored = !keep && tx.LastRestoreCertified;
@@ -1427,6 +1453,10 @@ namespace D65Cal {
                 if (LastNitRun != null) {
                     Accepted = LastNitRun.Accepted = false;
                     LastNitRun.Restored = tx.LastRestoreCertified;
+                }
+                if (LastCms != null) {
+                    LastCms.Accepted = false;
+                    LastCms.Restored = tx.LastRestoreCertified;
                 }
                 if (tv.IsRealHardware && !tx.LastRestoreCertified)
                     throw new IOException("Rollback NON certificato. Verificare contesto, registro e tv-journal.json prima di continuare.");

@@ -19,7 +19,9 @@ Read the [consolidation audit and Q90T test procedure](docs/AUDIT-2026-12-18.md)
 
 Open **AutoCal** to review the plan. **Meter** selects the simulator or the real instrument. Hardware runs require a paired, unlocked TV and explicit confirmation of the live input, picture mode and planned writes. Dry-run is the default and temporarily changes settings before restoring the backup. Only the Samsung adapter currently supports real hardware.
 
-The default SDR Relative Y white-balance profile measures and freezes the initial white, then uses ADIO v2 with a six-level map and bounded panel-light recovery (±6 steps). A manual target or a luminance range can replace the measured goal. For single-pass joint selection choose fixed light or optional ±1 probing. The standalone mapping profile always restores the backup. See the [operator guide](docs/MAPPA-SDR.md) for all six profiles, result policies and recovery checks. Hardware validation is pending.
+The default SDR Relative Y white-balance profile measures and freezes the initial white, then uses ADIO v2 with a six-level map and bounded panel-light recovery (±6 steps). A manual target or a luminance range can replace the measured goal. For single-pass joint selection choose fixed light or optional ±1 probing. The standalone mapping profile always restores the backup. See the [operator guide](docs/MAPPA-SDR.md) for all seven profiles, result policies and recovery checks. Hardware validation is pending.
+
+**WB2 + CMS** runs white balance first and keeps WB20 off the stage list. With ADIO v2 selected in SDR, the optimizer freezes the white controls and panel light, measures a local RGB-to-XYZ response for each colour, then rechecks all six colours and the neutral axis. It allows one finer pass and adds 24 independent ColorChecker patches to each verification series. See `adio-cms.json` for the local predictions, checkpoints and verification decisions.
 
 ### ADIO v1.2 · experimental SDR WB2
 

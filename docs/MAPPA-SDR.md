@@ -11,6 +11,7 @@ Per testare il WB2 lascia **Bilanciamento del bianco**, **Mantieni il bianco mis
 | Profilo | Operazioni |
 |---|---|
 | Bilanciamento del bianco | WB2 e gestione della luce secondo la scelta in Luminanza |
+| WB2 + CMS | Regola il WB2 e poi i sei colori. Esclude gamma, ombre e WB20 dalla ricerca |
 | Rapida · WB2 | ADIO v1.2 in SDR, senza mappa e senza controllo luce |
 | Scala di grigi | Gamma, ombre, WB2 e WB20 |
 | Completa | Scala di grigi e CMS |
@@ -25,6 +26,26 @@ In **Al termine** scegli una delle quattro politiche.
 - **Mantieni se conforme** conserva soltanto una soluzione accettata e riconfermata.
 - **Chiedi sui compromessi** richiede una decisione nei soli casi di avviso ammessi con ADIO SDR Relative Y. Mantiene automaticamente i risultati conformi.
 - **Chiedi sempre** richiede una decisione anche sui risultati conformi. Se è già stato confermato un compromesso non ripete la domanda. Un risultato respinto dalle verifiche obbligatorie viene ripristinato direttamente.
+
+## WB2 + CMS in SDR con ADIO v2
+
+Per la prima prova scegli **WB2 + CMS**, **Mantieni il bianco misurato** e **Ripristina sempre (Dry-Run)**. In **Impostazioni avanzate** usa **ADIO v2 · congiunto**. Puoi provare un solo passaggio WB2 per misurare il costo della sessione. Il limite **Passaggi WB2** riguarda solo il bianco. Lascia **Max prove Auto** a 180 in Targets. La soglia minima per questo percorso è 72, di cui 42 riservate al primo passaggio CMS. Una prova indica una configurazione, che può comportare più scritture e letture.
+
+Il profilo iniziale di AutoCal continua a regolare solo il bianco. Anche **Personalizzata** con WB2 e CMS e **Completa** usano il nuovo CMS se selezioni ADIO v2 in SDR. Il WB20 rimane classico e richiede una selezione esplicita tramite profilo. Con CMS da solo, WB2 classico, v1.2 selezionato o HDR10, il CMS resta classico.
+
+### Sequenza e motivi di arresto
+
+1. La sessione conserva i valori presenti nel backup. Controlla prima eventuali divergenze da una prova precedente. Nessun azzeramento automatico. Terminate le regolazioni di bianco e luce, il motore misura 30%, 80% e 100%. Se al 30/80% il ΔE00 medio o massimo supera le soglie di avviso, oppure il bianco supera l’avviso in nit quando attivo, interrompe e ripristina. Senza target in nit usa 2 e 3 per media e massimo.
+2. Il motore attiva il CMS, ricontrolla i tre grigi e tiene fissi WB e luce. Una deriva superiore a 0,75 millesimi in u′v′ o 1,5% di Y su un livello all’attivazione porta al ripristino. Queste soglie sperimentali vanno verificate sul pannello.
+3. Per ciascun colore RGBCMY oltre ΔE00 1 al 75% di stimolo e 75% di saturazione, prova i tre comandi RGB a ±2 tacche entro i limiti del dispositivo. Dalle differenze XYZ stima una Jacobiana locale 3×3. Cerca insieme i tre valori interi, misura la proposta e la mantiene localmente solo se il vantaggio supera il rumore e 0,05 ΔE00.
+4. Rilegge i sei colori e i tre grigi. Se i grigi si spostano, un altro colore peggiora oltre la tolleranza o l’RMS non migliora abbastanza, recupera i valori CMS precedenti e li ricontrolla. Il controllo incrociato avviene a fine passaggio. Il modello predittivo riguarda i tre registri del singolo colore. Se restano errori e budget, è possibile un solo passaggio di rifinitura a ±1, con nuove misure. Una variazione successiva di WB o retroilluminazione richiede una nuova sessione.
+5. Le serie indipendenti contano 37 patch ciascuna, con sette grigi, sei colori al 56% di saturazione e 24 ColorChecker. Restano escluse dall’ottimizzazione. Una regressione di RMS o massimo oltre la tolleranza in uno dei due gruppi cromatici blocca il mantenimento. Restano in vigore i controlli su grigi, bianco ed EOTF. La soglia locale di 1 sui sei colori è un criterio di arresto della ricerca. I controlli indipendenti misurano la regressione rispetto alla partenza.
+
+### Come leggere il collaudo
+
+Le misure aggiuntive allungano la sessione. **Minuti ricerca** include il CMS nel ciclo in nit ed esclude le serie indipendenti e il ripristino. In Dry-Run confronta **Prima** con **Candidata** per giudicare la correzione. **Finale** segue il ripristino. Controlla sempre `FullCertified` in `restore-verification.json` sulla TV prima di riprovare.
+
+In `report.html` cerca **ADIO v2 · CMS**. In `adio-cms.json` trovi i registri iniziali, le pendenze XYZ, gli ID delle letture, le previsioni, i valori misurati e i motivi delle decisioni. `Fits[].Selected` indica una scelta locale. `SelectedPass` indica il passaggio confermato sulla griglia di lavoro, con 0 per il centro iniziale. `Accepted` e `Restored` descrivono l’esito della sessione. Conserva l’intera cartella della prova.
 
 ## Caratterizzazione separata
 
@@ -96,7 +117,7 @@ I valori sono sperimentali. Imposta il bianco desiderato entro l’intervallo de
 1. Il motore conserva un unico backup iniziale, misura gli ancoraggi e la serie di controllo indipendente. Porta il bianco verso il target una tacca per volta, entro i limiti del driver e al massimo sei tacche in entrambe le direzioni rispetto al backup. Misura il bianco a ogni passo. Si ferma entro la tolleranza, al superamento del target o al primo passo senza miglioramento. In quest’ultimo caso torna alla tacca precedente.
 2. Esegue EOTF se selezionato. Per ogni passaggio WB2 acquisisce una nuova mappa RGB di 45 patch, oppure 90 con i livelli aggiuntivi. Durante la ricerca confronta i grigi normalizzati al bianco della prova. Permette una variazione temporanea del bianco fino al 15% rispetto all’inizio del passaggio. Le verifiche della previsione usano XYZ fisico. Se la mappa è inattendibile conserva il centro del passaggio.
 3. Rimisura la regolazione RGB scelta, recupera il bianco con la luce e ricontrolla i livelli della mappa. Una variazione oltre 0,75 m-u′v′ o 1,5% di Y normalizzata fa ripetere la caratterizzazione se rimangono tempo e prove. Se attivo, anche lo stadio EOTF può ripartire. Il motore può affinare ulteriormente un risultato ancora lontano dagli obiettivi.
-4. Tra le configurazioni locali misurate privilegia quelle entro gli obiettivi, poi quelle entro i limiti di avviso. A parità di fascia usa il ΔE00 RMS sulla griglia, con margine di 0,05. Se deve tornare a un passaggio precedente, ripristina i suoi valori di luce, WB2, gamma e ombre e li rimisura. WB20 e CMS opzionali seguono questa scelta, con un ultimo controllo della luce. La serie indipendente resta esclusa dall’ottimizzazione.
+4. Tra le configurazioni locali misurate privilegia quelle entro gli obiettivi, poi quelle entro i limiti di avviso. A parità di fascia usa il ΔE00 RMS sulla griglia, con margine di 0,05. Se deve tornare a un passaggio precedente, ripristina i suoi valori di luce, WB2, gamma e ombre e li rimisura. Il WB20 opzionale segue questa scelta. Se è previsto anche il CMS ADIO v2, la regolazione della luce termina prima della mappa CMS. La serie indipendente resta esclusa dall’ottimizzazione.
 5. Il motore verifica la candidata e, prima di mantenerla, ripete la serie indipendente e il bianco. Restano attive le verifiche di miglioramento dei grigi, non regressione dei colori, Y ed EOTF. Sul limite di regressione Y si aggiunge il solo scostamento percentuale del bianco misurato entro la tolleranza. La guardia di forma EOTF rimane attiva anche se il bianco è perfetto.
 
 La ricerca consente da 1 a 3 passaggi e da 1 a 120 minuti (valori iniziali 3 e 45). Il limite globale delle prove può ridurre i passaggi. Il tempo è controllato tra le operazioni, dalla prima regolazione della luce fino alla fine degli stadi. Backup, misure iniziali, verifica indipendente finale e ripristino sono esclusi. Un timeout causa il ripristino, come un errore di comunicazione o un’interruzione.

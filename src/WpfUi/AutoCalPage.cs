@@ -203,7 +203,7 @@ namespace D65Cal {
 
             var row = new WrapPanel();
             calProfile = Choice(row, "Profilo", 190, "Bilanciamento del bianco", "Rapida · WB2", "Scala di grigi",
-                "Completa", "Personalizzata", "Caratterizzazione SDR");
+                "Completa", "Personalizzata", "Caratterizzazione SDR", "WB2 + CMS");
             calLight = Choice(row, "Luminanza", 206, "Mantieni il bianco misurato", "Imposta un valore", "Intervallo",
                 "Lascia fissa la luce", "Luce congiunta ±1");
             nitWhite = NumberField(row, "Bianco (nit)", "120");

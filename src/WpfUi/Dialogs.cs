@@ -37,6 +37,7 @@ namespace D65Cal {
                 Tuple.Create("Calibrazione automatica",
                     "AutoCal apre il piano. Meter determina la destinazione. Per la TV seleziona la sonda con pattern HDMI e sblocca le scritture in Display.\n" +
                     "Il profilo iniziale in SDR Relative Y misura il bianco al 100% e lo mantiene come obiettivo, con luce regolabile di ±6 tacche. Puoi anche impostare un valore o una fascia.\n" +
+                    "WB2 + CMS con ADIO v2 regola prima il bianco, poi i sei colori, senza WB20. La verifica comprende ColorChecker 24.\n" +
                     "Al termine indica cosa fare del risultato. Anche Ripristina sempre modifica temporaneamente la TV. Controlla la certificazione di ripristino nel report."),
                 Tuple.Create("Metrologia SDR (Relative Y) & HDR10 (BT.2408)",
                     "• SDR Relative Y (default): ancora BT.1886 e ΔE2000 al bianco 100% e nero 0% reali misurati sul TV (come HCFR), evitando falsi errori di luminanza se il backlight differisce dal target nominale. In Targets è possibile forzare Absolute Y o misurare subito W/B.\n" +

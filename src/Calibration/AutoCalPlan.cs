@@ -4,7 +4,7 @@ using System.Collections.Generic;
 using System.Globalization;
 
 namespace D65Cal {
-    internal enum CalProfile { Balance, Quick, Grayscale, Full, Custom, Map }
+    internal enum CalProfile { Balance, Quick, Grayscale, Full, Custom, Map, BalanceCms }
     internal enum CalEngine { Joint, Adaptive, Legacy }
     internal enum CalResult { Restore, Keep, Review, Ask }
     internal enum LightChoice { Measured, Manual, Range, Fixed, Probe }
@@ -51,7 +51,7 @@ namespace D65Cal {
             var motor = Motor(cfg);
             var o = new CalibrationOptions {
                 RunEotf = custom ? Eotf : gray, RunWb2 = HasWb, RunWb20 = custom ? Wb20 : gray,
-                RunCms = custom ? Cms : Profile == CalProfile.Full, UseAdioWb2 = motor != CalEngine.Legacy,
+                RunCms = custom ? Cms : Profile == CalProfile.Full || Profile == CalProfile.BalanceCms, UseAdioWb2 = motor != CalEngine.Legacy,
                 UseJointWb2 = motor == CalEngine.Joint, MapExtended = motor == CalEngine.Joint && Extended,
                 MeasurePostBlack = !cfg.Hdr && cfg.RelativeSdr && !cfg.OverrideSdrBlack && PostBlack,
                 MapPanelLight = motor == CalEngine.Joint && Light == LightChoice.Probe && cfg.Hardware,
@@ -61,6 +61,8 @@ namespace D65Cal {
                 throw new InvalidOperationException("Scegli almeno uno stadio nel profilo personalizzato.");
             if (Result == CalResult.Review && !CanReview(cfg))
                 throw new InvalidOperationException("La richiesta sui compromessi richiede ADIO e SDR Relative Y.");
+            if (o.JointColor && cfg.Limit < JointCms.MinimumTrials)
+                throw new InvalidOperationException(JointCms.BudgetMessage);
             if (UsesGoal(cfg)) {
                 if (cfg.Limit < 15) throw new InvalidOperationException("Servono almeno 15 prove per il ciclo di luminanza.");
                 o.Nits = Goal == null ? new NitGoal() : Goal.Copy();
@@ -84,8 +86,8 @@ namespace D65Cal {
             if (!Map && o.RunWb2) steps.Add("WB2 " + (o.UseJointWb2 ? "ADIO v2" : o.UseAdioWb2 ? "ADIO v1.2" : "classico"));
             if (g != null) steps.Add("ricontrollo luce");
             if (o.RunWb20) steps.Add("WB20");
-            if (o.RunCms) steps.Add("CMS");
-            if (!Map) steps.Add(o.MeasurePostBlack ? "verifica e nero" : "verifica");
+            if (o.RunCms) steps.Add(o.JointColor ? "CMS ADIO v2 (max 2 passaggi)" : "CMS classico");
+            if (!Map) steps.Add((o.MeasurePostBlack ? "verifica e nero" : "verifica") + (o.JointColor ? " con ColorChecker 24" : ""));
             steps.Add(o.DryRun ? "ripristino" : o.AskBeforeKeep ? "conferma manuale" :
                 Result == CalResult.Review ? "chiedi sui compromessi" : "mantieni solo se conforme");
             string detail = "";

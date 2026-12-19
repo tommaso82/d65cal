@@ -28,6 +28,7 @@ namespace D65Cal {
         public AdioTelemetry AdioTelemetry;
         public DisplayResponse Response;
         public JointRun Joint;
+        public CmsRun Cms;
         public NitRun NitRun;
         public List<Wb2Sample> Wb2Samples;
         public DomainVerificationResult CandidateGate;
@@ -133,6 +134,10 @@ namespace D65Cal {
                     if (!string.IsNullOrWhiteSpace(LutSessionSummary)) dto["lutSessionSummary"] = LutSessionSummary;
                     Local.VerifiedOverwrite(FileName("signal-audit.json"), new JavaScriptSerializer().Serialize(dto));
                 } catch { }
+            }
+            if (Cms != null) {
+                try { Local.VerifiedOverwrite(FileName("adio-cms.json"), new JavaScriptSerializer().Serialize(Cms)); }
+                catch (Exception ex) { Log("Esportazione CMS fallita · " + ex.Message); }
             }
             if (NitRun != null) {
                 try { Local.VerifiedOverwrite(FileName("adio-nits.json"), new JavaScriptSerializer().Serialize(NitRun)); }
@@ -244,6 +249,19 @@ namespace D65Cal {
                 b.Append("</table><p>Scelta locale · " + Html(NitRun.Best ?? "nessuna") + ". " +
                     (NitRun.Accepted ? "Configurazione mantenuta." : NitRun.Restored ? "Backup ripristinato." : "Ripristino non certificato.") + "</p>");
                 foreach (string line in NitRun.Decisions.Concat(NitRun.Verification)) b.Append("<p>" + Html(line) + "</p>");
+                b.Append("</div>");
+            }
+            if (Cms != null) {
+                b.Append("<div class='card'><h2>ADIO v2 · CMS</h2>");
+                b.AppendFormat(inv, "<p>{0} prove · passaggio scelto {1} (0 = base) · {2}</p>", Cms.Trials,
+                    Cms.SelectedPass, Cms.Accepted ? "mantenuto" : Cms.Restored ? "backup ripristinato" : "esito non certificato");
+                b.Append("<table><tr><th>Passaggio</th><th>Asse</th><th>Δ RGB</th><th>ΔE00 base</th><th>Previsto</th><th>Misurato</th><th>Esito locale</th></tr>");
+                foreach (var fit in Cms.Fits)
+                    b.AppendFormat(inv, "<tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3:F2}</td><td>{4:F2}</td><td>{5:F2}</td><td>{6}</td></tr>",
+                        fit.Pass, Html(fit.Name), fit.Delta == null ? "" : string.Join(", ", fit.Delta),
+                        fit.Before, fit.Predicted, fit.Measured, Html(fit.Decision ?? "interrotto"));
+                b.Append("</table>");
+                foreach (string line in Cms.Decisions.Concat(Cms.Verification)) b.Append("<p>" + Html(line) + "</p>");
                 b.Append("</div>");
             }
             if (Joint != null) {

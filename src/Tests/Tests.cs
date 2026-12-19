@@ -4690,6 +4690,7 @@ namespace D65Cal {
                 AdioMathUnitTests();
                 DisplayResponseTests();
                 JointWb2Tests();
+                JointCmsTests();
                 NitCycleTests();
                 AutoCalPlanTests();
                 BenchHardeningQ90tLiveTests();

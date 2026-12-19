@@ -2352,6 +2352,7 @@ namespace D65Cal {
                         engine.Progress = prog => Dispatcher.BeginInvoke(new Action(() => {
                             txtAutoStage.Text = prog.Stage + " · " + prog.Detail;
                             if (prog.Stage == "Mappa SDR") explanation.Text = "Misuro come ogni controllo cambia i diversi livelli di grigio.";
+                            else if (prog.Stage == "CMS ADIO v2") explanation.Text = "Misuro le interazioni RGB e ricontrollo i sei colori e il bianco.";
                             else if (prog.Stage == "ADIO v2") explanation.Text = "Confronto la risposta reale con la previsione della mappa.";
                             else if (prog.Stage == "Pre-Calibrazione") explanation.Text = "Queste patch restano escluse dalla scelta delle regolazioni.";
                             else if (prog.Stage == "Verifica Post-Calibrazione") explanation.Text = "Verifico grigi, colori e luminanza su una serie indipendente.";
@@ -2431,6 +2432,7 @@ namespace D65Cal {
                         } finally {
                             report.Response = engine.LastResponse;
                             report.Joint = engine.LastJoint;
+                            report.Cms = engine.LastCms;
                             report.NitRun = engine.LastNitRun;
                             if (engine.PreAnchor != null) {
                                 report.PreRefWhite = engine.PreAnchor.White;
