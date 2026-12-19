@@ -15,9 +15,9 @@ Read the [consolidation audit and Q90T test procedure](docs/AUDIT-2026-12-18.md)
 - The HDR software deadline runs independently of the main UI. Neither the compositor nor the physical display has been timed. Supervise real tests.
 - Recovery attempts use a separate cancellation budget. Keep the journal and check the reported verification level before making further changes.
 
-### SDR display response mapping (experimental)
+### ADIO v2 · joint SDR selection (experimental)
 
-See the [operator guide](docs/MAPPA-SDR.md) for a separate, reversible multi-level WB2 response scan, optional panel light probing, joint XYZ prediction checks, and opt-in review of photometric warnings. The physical adapter currently targets Samsung. New drivers can implement the verified session and optional light interfaces. Automatic profile reuse is disabled.
+See the [operator guide](docs/MAPPA-SDR.md) for a separate, reversible multi-level WB2 response scan, optional panel light probing, joint XYZ prediction checks, and opt-in review of photometric warnings. The physical adapter currently targets Samsung. New drivers can implement the verified session and optional light interfaces. Enable **ADIO v2 · scelta congiunta** for bounded joint RGB Gain/Offset selection, with optional Backlight ±1. The solver measures a new response or optically rechecks a matching verified standalone scan from this app instance. It remeasures the best candidate, retains the independent final gate and falls back to v1.2 if the model is unreliable. Hardware validation is pending.
 
 ### ADIO v1.2 · experimental SDR WB2
 

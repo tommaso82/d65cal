@@ -203,7 +203,8 @@ namespace D65Cal {
 
         // Page 7: Staged Automatic Calibration
         CheckBox chkStageEotf, chkStageWb2, chkStageWb20, chkStageCms, chkAutoRealTv, chkAdioWb2, chkMeasurePostBlack;
-        CheckBox chkMapExtended, chkMapLight, chkReviewAdio;
+        CheckBox chkMapExtended, chkMapLight, chkReviewAdio, chkJoint;
+        DisplayResponse previousMap;
         TextBlock txtAutoStage, txtAutoStats;
         ProgressBar pbAuto;
         CieChart autoCie; RgbBalanceChart autoRgb; GammaChart autoGamma; DeltaChart autoDe;
@@ -924,7 +925,7 @@ namespace D65Cal {
             chkStageWb20 = new CheckBox { Content = "3 · WB 20pt", IsChecked = false, Margin = new Thickness(0, 0, 12, 2) };
             chkStageCms = new CheckBox { Content = "4 · CMS 6 Assi", IsChecked = true, Margin = new Thickness(0, 0, 14, 2) };
             chkAdioWb2 = new CheckBox {
-                Content = "ADIO v1.2 WB2 (SDR sperim.)",
+                Content = "ADIO WB2 (SDR)",
                 IsChecked = false,
                 Margin = new Thickness(0, 0, 14, 2),
                 ToolTip = "Cicli adattivi Gain/Offset, recupero del miglior stato verificato e guardie fotometriche pre-registrate (δ_Y,tot +0,5 pp, δ_W -2,0%). Seleziona automaticamente 2 · WB 2pt."
@@ -961,6 +962,11 @@ namespace D65Cal {
             chkMapLight = new CheckBox { Content = "Backlight ±1 se disponibile", Margin = new Thickness(0, 4, 12, 0) };
             chkReviewAdio = new CheckBox { Content = "ADIO · chiedi sui compromessi SDR", Margin = new Thickness(0, 4, 0, 0),
                 ToolTip = "Solo AutoCal ADIO SDR. Mostra una scelta per regressioni fotometriche limitate, dopo una seconda misura. Disattivato = guardie originali." };
+            chkJoint = new CheckBox { Content = "ADIO v2 · scelta congiunta", Margin = new Thickness(0, 4, 12, 0),
+                ToolTip = "AutoCal SDR · usa la mappa verificata o la misura durante WB2. Prova fino a tre configurazioni e riconferma la migliore. Seleziona Backlight solo per consentirne la regolazione." };
+            chkJoint.Checked += (s, e) => { chkAdioWb2.IsChecked = true; };
+            chkAdioWb2.Unchecked += (s, e) => { chkJoint.IsChecked = false; };
+            mapRow.Children.Add(chkJoint);
             mapRow.Children.Add(mapButton); mapRow.Children.Add(chkMapExtended); mapRow.Children.Add(chkMapLight); mapRow.Children.Add(chkReviewAdio);
             topStack.Children.Add(StripBox(mapRow));
 
@@ -1231,6 +1237,7 @@ namespace D65Cal {
             if (!canRealAuto) chkAutoRealTv.IsChecked = false;
             if (chkAdioWb2 != null) {
                 chkAdioWb2.IsEnabled = !setup.Hdr;
+                if (chkJoint != null) chkJoint.IsEnabled = !setup.Hdr;
                 if (setup.Hdr) chkAdioWb2.IsChecked = false;
             }
             if (chkMeasurePostBlack != null) {
@@ -2325,8 +2332,22 @@ namespace D65Cal {
                 MeasurePostBlack = !cfg.Hdr && cfg.RelativeSdr && chkMeasurePostBlack != null && chkMeasurePostBlack.IsChecked == true,
                 DryRun = dryRun
             };
+            if (!map && opts.UseAdioWb2 && chkJoint.IsChecked == true) {
+                opts.UseJointWb2 = true;
+                opts.MapPanelLight = chkMapLight.IsChecked == true;
+                opts.MapExtended = chkMapExtended.IsChecked == true;
+                opts.PreviousMap = previousMap;
+                if (realTv && MessageBox.Show(this,
+                    "ADIO v2 verifica la mappa disponibile o la misura da zero. Prova combinazioni di Gain e Offset RGB" +
+                    (opts.MapPanelLight ? " e può modificare anche la retroilluminazione di una tacca" : "") +
+                    ". Oltre alle misure AutoCal, la mappa può richiedere fino a " +
+                    ((opts.MapPanelLight ? 51 : 45) * (opts.MapExtended ? 2 : 1)) + " patch.\n" +
+                    (dryRun ? "Dry-run con ripristino." : "Una calibrazione accettata rimane sul TV.") + " Avviare?",
+                    "ADIO v2 · TV reale", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+            }
             bool review = !dryRun && opts.UseAdioWb2 && chkReviewAdio.IsChecked == true;
             if (map) {
+                previousMap = null;
                 if (cfg.Hdr) { MessageBox.Show(this, "La mappa richiede SDR.", "Mappa display"); return; }
                 opts = new CalibrationOptions { DryRun = true, RunWb2 = true, RunEotf = false, RunCms = false,
                     MapResponse = true, MapExtended = chkMapExtended.IsChecked == true, MapPanelLight = chkMapLight.IsChecked == true };
@@ -2415,7 +2436,7 @@ namespace D65Cal {
                         }
                         engine.Progress = prog => Dispatcher.BeginInvoke(new Action(() => {
                             txtAutoStage.Text = prog.Stage + " · " + prog.Detail;
-                            if (map) {
+                            if (map || prog.Stage == "Mappa SDR") {
                                 txtAutoStats.Text = prog.Stage == "Mappa SDR" ? prog.StageIndex + " / " + prog.StageCount + " patch" : "";
                                 pbAuto.Value = 100.0 * prog.StageIndex / Math.Max(1, prog.StageCount);
                                 return;
@@ -2434,6 +2455,7 @@ namespace D65Cal {
                             if (map) {
                                 finalStatus = "Mappa SDR completata · ripristino verificato";
                                 Dispatcher.Invoke(() => {
+                                    previousMap = engine.LastResponse;
                                     txtAutoStage.Text = finalStatus;
                                     txtAutoStats.Text = engine.PatchReads + " patch · " + engine.LastResponse.Jacobian.Count + " sensibilità";
                                     pbAuto.Value = 100;
@@ -2468,6 +2490,7 @@ namespace D65Cal {
                             throw;
                         } finally {
                             report.Response = engine.LastResponse;
+                            report.Joint = engine.LastJoint;
                             if (engine.PreAnchor != null) {
                                 report.PreRefWhite = engine.PreAnchor.White;
                                 report.PreRefBlack = engine.PreAnchor.Black;

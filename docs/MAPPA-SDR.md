@@ -1,6 +1,6 @@
 # Mappa SDR e revisione delle misure
 
-La mappa misura la risposta locale del display. Il modello predice XYZ a più livelli di grigio e verifica una combinazione di due controlli. Questa prima versione lascia la scelta delle mosse AutoCal al motore ADIO v1.2. Non carica automaticamente profili di altre sessioni.
+La mappa misura la risposta locale del display. Il modello predice XYZ a più livelli di grigio e verifica una combinazione di due controlli. La modalità sperimentale ADIO v2 usa questa mappa per scegliere una configurazione WB2 congiunta. ADIO v1.2 rimane disponibile separatamente.
 
 ## Prima prova
 
@@ -26,7 +26,25 @@ Il report HTML riporta per ogni livello la variazione per tacca di u′, v′ e 
 
 La Jacobiana stima la differenza tra le risposte positiva e negativa divisa per il doppio del passo. Le pendenze XYZ sono in unità fisiche per tacca. ΔY percentuale è relativo alla luminanza iniziale di quello stimolo. La previsione somma i contributi locali in XYZ e poi converte in u′v′. Le colonne mancanti e i passi fuori dal supporto misurato vengono rifiutati. I livelli indipendenti di AutoCal restano esclusi.
 
-Confronta l'effetto con il rumore delle repliche, la deriva al ritorno e l'errore della prova combinata. σ non include la deriva tra patch. Un solo test combinato non caratterizza tutte le interazioni non lineari. Nessuna correzione automatica della retroilluminazione viene dedotta da questa prova.
+Confronta l'effetto con il rumore delle repliche, la deriva al ritorno e l'errore della prova combinata. σ non include la deriva tra patch. Un solo test combinato non caratterizza tutte le interazioni non lineari. La mappa separata termina sempre con un tentativo di ripristino.
+
+## AutoCal con ADIO v2
+
+Nella pagina Calibrazione a stadi seleziona **ADIO v2 · scelta congiunta**. Questa opzione attiva anche ADIO WB2 e il bilanciamento a due punti. Le caselle per i tre livelli aggiuntivi e per la retroilluminazione valgono sia per la mappa separata sia per la scelta congiunta. Per isolare il WB2 durante il collaudo, disattiva EOTF, WB20 e CMS. **Dry-Run** esegue le prove e richiede il ripristino finale. **Avvia Calibrazione a Stadi** può mantenere sul televisore anche la variazione della retroilluminazione se autorizzata e accettata.
+
+Il comando di mappatura separata è facoltativo. Con ADIO v2 il motore acquisisce la risposta nella fase WB2, dopo eventuali regolazioni EOTF. Può riutilizzare l'ultima mappa separata completata e ripristinata nella stessa istanza dell'app se corrispondono identità del backup, contesto, impostazioni di acquisizione, livelli, registri e passi. Una nuova misura di tutti i livelli controlla la deriva prima del riuso. Una variazione di EOTF o delle altre regolazioni rispetto al backup impedisce il riuso. Alla chiusura dell'app la cache viene persa. I file JSON sono diagnostici.
+
+### Scelta e conferma
+
+1. Il motore controlla la deriva al ritorno e l'errore della prova combinata. I limiti sperimentali sono 1,5 m-u′v′ e 1,5% di Y a ogni livello. Se la verifica fallisce o il budget è insufficiente, riparte dal centro con ADIO v1.2.
+2. Enumera le regolazioni entro i passi caratterizzati. Con tutti i sei registri RGB a ±2 e la retroilluminazione a ±1 ci sono 46.875 configurazioni incluso il centro. Le previsioni devono migliorare sia il ΔE00 RMS sia la distanza RMS da D65 in u′v′ e rispettare le guardie fotometriche. Il punteggio è la radice della media di ΔE00² + 0,25 × (1000 Δu′v′)². In previsione si aggiungono una penalità per l'incertezza e una per il numero di controlli modificati.
+3. Prova fisicamente fino a tre candidate. Confronta XYZ misurato e previsto, aggiorna localmente le sensibilità lungo la direzione provata e rivaluta le alternative. Un errore superiore a 2 m-u′v′ o 2% Y ferma la ricerca senza usare quel campione per l'aggiornamento. Il modello aggiornato resta limitato alla ricerca in corso.
+4. Applica la migliore candidata misurata e la rimisura su tutti i livelli. Se la conferma fallisce torna al centro prima del tentativo con ADIO v1.2. Errori di comunicazione, misure invalide e cancellazione attivano il percorso di recupero. Le prove e le letture decisionali già spese vengono detratte dai limiti disponibili al motore successivo.
+5. Il motore completa gli eventuali altri stadi selezionati. Le due serie di verifica indipendenti e il nuovo controllo del bianco rimangono decisivi. I valori scelti localmente possono essere scartati in questa fase.
+
+La scansione ha un costo esplicito di 45–102 patch con tutti i controlli disponibili. Le sue 13 o 15 configurazioni perturbate consumano il budget delle prove WB2. Le letture di mappatura sono separate dalle 36 letture decisionali standard. Una mappa riutilizzata richiede solo il controllo ottico iniziale di 3 o 6 patch, conteggiato nel budget decisionale.
+
+Il report HTML e `adio-joint.json` mostrano sorgente della mappa, configurazioni, previsioni, misure, esiti e ragione di un eventuale ritorno a v1.2. Le variazioni sono relative allo stato all'ingresso del WB2. `Selected` indica la selezione locale. Per conoscere l'esito sulla TV consulta lo stato finale del report e la verifica di ripristino. `Profile.Restored` riguarda soltanto la mappatura separata. In caso di riuso gli identificatori delle letture nel profilo si riferiscono alla sessione originale.
 
 ## AutoCal ADIO SDR
 

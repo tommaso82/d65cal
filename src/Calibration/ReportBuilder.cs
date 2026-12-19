@@ -27,6 +27,7 @@ namespace D65Cal {
         public DomainVerificationResult DomainVerification;
         public AdioTelemetry AdioTelemetry;
         public DisplayResponse Response;
+        public JointRun Joint;
         public List<Wb2Sample> Wb2Samples;
         public DomainVerificationResult CandidateGate;
         public string ReviewDecision;
@@ -131,6 +132,10 @@ namespace D65Cal {
                     Local.VerifiedOverwrite(FileName("signal-audit.json"), new JavaScriptSerializer().Serialize(dto));
                 } catch { }
             }
+            if (Joint != null) {
+                try { Local.VerifiedOverwrite(FileName("adio-joint.json"), new JavaScriptSerializer().Serialize(Joint)); }
+                catch (Exception ex) { Log("Esportazione ADIO v2 fallita · " + ex.Message); }
+            }
             if (Response != null)
                 Local.VerifiedOverwrite(FileName("display-response.json"), new JavaScriptSerializer().Serialize(Response));
             if (CandidateGate != null) {
@@ -213,6 +218,23 @@ namespace D65Cal {
                     foreach (var v in m.Validation)
                         b.AppendFormat(inv, "<tr><td>{0}%</td><td>{1:F3}</td><td>{2:F3}</td></tr>", v.Level, v.ErrorUvMilli, v.ErrorYPct);
                     b.Append("</table>");
+                }
+                b.Append("</div>");
+            }
+
+            if (Joint != null) {
+                var j = Joint;
+                b.Append("<div class='card'><h2>ADIO v2 · selezione WB2</h2><p>" + Html(j.Reason) + "</p>");
+                b.AppendFormat(inv, "<p>{0} · {1} configurazioni di mappatura · {2} combinazioni esaminate, incluse le rivalutazioni.</p>",
+                    j.Reused ? "Mappa precedente riconfermata" : "Mappa della sessione", j.MappingTrials, j.Evaluated);
+                if (j.Controls != null) b.Append("<p>Ordine delle variazioni in tacche · " + Html(string.Join(", ", j.Controls)) + "</p>");
+                if (j.Trials.Count > 0) {
+                    b.AppendFormat(inv, "<p>Stato iniziale · ΔE00 RMS {0:F2} · errore cromatico {1:F2} m-u′v′ · punteggio {2:F2}. Punteggi più bassi indicano errori minori.</p>", j.InitialDe, j.InitialUv, j.InitialScore);
+                    b.Append("<table><tr><th>Prova</th><th>Tacche</th><th>Previsto</th><th>Misurato</th><th>ΔE00 RMS</th><th>W100 nit</th><th>Esito locale</th></tr>");
+                    foreach (var t in j.Trials.Where(x => x.Measurement != null))
+                        b.AppendFormat(inv, "<tr><td>{0}</td><td>{1}</td><td>{2:F3}</td><td>{3:F3}</td><td>{4:F2}</td><td>{5:F2}</td><td>{6}</td></tr>",
+                            Html(t.Measurement.Name), string.Join(", ", t.Delta), t.PredictedScore, t.MeasuredScore, t.MeasuredDe, t.White, Html(t.Outcome));
+                    b.Append("</table><p>La verifica indipendente decide se mantenere la calibrazione.</p>");
                 }
                 b.Append("</div>");
             }

@@ -4689,6 +4689,7 @@ namespace D65Cal {
                 AdioDiagnosticTests();
                 AdioMathUnitTests();
                 DisplayResponseTests();
+                JointWb2Tests();
                 BenchHardeningQ90tLiveTests();
                 AdioBenchmark.RunAll(Assert);
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");

@@ -3271,7 +3271,8 @@ namespace D65Cal {
             backupIsComplete = true;
             verifiedPreCalBackup = verifiedRec;
             panelLightTouched = panelLightBound = false;
-            allowPanelLight = opts != null && opts.MapResponse && opts.MapPanelLight && opts.DryRun;
+            allowPanelLight = opts != null && opts.MapPanelLight &&
+                ((opts.MapResponse && opts.DryRun) || (opts.UseJointWb2 && opts.RunWb2 && opts.UseAdioWb2));
             ApplySnapshotIntoMemory(fullSnap, true);
 
             if (log != null) {

@@ -15,7 +15,8 @@ namespace D65Cal {
         public bool RunCms;
         public bool DryRun;
         public bool UseAdioWb2;
-        public bool MapResponse, MapExtended, MapPanelLight;
+        public bool MapResponse, MapExtended, MapPanelLight, UseJointWb2;
+        internal DisplayResponse PreviousMap;
         public double Wb2HighIreSdr;
         public double Wb2LowIreSdr;
         public bool MeasurePostBlack;
@@ -72,7 +73,7 @@ namespace D65Cal {
 
     public enum BlackFailureAction { Abort, Retry, UseReference }
 
-    public class Engine {
+    public partial class Engine {
         public Setup C;
         public IMeter Meter;
         public Action<Patch> Display;
@@ -927,26 +928,36 @@ namespace D65Cal {
             using (session == null ? null : session.Operation()) AutoCore(tv, file, opts);
         }
 
-        void MapDisplay(IControls tv, Transaction tx, CalibrationOptions opts, string context) {
-            var map = LastResponse = new DisplayResponse {
+        DisplayResponse NewResponse(IControls tv, Transaction tx, string context) {
+            return new DisplayResponse {
                 Hardware = tv.IsRealHardware, Context = context,
                 BackupHash = tv is IVerifiedControlSession ? ((IVerifiedControlSession)tv).BackupIdentity : Backup.Fingerprint(context, tx.Original),
                 ConditionsHash = Local.Hash(System.Text.Encoding.UTF8.GetBytes(C.AcquisitionKey()))
             };
+        }
+
+        static int[] ResponseLevels(CalibrationOptions opts) {
+            return opts.MapExtended ? new[] {20, 30, 50, 80, 90, 100} : new[] {30, 80, 100};
+        }
+
+        static ResponseAxis[] BindAxes(IControls tv, Transaction tx, CalibrationOptions opts, int[] state, DisplayResponse map) {
+            var axes = new List<ResponseAxis>();
+            for (int i = 0; i < 6; i++) {
+                int j = i;
+                axes.Add(new ResponseAxis(VirtualTv.Label(j), state[j], tv.MinBound(j), tv.MaxBound(j),
+                    2, value => { tx.Set(j, value); state[j] = value; }));
+            }
+            if (opts.MapPanelLight) {
+                var provider = tv as IPanelLightProbe;
+                var light = provider == null ? null : provider.BindPanelLight();
+                if (light != null) axes.Add(light);
+                else map.Skipped.Add("Backlight");
+            }
+            return axes.ToArray();
+        }
+
+        void AcquireResponse(DisplayResponse map, Transaction tx, ResponseAxis[] axes, int[] levels) {
             try {
-                var axes = new List<ResponseAxis>();
-                for (int i = 0; i < 6; i++) {
-                    int j = i;
-                    axes.Add(new ResponseAxis(VirtualTv.Label(j), tx.Original[j], tv.MinBound(j), tv.MaxBound(j),
-                        2, value => tx.Set(j, value)));
-                }
-                if (opts.MapPanelLight) {
-                    var provider = tv as IPanelLightProbe;
-                    var light = provider == null ? null : provider.BindPanelLight();
-                    if (light != null) axes.Add(light);
-                    else map.Skipped.Add("Backlight");
-                }
-                int[] levels = opts.MapExtended ? new[] {20, 30, 50, 80, 90, 100} : new[] {30, 80, 100};
                 map.Acquire(axes, levels, new[] { VirtualTv.Label(2), VirtualTv.Label(5) },
                     (name, level) => {
                         if (level == levels[0]) {
@@ -967,6 +978,14 @@ namespace D65Cal {
                 map.Complete = false;
                 if (Log != null) Log("Mappa interrotta · " + ex.Message);
                 throw;
+            }
+        }
+
+        void MapDisplay(IControls tv, Transaction tx, CalibrationOptions opts, string context) {
+            var map = LastResponse = NewResponse(tv, tx, context);
+            try {
+                var axes = BindAxes(tv, tx, opts, (int[])tx.Original.Clone(), map);
+                AcquireResponse(map, tx, axes, ResponseLevels(opts));
             } finally {
                 try {
                     if (OnEnterTvIoStandby != null) OnEnterTvIoStandby();
@@ -997,6 +1016,10 @@ namespace D65Cal {
             LastDomainVerification = null;
             LastAdioTelemetry = null;
             LastResponse = null;
+            LastJoint = null;
+            if (opts.UseJointWb2 && (opts.MapResponse || C.Hdr || !opts.RunWb2 || !opts.UseAdioWb2 ||
+                opts.Wb2HighIreSdr != 80 || opts.Wb2LowIreSdr != 30))
+                throw new InvalidOperationException("ADIO v2 richiede WB2 SDR 30/80.");
             Wb2Samples.Clear();
             CandidateGate = null;
             ReviewDecision = null;
@@ -1105,11 +1128,16 @@ namespace D65Cal {
                             MaxPatchReads = guards.MaxPatchReads,
                             MaxRefinementMoves = guards.MaxRefinementMoves
                         };
-                        EmitProgress("Fase · WB 2 Punti (ADIO v1.2)", "Ottimizzazione inversa discreta SDR", currentStage, totalStages, 0, "m-u'v'");
-                        var eval = new EngineAdioEvaluator(this, tx, state, currentStage, totalStages);
-                        var solver = new AdioWb2Optimizer(eval, scopedGuards);
-                        var adioRes = solver.Run(initWb2, hiIre, loIre, PreAnchor != null ? PreAnchor.White : C.EffectiveWhite, Stop);
-                        LastAdioTelemetry = adioRes.Telemetry;
+                        bool jointOk = opts.UseJointWb2 && RunJoint(tv, tx, opts, state, expectedContext,
+                            scopedGuards, currentStage, totalStages);
+                        if (!jointOk) {
+                            scopedGuards.MaxPhysicalMoves = Math.Min(scopedGuards.MaxPhysicalMoves, lim - Trials);
+                            EmitProgress("Fase · WB 2 Punti (ADIO v1.2)", "Ottimizzazione inversa discreta SDR", currentStage, totalStages, 0, "m-u'v'");
+                            var eval = new EngineAdioEvaluator(this, tx, state, currentStage, totalStages);
+                            var solver = new AdioWb2Optimizer(eval, scopedGuards);
+                            var adioRes = solver.Run(initWb2, hiIre, loIre, PreAnchor != null ? PreAnchor.White : C.EffectiveWhite, Stop);
+                            LastAdioTelemetry = adioRes.Telemetry;
+                        }
                     } else {
                         var highPatch = new List<Patch> { C.Hdr ? Patterns.Gray(C, 100) : Patterns.Gray(C, hiIre) };
                         var lowPatch = new List<Patch> { C.Hdr ? Patterns.Gray(C, 10) : Patterns.Gray(C, loIre) };
@@ -1266,8 +1294,9 @@ namespace D65Cal {
                 bool confirmOk = true;
                 if (keep) {
                     if (useDomainGate) {
-                        if (review) {
+                        if (review || opts.UseJointWb2) {
                             VerifySignalBetweenStages("Conferma ADIO SDR");
+                            tx.VerifyCurrent();
                             PostAnchor = MeasurePostAnchor(PreAnchor, opts.MeasurePostBlack);
                         }
                         var finalGate = Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, finalIndep, gateCriteria);
@@ -1305,6 +1334,12 @@ namespace D65Cal {
                     keep = false;
                     if (Log != null) Log("Conferma finale insufficiente · ripristino eseguito");
                     finalScore = Score(independent, "Ripristino");
+                }
+                if (keep && opts.UseJointWb2) {
+                    Stop.ThrowIfCancellationRequested();
+                    VerifySignalBetweenStages("Fine ADIO v2");
+                    AssertLutClean("Fine ADIO v2");
+                    tx.VerifyCurrent();
                 }
                 After = finalScore;
                 Accepted = keep;
