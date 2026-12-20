@@ -21,6 +21,15 @@ namespace D65Cal {
         public bool DryRun;
         public bool UseAdioWb2;
         public bool MapResponse, MapExtended, MapPanelLight, UseJointWb2;
+        // Null preserves the existing joint engine. Zero requests both maps without RB.
+        public int? RbIterations;
+        internal void ValidateExperimental(Setup cfg) {
+            if (!RbIterations.HasValue) return;
+            if (RbIterations < 0 || RbIterations > 4 || !UseJointWb2 || !MapExtended || !cfg.RelativeSdr ||
+                cfg.Hdr || Nits != null || MapPanelLight || RunEotf || RunWb20 || RunCms || LightOnly || JointCmsOnly || ProbeCurve)
+                throw new InvalidOperationException("ADIO 2.2 richiede solo WB2 SDR Relative Y, luce fissa, mappa estesa e 0–4 iterazioni RB.");
+            if (cfg.Limit < 30) throw new InvalidOperationException("ADIO 2.2 richiede almeno 30 prove per due mappe WB2.");
+        }
         internal DisplayResponse PreviousMap;
         public NitGoal Nits;
         public AdioIterations Iterations;
@@ -1108,6 +1117,7 @@ namespace D65Cal {
                     opts.Nits.Passes = opts.Iterations.WbPasses;
                 }
             }
+            opts.ValidateExperimental(C);
             if ((opts.JointSession && (C.Hdr || opts.MapResponse)) ||
                 (opts.LightOnly && (opts.RunWb2 || opts.RunCms || opts.RunEotf || opts.RunWb20 || opts.Nits == null)) ||
                 (opts.JointCmsOnly && (opts.RunWb2 || !opts.RunCms || opts.UseJointWb2)) ||

@@ -44,6 +44,8 @@ namespace D65Cal {
         static int DecisionLimit(CalibrationOptions opts) {
             if (opts.AdioGuards != null) return opts.AdioGuards.MaxPatchReads;
             if (!opts.UseJointWb2) return 36;
+            if (opts.RbIterations.HasValue)
+                return (opts.Iterations.Candidates + 1 + 2 * (opts.RbIterations.Value + 1)) * ResponseLevels(opts).Length;
             // Each map can require an optical check, the candidates and a confirmation.
             return Math.Max(36, (opts.Iterations.Candidates + 2) * ResponseLevels(opts).Length * opts.Iterations.WbPasses + 9);
         }
@@ -52,6 +54,10 @@ namespace D65Cal {
             int limit, int stage, int stages) {
             var history = new List<JointRun>();
             if (opts.AdioGuards != null) limit = Trials + Math.Min(limit - Trials, opts.AdioGuards.MaxPhysicalMoves);
+            if (opts.RbIterations.HasValue) {
+                RunWb22(tv, tx, opts, state, context, limit, stage, stages, history);
+                return;
+            }
             for (int pass = 1; pass <= opts.Iterations.WbPasses; pass++) {
                 if (pass > 1 && (LastJoint.Selected || !LastJoint.Unreliable) && limit - Trials < 15) break;
                 bool selected = RunJoint(tv, tx, opts, state, context, limit, stage, stages, history);
@@ -83,13 +89,15 @@ namespace D65Cal {
         }
 
         bool RunJoint(IControls tv, Transaction tx, CalibrationOptions opts, int[] state, string context,
-            int limit, int stage, int stages, List<JointRun> history) {
+            int limit, int stage, int stages, List<JointRun> history, Wb22Step step = null) {
+            bool rb = step != null && step.RbIndex > 0;
+            string label = step == null ? "ADIO v2.1" : "ADIO 2.2 · " + step.Phase;
             var guards = (opts.AdioGuards ?? AdioGuards.PreRegisteredSdrV1()).Copy();
             guards.MaxPhysicalMoves = limit - Trials;
             guards.MaxPatchReads = DecisionLimit(opts) - history.Sum(h => h.DecisionReads);
             var previous = history.LastOrDefault();
             var run = LastJoint = new JointRun { Profile = NewResponse(tv, tx, context), Limits = opts.Iterations,
-                Refinement = previous != null && previous.Unreliable && !previous.Selected };
+                Experimental = step, Refinement = step == null && previous != null && previous.Unreliable && !previous.Selected };
             if (history.Count > 0 && opts.Nits == null) {
                 previous.Earlier = null;
                 run.Earlier = history.ToList();
@@ -116,7 +124,7 @@ namespace D65Cal {
                 tx.VerifyCurrent();
                 if (!state.Take(6).SequenceEqual(axes.Take(6).Select(a => a.Center)))
                     throw new IOException("Ritorno WB2 incompleto.");
-                if (Log != null) Log("ADIO v2.1 · " + reason);
+                if (Log != null) Log(label + " · " + reason);
                 return false;
             };
             if (guards.MaxPatchReads < 2 * levels.Length || guards.MaxPhysicalMoves < 2)
@@ -136,7 +144,7 @@ namespace D65Cal {
                 for (int i = 0; i < levels.Length; i++) {
                     int level = levels[i];
                     CurrentPatchIndex = i + 1;
-                    EmitProgress("ADIO v2.1", name + " · " + level + "%", stage, stages, i + 1, "patch");
+                    EmitProgress(label, name + " · " + level + "%", stage, stages, i + 1, "patch");
                     var r = SampleCore(Patterns.Gray(C, level), name, true, false, true, false);
                     scan.Points.Add(ResponsePoint.From(level, r));
                     run.DecisionReads++;
@@ -144,8 +152,16 @@ namespace D65Cal {
                 tx.VerifyCurrent();
                 return scan;
             };
+            if (rb) {
+                tx.VerifyCurrent();
+                run.Profile = history[0].Profile;
+                run.Baseline = previous.Selected ? previous.Trials.Last().Measurement : previous.Baseline;
+                if (axes.Any(a => a.Center != run.Baseline.State[a.Id]))
+                    throw new IOException("Centro RB diverso dalla misura confermata.");
+                run.Reused = true;
+            }
             // A preceding EOTF change invalidates the response even if the backup still matches.
-            if (previous == null && !opts.JointColor && opts.Nits == null && guards.MaxPatchReads >= 3 * levels.Length && state.SequenceEqual(tx.Original) && MatchesProfile(opts.PreviousMap, run.Profile, axes, levels)) {
+            if (step == null && previous == null && !opts.JointColor && opts.Nits == null && guards.MaxPatchReads >= 3 * levels.Length && state.SequenceEqual(tx.Original) && MatchesProfile(opts.PreviousMap, run.Profile, axes, levels)) {
                 var probe = read("Controllo mappa");
                 run.ProfileCheck = probe;
                 if (JointWb2.Consistent(opts.PreviousMap.Scans.Last(), probe, levels)) {
@@ -164,17 +180,27 @@ namespace D65Cal {
                 run.MappingTrials = count;
                 run.Baseline = run.Profile.Scans.Last();
             }
-            if (!(run.Profile.MaxReturnUvMilli <= 1.5 && run.Profile.MaxReturnYPct <= 1.5))
+            if (step != null) {
+                if (!step.Usable(run.Profile, levels)) return stop("Mappa non affidabile", true);
+                if (step.Warning != null && Log != null) Log(label + " · " + step.Warning);
+            } else if (!(run.Profile.MaxReturnUvMilli <= 1.5 && run.Profile.MaxReturnYPct <= 1.5))
                 return stop("Deriva al ritorno · mappa esclusa", true);
-            run.Unreliable = !JointWb2.Reliable(run.Profile, levels);
+            else run.Unreliable = !JointWb2.Reliable(run.Profile, levels);
             int cap = Math.Min(opts.Iterations.Candidates, guards.MaxPhysicalMoves - run.MappingTrials - 1);
             cap = Math.Min(cap, (guards.MaxPatchReads - run.DecisionReads) / levels.Length - 1);
             if (cap < 1) return stop(AdaptiveSearch.Budget, false);
+            if (step != null && step.Restricted) cap = 1;
             var priorBest = opts.Nits == null ? history.LastOrDefault(h => h.Selected) : null;
             var optimizer = new JointWb2(C, guards, PreAnchor.White, axes, levels, run, Stop,
                 priorBest == null ? null : priorBest.Trials.Last().Measurement,
-                priorBest == null ? null : history.First(h => h.Selected).Baseline);
-            if (axes.Length == 6 && !opts.MapPanelLight) {
+                priorBest == null || step != null ? null : history.First(h => h.Selected).Baseline,
+                rb ? history[0].FittedSlopes : null);
+            if (rb) {
+                // Do not walk back to a previously measured centre on the same fit.
+                foreach (var earlier in history.Take(history.Count - 1))
+                    optimizer.Exclude(axes.Select(a => earlier.Baseline.State[a.Id]).ToArray());
+            }
+            if (step == null && axes.Length == 6 && !opts.MapPanelLight) {
                 foreach (var earlier in history.Take(history.Count - 1)) {
                     if (earlier.Profile.MaxReturnYPct > 1.5 || earlier.Profile.MaxReturnUvMilli > 1.5 ||
                         earlier.Controls.Length != 6 || (LastNitRun != null && LastNitRun.Moves != earlier.LightMoves)) continue;
@@ -186,12 +212,18 @@ namespace D65Cal {
             bool selected = optimizer.Search(cap, name => {
                 if (name.StartsWith("Prova", StringComparison.Ordinal)) Trials++;
                 var scan = read(name);
-                if (Log != null) Log("ADIO v2.1 · " + name + " · " +
+                if (Log != null) Log(label + " · " + name + " · " +
                     string.Join(", ", scan.State.Select(kv => kv.Key + "=" + kv.Value)));
                 return scan;
             });
+            if (step != null && Log != null) {
+                foreach (var trial in run.Trials) {
+                    if (trial.PredictionFailed) Log(label + " · previsione fuori tolleranza · " + trial.Source);
+                    if (trial.GuardDetail != null) Log(label + " · " + trial.GuardDetail);
+                }
+            }
             if (!selected) return stop(run.Reason, run.Unreliable);
-            if (Log != null) Log("ADIO v2.1 · " + run.Reason);
+            if (Log != null) Log(label + " · " + run.Reason);
             return true;
         }
     }

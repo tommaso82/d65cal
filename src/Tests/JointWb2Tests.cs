@@ -13,6 +13,7 @@ namespace D65Cal {
         }
 
         static void JointWb2Tests() {
+            CheckExperimentalWb();
             foreach (bool extended in new[] {false,true}) {
                 foreach (bool eotf in new[] {false,true}) {
                     var c = new Setup { Delay = 0, Meter = "SIM", Strategy = AcquisitionStrategy.StrictLab };

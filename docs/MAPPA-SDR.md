@@ -12,6 +12,7 @@ Per testare il WB2 lascia **WB2 e luce**, **Mantieni il bianco misurato** e **Ri
 |---|---|
 | WB2 e luce | Bilanciamento a due punti e gestione della luce secondo la scelta in Luminanza |
 | Solo WB2 | Gain e Offset con luce fissa |
+| ADIO 2.2 · WB2 sperimentale | Due mappe RGB con 0–4 passate intermedie a verde fisso, solo SDR Relative Y |
 | Solo CMS | Verifica del neutro e regolazione dei sei colori, con luce e WB fissi |
 | Solo luminosità | Obiettivo manuale o intervallo in SDR Relative Y. Mantiene fissi WB e CMS |
 | Mappa gamma e ombre | Misura temporanea dei due controlli con ripristino obbligatorio |
@@ -32,6 +33,18 @@ In **Al termine** scegli una delle quattro politiche.
 - **Mantieni se conforme** conserva soltanto una soluzione accettata e riconfermata.
 - **Chiedi sui compromessi** richiede una decisione nei soli casi di avviso ammessi con ADIO SDR Relative Y. Mantiene automaticamente i risultati conformi.
 - **Chiedi sempre** richiede una decisione anche sui risultati conformi. Se è già stato confermato un compromesso non ripete la domanda. Un risultato respinto dalle verifiche obbligatorie viene ripristinato direttamente.
+
+## Prova di ADIO 2.2 sul WB2
+
+In **AutoCal** scegli **ADIO 2.2 · WB2 sperimentale**. Per la prima prova lascia **Iterazioni RB intermedie** su **2** e scegli **Ripristina sempre (Dry-Run)**. Per isolare il contributo di RB confronta una prova a 2 con una a 0 partendo dalle stesse regolazioni. Il numero scelto è un massimo. Il profilo lascia fissi retroilluminazione, gamma, ombre, WB20 e CMS.
+
+1. ADIO acquisisce una nuova mappa RGB a 20, 30, 50, 80, 90 e 100%. Prova Gain e Offset fino a ±2 tacche nei limiti del display. Usa la ricerca congiunta della 2.1 con un massimo di 8 candidati e conferma il miglioramento.
+2. Ogni passata RB riparte dall’ultimo centro misurato e usa le sensibilità della prima ricerca. Gain G e Offset G restano fermi. I quattro comandi R e B possono variare di una tacca in entrambe le direzioni. Uno solo può arrivare a due. ADIO simula fino a 296 mosse e misura la migliore previsione utile. Per avanzare serve una seconda lettura che confermi il vantaggio oltre il rumore. Se manca il vantaggio, ripristina il centro e chiude le passate RB.
+3. Anche con 0 passate RB, ADIO acquisisce una seconda mappa completa fino a ±2. Ora il verde torna disponibile. La rifinitura ammette al massimo una tacca per controllo, fino a 728 combinazioni simulate. Un tentativo respinto lascia attiva la configurazione precedente per la verifica indipendente.
+
+Il limite di ricerca è 120 minuti. Servono almeno 30 prove disponibili. La ricerca locale confronta le curve rispetto al bianco al 100% di ciascuna configurazione. La verifica indipendente conserva i riferimenti e i criteri di sicurezza ordinari. Durante RB e rifinitura gli scostamenti fotometrici locali vengono segnalati. Una mappa può essere usata con un solo livello fuori tolleranza Y tra 1,5% e 3%, se le verifiche cromatiche sono valide. Una previsione RB imprecisa resta segnalata e non aggiorna le sensibilità. Il passaggio successivo richiede comunque un miglioramento misurato e riconfermato.
+
+Nel rapporto HTML controlla le configurazioni e gli esiti delle singole fasi. In `adio-2.2.json` trovi la fase finale, le precedenti in `Earlier`, le previsioni, le letture XYZ, i tempi e fino a tre alternative classificate per ogni fase RB e RGB finale. Un miglioramento locale può essere respinto dalla verifica indipendente. In Dry-Run verifica sempre il ripristino del backup.
 
 ## Quanto insistere con ADIO v2.1
 

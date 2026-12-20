@@ -9,6 +9,7 @@ namespace D65Cal {
         public int[] Delta;
         public string Source;
         public bool Empirical, PredictionFailed;
+        public double PredictedDe, PredictedUv, RankedCost;
         public double PredictedScore, MeasuredScore, MeasuredDe, MeasuredUv, White, MaxErrorUv, MaxErrorYPct;
         public string Outcome, GuardDetail;
         public ResponseScan Measurement;
@@ -16,6 +17,8 @@ namespace D65Cal {
     }
 
     public sealed class JointRun {
+        public Wb22Step Experimental;
+        internal V[][] FittedSlopes;
         public string[] Controls;
         public DisplayResponse Profile;
         public bool Reused, Selected, Unreliable, Fallback, AtTarget, Refinement;
@@ -52,6 +55,7 @@ namespace D65Cal {
         readonly Score initial;
         readonly ResponseScan guardOrigin;
         readonly double startingLoss;
+        readonly bool restricted;
         struct Score {
             public double Loss, De, Uv;
             public bool Allowed;
@@ -75,7 +79,9 @@ namespace D65Cal {
         }
 
         public JointWb2(Setup cfg, AdioGuards limits, double w0, ResponseAxis[] controls, int[] grid,
-            JointRun trace, CancellationToken token, ResponseScan previousBest = null, ResponseScan firstCenter = null) {
+            JointRun trace, CancellationToken token, ResponseScan previousBest = null, ResponseScan firstCenter = null,
+            V[][] fitted = null) {
+            restricted = trace.Experimental != null && trace.Experimental.Restricted;
             guardOrigin = firstCenter;
             setup = cfg; guards = limits; white = w0; axes = controls; levels = grid; run = trace; stop = token;
             whiteIndex = Array.IndexOf(levels, 100);
@@ -91,12 +97,18 @@ namespace D65Cal {
                 combinations = checked(combinations * (2 * axes[j].Radius + 1));
                 for (int i = 0; i < levels.Length; i++) {
                     var c = run.Profile.Jacobian.Single(x => x.Control == axes[j].Id && x.Level == levels[i]);
-                    if (c.Step != axes[j].Radius) throw new InvalidOperationException("Passo diverso dalla mappa.");
-                    if (c.Curved) support[j] = 1;
-                    slopes[i][j] = c.Unresolved ? new V() : new V(c.DX, c.DY, c.DZ);
+                    if (fitted != null) {
+                        support[j] = Math.Min(support[j], c.Step);
+                        slopes[i][j] = fitted[i][j];
+                    } else {
+                        if (c.Step != axes[j].Radius) throw new InvalidOperationException("Passo diverso dalla mappa.");
+                        if (c.Curved) support[j] = 1;
+                        slopes[i][j] = c.Unresolved ? new V() : new V(c.DX, c.DY, c.DZ);
+                    }
                     noise[i,j] = c.SigmaUvMilli * c.SigmaUvMilli;
                 }
             }
+            if (run.Experimental != null && !restricted) run.FittedSlopes = slopes;
             margin = Math.Max(0.05, 0.5 * Math.Sqrt(run.Baseline.Points.Average(p => p.SigmaUvMilli * p.SigmaUvMilli)));
             initial = Evaluate(origin);
             // Recentring must improve the previous measured checkpoint as well as today's local centre.
@@ -105,14 +117,13 @@ namespace D65Cal {
             run.InitialScore = initial.Loss; run.InitialDe = initial.De; run.InitialUv = initial.Uv;
         }
 
-        // All metrics use the frozen pre-calibration reference. Neither the independent series
-        // nor any post-calibration anchor enters this objective.
+        // No independent verification samples enter the local objective.
         Score Evaluate(V[] values, ResponseScan scan = null) {
             var s = new Score { Allowed = true };
             double de2 = 0, uv2 = 0;
-            // In target mode only, compare curve shape at a common W100 while the outer
-            // loop controls absolute light. Prediction residuals always use raw XYZ.
-            bool relative = setup.ActiveGoal != null;
+            // Compare shape at a common W100 for the nit loop and experimental WB2.
+            // Raw XYZ still drives prediction residuals and independent verification.
+            bool relative = setup.ActiveGoal != null || run.Experimental != null;
             double w = relative ? values[whiteIndex].Y : white;
             double start = relative ? origin[whiteIndex].Y : white;
             double guardWhite = relative && guardOrigin != null ? guardOrigin.At(100).Y : start;
@@ -139,8 +150,8 @@ namespace D65Cal {
                     pass = guards.EvaluateLocalPhotometry(err, drift, pre, limit, high, true, pad).StrictAcceptable;
                 } else pass = Math.Abs(err) <= Math.Abs(pre) + 1.25;
                 if (!pass) {
-                    s.Allowed = false;
-                    if (scan != null) s.Detail = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    if (!restricted) s.Allowed = false;
+                    if (scan != null) s.Detail = (s.Detail == null || !restricted ? "" : s.Detail + " · ") + string.Format(System.Globalization.CultureInfo.InvariantCulture,
                         "{0}% · errore Y {1:+0.00;-0.00;0}% → {2:+0.00;-0.00;0}% · deriva {3:+0.00;-0.00;0}%", levels[i], pre, err, drift);
                 }
                 double de = setup.Delta(v, targets[i]);
@@ -171,7 +182,7 @@ namespace D65Cal {
                     if (Math.Abs(delta[j]) > support[j]) { changed = -1; break; }
                     if (delta[j] != 0) changed++;
                 }
-                if (changed <= 0) continue;
+                if (changed <= 0 || (restricted && !run.Experimental.Allows(delta))) continue;
                 run.Evaluated++;
                 double variance = 0;
                 for (int i = 0; i < levels.Length; i++) {
@@ -185,6 +196,16 @@ namespace D65Cal {
                 var score = Evaluate(pred);
                 if (!score.Allowed || !(score.De < initial.De && score.Uv < initial.Uv)) continue;
                 double cost = score.Loss + 0.20 * Math.Sqrt(variance / levels.Length) + 0.01 * changed;
+                if (restricted && cost < best - margin) {
+                    var top = run.Experimental.Shortlist;
+                    int pos = top.FindIndex(t => t.RankedCost > cost);
+                    if (pos < 0) pos = top.Count;
+                    if (pos < 3) {
+                        top.Insert(pos, new JointTrial { Source = "Modello", Delta = (int[])delta.Clone(),
+                            PredictedDe = score.De, PredictedUv = score.Uv, PredictedScore = score.Loss, RankedCost = cost });
+                        if (top.Count > 3) top.RemoveAt(3);
+                    }
+                }
                 if (!(cost < rank)) continue;
                 foreach (var link in run.Profile.Links) {
                     if (link.Slopes.Count != axes.Length) continue;
@@ -196,7 +217,8 @@ namespace D65Cal {
                 }
                 if (!(cost < rank)) continue;
                 bestCode = code; rank = cost;
-                result = new JointTrial { Source = "Modello", Delta = (int[])delta.Clone(), PredictedScore = score.Loss };
+                result = new JointTrial { Source = "Modello", Delta = (int[])delta.Clone(), PredictedScore = score.Loss,
+                    RankedCost = cost, PredictedDe = score.De, PredictedUv = score.Uv };
                 for (int i = 0; i < levels.Length; i++)
                     result.Predictions.Add(new PredictionCheck { Level = levels[i], X = pred[i].X, Y = pred[i].Y, Z = pred[i].Z });
             }
@@ -300,18 +322,20 @@ namespace D65Cal {
             int misses = 0;
             run.CandidateLimit = limit;
             run.StopReason = limit < run.Limits.Candidates ? AdaptiveSearch.Budget : AdaptiveSearch.Candidates;
+            if (restricted) run.StopReason = "Migliore previsione della fase";
             if (AtTarget(run.Baseline)) {
                 run.AtTarget = true;
                 run.Reason = run.StopReason = AdaptiveSearch.Target;
                 return false;
             }
-            JointTrial best = BestProbe();
+            JointTrial best = restricted ? null : BestProbe();
             int[] hi = support, lo = hi.Select(v => -v).ToArray();
             for (int n = 1; n <= limit; n++) {
                 if (best != null && AtTarget(best.Measurement)) { run.StopReason = AdaptiveSearch.Target; break; }
                 double threshold = best == null ? startingLoss : best.MeasuredScore;
                 var trial = run.Unreliable ? null : Next(threshold);
                 if (trial == null) {
+                    if (restricted) { run.StopReason = AdaptiveSearch.Exhausted; break; }
                     // Confirm a trusted edge solution before moving the box.
                     if (best != null && !run.Unreliable && best.Delta.Where((v,k) => hi[k] > 0 && Math.Abs(v) == hi[k]).Any()) {
                         run.StopReason = "Bordo della mappa"; break;
@@ -325,10 +349,13 @@ namespace D65Cal {
                 run.Trials.Add(trial);
                 Apply(trial.Delta);
                 trial.Measurement = read((trial.Empirical ? "Prova empirica " : "Prova congiunta ") + n);
-                if (Observe(trial, threshold, true)) {
+                if (Observe(trial, threshold, !restricted)) {
                     best = trial;
                     misses = 0;
                     if (AtTarget(trial.Measurement)) { run.StopReason = AdaptiveSearch.Target; break; }
+                } else if (restricted) {
+                    run.StopReason = trial.Outcome;
+                    break;
                 } else if (trial.PredictionFailed) {
                     misses = 0;
                     run.StopReason = AdaptiveSearch.Model;
@@ -340,6 +367,7 @@ namespace D65Cal {
             if (best != null) {
                 Apply(best.Delta);
                 var confirm = new JointTrial { Source = "Conferma", Delta = best.Delta, PredictedScore = best.MeasuredScore,
+                    PredictedDe = best.MeasuredDe, PredictedUv = best.MeasuredUv,
                     Predictions = best.Measurement.Points.Select(p => new PredictionCheck { Level = p.Level,
                         X = p.X, Y = p.Y, Z = p.Z }).ToList() };
                 run.Trials.Add(confirm);

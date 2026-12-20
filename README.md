@@ -15,6 +15,10 @@ Read the [consolidation audit and Q90T test procedure](docs/AUDIT-2026-12-18.md)
 - The HDR software deadline runs independently of the main UI. Neither the compositor nor the physical display has been timed. Supervise real tests.
 - Recovery attempts use a separate cancellation budget. Keep the journal and check the reported verification level before making further changes.
 
+### ADIO 2.2 · experimental WB2 profile
+
+Select **ADIO 2.2 · WB2 sperimentale** in AutoCal for SDR Relative Y. The profile keeps panel light fixed and runs two fresh six-level RGB maps. Between them it allows 0–4 measured red/blue passes (default 2) with both green controls held fixed. The final RGB search allows one step per control. Try **Ripristina sempre (Dry-Run)** first and check the independent verification and restore results. See [the WB2 test procedure](docs/MAPPA-SDR.md#prova-di-adio-22-sul-wb2) and `adio-2.2.json`. Hardware validation is pending.
+
 ### ADIO v2.1 · joint SDR selection (experimental)
 
 Open **AutoCal** to review the plan. **Meter** selects the simulator or the real instrument. Hardware runs require a paired, unlocked TV and explicit confirmation of the live input, picture mode and planned writes. Dry-run is the default and temporarily changes settings before restoring the backup. Only the Samsung adapter currently supports real hardware.

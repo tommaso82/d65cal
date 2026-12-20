@@ -150,8 +150,11 @@ namespace D65Cal {
                 catch (Exception ex) { Log("Esportazione ciclo in nit fallita · " + ex.Message); }
             }
             if (Joint != null) {
-                try { Local.VerifiedOverwrite(FileName("adio-joint.json"), new JavaScriptSerializer().Serialize(Joint)); }
-                catch (Exception ex) { Log("Esportazione ADIO v2.1 fallita · " + ex.Message); }
+                try {
+                    var json = new JavaScriptSerializer { MaxJsonLength = 8388608 }.Serialize(Joint);
+                    Local.VerifiedOverwrite(FileName(Joint.Experimental == null ? "adio-joint.json" : "adio-2.2.json"), json);
+                }
+                catch (Exception ex) { Log("Esportazione ADIO WB2 fallita · " + ex.Message); }
             }
             if (Response != null)
                 Local.VerifiedOverwrite(FileName("display-response.json"), new JavaScriptSerializer().Serialize(Response));
@@ -280,14 +283,29 @@ namespace D65Cal {
             if (Joint != null) {
                 var j = Joint;
                 var history = NitRun != null ? NitRun.Maps : (j.Earlier ?? new List<JointRun>()).Concat(new[] {j}).ToList();
-                b.Append("<div class='card'><h2>ADIO v2.1 · selezione WB2</h2>");
-                if (j.Limits != null)
-                    b.AppendFormat(inv, "<p>Limiti · {0} candidati per mappa · {1} passaggi WB2 · {2} rifiniture · {3} minuti</p>",
-                        j.Limits.Candidates, j.Limits.WbPasses, j.Limits.Refinements, j.Limits.Minutes);
-                foreach (var h in history)
-                    b.AppendFormat(inv, "<p>{0} · {1} candidati · {2} aggiornamenti · {3}</p>",
-                        h.Refinement ? "Rifinitura WB2" : "Passaggio WB2",
-                        h.Trials.Count(t => t.Measurement != null && t.Measurement.Name.StartsWith("Prova")), h.Updates, Html(h.Reason));
+                b.Append("<div class='card'><h2>ADIO " + (j.Experimental == null ? "v2.1" : "2.2") + " · selezione WB2</h2>");
+                if (j.Experimental != null) {
+                    b.Append("<p>Valori assoluti in ordine Gain R/G/B e Offset R/G/B. La conferma confronta due misure della stessa configurazione.</p>");
+                    b.AppendFormat(inv, "<p>Luce fissa · iterazioni RB {0}/{1} · verde fisso solo durante RB</p>",
+                        history.Count(h => h.Experimental.RbIndex > 0), j.Experimental.RbLimit);
+                    foreach (var h in history) {
+                        b.AppendFormat(inv, "<p>{0} · {1:F0} s · {2} combinazioni · {3} · {4}</p>",
+                            Html(h.Experimental.Phase), h.Experimental.Seconds, h.Evaluated, Html(h.Reason), Html(h.Experimental.Warning ?? ""));
+                        foreach (var t in h.Trials.Where(x => x.Measurement != null))
+                            b.AppendFormat(inv, "<p>{0} · {1} · ΔE00 RMS previsto {2}, misurato {3:F2} · {4} · {5}</p>",
+                                Html(t.Source), string.Join(", ", h.Controls.Select(k => t.Measurement.State[k])),
+                                t.Empirical ? "—" : t.PredictedDe.ToString("F2", inv), t.MeasuredDe,
+                                Html(t.Outcome) + (t.PredictionFailed ? " · previsione fuori tolleranza" : ""), Html(t.GuardDetail));
+                    }
+                } else {
+                    if (j.Limits != null)
+                        b.AppendFormat(inv, "<p>Limiti · {0} candidati per mappa · {1} passaggi WB2 · {2} rifiniture · {3} minuti</p>",
+                            j.Limits.Candidates, j.Limits.WbPasses, j.Limits.Refinements, j.Limits.Minutes);
+                    foreach (var h in history)
+                        b.AppendFormat(inv, "<p>{0} · {1} candidati · {2} aggiornamenti · {3}</p>",
+                            h.Refinement ? "Rifinitura WB2" : "Passaggio WB2",
+                            h.Trials.Count(t => t.Measurement != null && t.Measurement.Name.StartsWith("Prova")), h.Updates, Html(h.Reason));
+                }
                 b.Append("<h3>Ultima mappa WB2</h3>");
                 b.AppendFormat(inv, "<p>{0} · {1} configurazioni di mappatura · {2} combinazioni esaminate, incluse le rivalutazioni.</p>",
                     j.Reused ? "Mappa precedente riconfermata" : "Mappa della sessione", j.MappingTrials, j.Evaluated);

@@ -8,7 +8,7 @@ using System.Windows.Controls;
 
 namespace D65Cal {
     public sealed partial class MainWindow {
-        ComboBox calProfile, calLight, calResult, calSolver, calGrid, calDepth;
+        ComboBox calProfile, calLight, calResult, calSolver, calGrid, calDepth, calRb;
         CheckBox stageEotf, stageWb, stageFine, stageCms, probeMap, measureBlack;
         TextBox nitWhite, nitLow, nitHigh, nitTol, nitWarn, nitMean, nitMeanWarn, nitMax, nitMaxWarn,
             nitShape, nitShapeWarn, nitPasses, nitMinutes, calCandidates, calCmsPasses, calRefinements;
@@ -112,13 +112,14 @@ namespace D65Cal {
                 Light = (LightChoice)calLight.SelectedIndex, Result = (CalResult)calResult.SelectedIndex,
                 Eotf = stageEotf.IsChecked == true, Wb2 = stageWb.IsChecked == true,
                 Wb20 = stageFine.IsChecked == true, Cms = stageCms.IsChecked == true,
+                RbIterations = calRb.SelectedIndex,
                 Extended = calGrid.SelectedIndex == 0, PostBlack = measureBlack.IsChecked == true,
                 ProbeMap = probeMap.IsChecked == true
             };
         }
 
         CalibrationOptions OptionsFor(Setup cfg, AutoCalPlan plan) {
-            if (plan.Motor(cfg) == CalEngine.Joint && (plan.HasWb || plan.HasCms)) {
+            if (!plan.Experimental && plan.Motor(cfg) == CalEngine.Joint && (plan.HasWb || plan.HasCms)) {
                 plan.Iterations = new AdioIterations {
                     Candidates = IterationValue(calCandidates, 1, 20), WbPasses = plan.HasWb ? IterationValue(nitPasses, 1, 5) : 1,
                     CmsPasses = plan.HasCms ? IterationValue(calCmsPasses, 1, 5) : 1,
@@ -127,7 +128,7 @@ namespace D65Cal {
             }
             if (plan.UsesGoal(cfg)) plan.Goal = ReadNitGoal(plan.Light);
             var opts = plan.Build(cfg);
-            if (opts.UseJointWb2 && opts.Nits == null) opts.PreviousMap = previousMap;
+            if (!plan.Experimental && opts.UseJointWb2 && opts.Nits == null) opts.PreviousMap = previousMap;
             return opts;
         }
 
@@ -205,13 +206,14 @@ namespace D65Cal {
                 ShowField(nitHigh, canTarget && plan.Light == LightChoice.Range);
                 bool motor = plan.Profile == CalProfile.Custom || plan.Profile == CalProfile.OnlyCms || plan.HasWb;
                 ((ComboBoxItem)calSolver.Items[(int)CalEngine.Adaptive]).IsEnabled = plan.HasWb;
-                ShowField(calSolver, motor && !setup.Hdr && plan.Profile != CalProfile.Quick && plan.Profile != CalProfile.GammaWb);
-                ShowField(calGrid, (joint && plan.HasWb) || plan.Map);
+                ShowField(calRb, plan.Experimental);
+                ShowField(calSolver, !plan.Experimental && motor && !setup.Hdr && plan.Profile != CalProfile.Quick && plan.Profile != CalProfile.GammaWb);
+                ShowField(calGrid, (!plan.Experimental && joint && plan.HasWb) || plan.Map);
                 Visible(probeMap, plan.Map && setup.Hardware);
                 Visible(measureBlack, !plan.Map && !setup.Hdr && setup.RelativeSdr && !setup.OverrideSdrBlack);
-                ShowField(calDepth, joint && (plan.HasWb || plan.HasCms));
+                ShowField(calDepth, !plan.Experimental && joint && (plan.HasWb || plan.HasCms));
                 ShowField(nitPasses, joint && plan.HasWb);
-                Visible(iterationFields, joint && (plan.HasWb || plan.HasCms));
+                Visible(iterationFields, !plan.Experimental && joint && (plan.HasWb || plan.HasCms));
                 ShowField(calCmsPasses, joint && plan.HasCms);
                 Visible(nitLimits, plan.UsesGoal(setup));
                 ShowField(nitTol, plan.Light != LightChoice.Range);
@@ -254,9 +256,11 @@ namespace D65Cal {
             top.Children.Add(header);
 
             var row = new WrapPanel();
-            calProfile = Choice(row, "Profilo", 190, "WB2 e luce", "Rapida · WB2 v1.2", "Scala di grigi",
+            calProfile = Choice(row, "Profilo", 224, "WB2 e luce", "Rapida · WB2 v1.2", "Scala di grigi",
                 "Completa", "Personalizzata", "Mappa WB2 SDR", "WB2 + CMS e luce",
-                "Solo WB2", "Solo CMS", "Solo luminosità", "Mappa gamma e ombre", "Mappa gamma + WB2", "WB2 + CMS · luce fissa");
+                "Solo WB2", "Solo CMS", "Solo luminosità", "Mappa gamma e ombre", "Mappa gamma + WB2", "WB2 + CMS · luce fissa", "ADIO 2.2 · WB2 sperimentale");
+            calRb = Choice(row, "Iterazioni RB intermedie", 156, "0", "1", "2", "3", "4");
+            calRb.SelectedIndex = 2;
             calLight = Choice(row, "Luminanza", 206, "Mantieni il bianco misurato", "Imposta un valore", "Intervallo",
                 "Lascia fissa la luce", "Luce congiunta ±1");
             nitWhite = NumberField(row, "Bianco (nit)", "120");
