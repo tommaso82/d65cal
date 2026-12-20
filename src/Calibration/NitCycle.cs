@@ -239,11 +239,6 @@ namespace D65Cal {
                 EmitProgress("Target SDR", "Passaggio " + pass + " di " + goal.Passes, stage, stages, best.White, "nit");
                 bool selected = RunJoint(tv, tx, opts, state, context, limit, stage, stages, run.Maps);
                 if (!selected && RetryModel(opts, run.Maps, limit)) continue;
-                if (!selected && LastJoint.Unreliable && !run.Maps.Any(h => h.Selected)) {
-                    var current = NitMeasure(tx, state, new[] {100}, "Bianco prima di v1.2");
-                    selected = RunAdaptiveWb(tv, tx, opts, state, limit, stage, stages, current.White,
-                        run.Maps.Sum(h => h.DecisionReads));
-                }
                 if (!selected) { NitNote(run.StopReason = LastJoint.Reason); break; }
                 var wb = NitMeasure(tx, state, grid, "WB2 " + pass);
                 TuneLight(tx, axis, state, wb.White, limit);
@@ -257,8 +252,7 @@ namespace D65Cal {
                     NitNote(run.StopReason = better ? "Bianco e scala stabili" : AdaptiveSearch.Stalled);
                     break;
                 }
-                if (LastJoint.Fallback) { NitNote(run.StopReason = "Fine fallback v1.2"); break; }
-                if (pass < goal.Passes && shifted && opts.RunEotf && limit - Trials >= 19) {
+                if (pass < goal.Passes && shifted && opts.RunEotf && !opts.ProbeCurve && limit - Trials >= 19) {
                     RunEotfStage(tv, tx, state, stage, stages, Math.Min(Trials + 8, limit - 15));
                     var revised = NitMeasure(tx, state, grid, "EOTF " + pass);
                     if (BetterNit(revised, best, goal)) best = revised;

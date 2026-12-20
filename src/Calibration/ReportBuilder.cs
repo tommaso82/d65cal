@@ -27,6 +27,7 @@ namespace D65Cal {
         public DomainVerificationResult DomainVerification;
         public AdioTelemetry AdioTelemetry;
         public DisplayResponse Response;
+        public AdioSession Learning;
         public JointRun Joint;
         public CmsRun Cms;
         public NitRun NitRun;
@@ -135,6 +136,11 @@ namespace D65Cal {
                     Local.VerifiedOverwrite(FileName("signal-audit.json"), new JavaScriptSerializer().Serialize(dto));
                 } catch { }
             }
+            if (Learning != null) {
+                try { Local.VerifiedOverwrite(FileName("adio-session.json"),
+                    new JavaScriptSerializer { MaxJsonLength = 32000000 }.Serialize(Learning)); }
+                catch (Exception ex) { Log("Esportazione sessione ADIO fallita · " + ex.Message); }
+            }
             if (Cms != null) {
                 try { Local.VerifiedOverwrite(FileName("adio-cms.json"), new JavaScriptSerializer().Serialize(Cms)); }
                 catch (Exception ex) { Log("Esportazione CMS fallita · " + ex.Message); }
@@ -145,7 +151,7 @@ namespace D65Cal {
             }
             if (Joint != null) {
                 try { Local.VerifiedOverwrite(FileName("adio-joint.json"), new JavaScriptSerializer().Serialize(Joint)); }
-                catch (Exception ex) { Log("Esportazione ADIO v2 fallita · " + ex.Message); }
+                catch (Exception ex) { Log("Esportazione ADIO v2.1 fallita · " + ex.Message); }
             }
             if (Response != null)
                 Local.VerifiedOverwrite(FileName("display-response.json"), new JavaScriptSerializer().Serialize(Response));
@@ -233,6 +239,12 @@ namespace D65Cal {
                 b.Append("</div>");
             }
 
+            if (Learning != null) {
+                b.Append("<div class='card'><h2>ADIO 2.1 · Misure e decisioni</h2><p>" + Learning.Samples.Count +
+                    " misure di lavoro · " + Learning.Effects.Count + " differenze locali · nero " + Html(Learning.Black) + "</p>");
+                foreach (string line in Learning.Notes.Concat(Learning.Checks)) b.Append("<p>" + Html(line) + "</p>");
+                b.Append("</div>");
+            }
             if (NitRun != null) {
                 var goal = NitRun.Goal;
                 b.Append("<div class='card'><h2>Target SDR · ricerca della luminanza</h2>");
@@ -252,7 +264,7 @@ namespace D65Cal {
                 b.Append("</div>");
             }
             if (Cms != null) {
-                b.Append("<div class='card'><h2>ADIO v2 · CMS</h2>");
+                b.Append("<div class='card'><h2>ADIO v2.1 · CMS</h2>");
                 b.AppendFormat(inv, "<p>{0} prove · passaggio scelto {1} (0 = base) · {2}</p>", Cms.Trials,
                     Cms.SelectedPass, Cms.Accepted ? "mantenuto" : Cms.Restored ? "backup ripristinato" : "esito non certificato");
                 b.Append("<p>Arresto CMS · " + Html(Cms.StopReason) + "</p>");
@@ -268,7 +280,7 @@ namespace D65Cal {
             if (Joint != null) {
                 var j = Joint;
                 var history = NitRun != null ? NitRun.Maps : (j.Earlier ?? new List<JointRun>()).Concat(new[] {j}).ToList();
-                b.Append("<div class='card'><h2>ADIO v2 · selezione WB2</h2>");
+                b.Append("<div class='card'><h2>ADIO v2.1 · selezione WB2</h2>");
                 if (j.Limits != null)
                     b.AppendFormat(inv, "<p>Limiti · {0} candidati per mappa · {1} passaggi WB2 · {2} rifiniture · {3} minuti</p>",
                         j.Limits.Candidates, j.Limits.WbPasses, j.Limits.Refinements, j.Limits.Minutes);

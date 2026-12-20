@@ -13,7 +13,11 @@ namespace D65Cal {
         public bool RunWb2;
         public bool RunWb20;
         public bool RunCms;
-        internal bool JointColor { get { return UseJointWb2 && RunCms; } }
+        public bool JointCmsOnly, LightOnly, ProbeCurve;
+        internal bool JointColor { get { return (UseJointWb2 || JointCmsOnly) && RunCms; } }
+        internal bool JointSession { get { return UseJointWb2 || JointCmsOnly || LightOnly || ProbeCurve; } }
+        internal bool CurveOnly { get { return ProbeCurve && !RunWb2 && !RunCms && !RunWb20; } }
+        internal int MinimumCmsTrials { get { return (UseJointWb2 ? JointCms.MinimumTrials : JointCms.SweepBudget) + (ProbeCurve ? 5 : 0); } }
         public bool DryRun;
         public bool UseAdioWb2;
         public bool MapResponse, MapExtended, MapPanelLight, UseJointWb2;
@@ -21,6 +25,7 @@ namespace D65Cal {
         public NitGoal Nits;
         public AdioIterations Iterations;
         public bool AskBeforeKeep;
+        internal Func<string,bool> ConfirmBaseline;
         internal CalibrationOptions Copy() { return (CalibrationOptions)MemberwiseClone(); }
         public double Wb2HighIreSdr;
         public double Wb2LowIreSdr;
@@ -360,6 +365,8 @@ namespace D65Cal {
             }
 
             if (Record != null) Record(phase, r);
+            if (training != null && phase != "Prima" && r.IsAutoCalValid)
+                Learning.Add(training, r, phase, LastNitRun == null ? probeLight : (int?)LastNitRun.CurrentLight, patchWatch.Elapsed.TotalSeconds);
             return r;
         }
 
@@ -935,9 +942,14 @@ namespace D65Cal {
             if (tv != null && tv.IsRealHardware && session == null)
                 throw new InvalidOperationException("Adattatore hardware privo di ripristino certificato.");
             try {
-                using (session == null ? null : session.Operation()) AutoCore(tv, file, opts.Copy());
+                using (session == null ? null : session.Operation()) {
+                    AutoCore(tv, file, opts.Copy());
+                    var continuity = tv as ICalibrationContinuity;
+                    if (continuity != null) continuity.FinishSession();
+                }
             } finally {
                 nitClock = null;
+                training = null;
                 if (C != null) C.ActiveGoal = null;
             }
         }
@@ -954,7 +966,7 @@ namespace D65Cal {
             return opts.MapExtended ? new[] {20, 30, 50, 80, 90, 100} : new[] {30, 80, 100};
         }
 
-        static ResponseAxis[] BindAxes(IControls tv, Transaction tx, CalibrationOptions opts, int[] state, DisplayResponse map) {
+        ResponseAxis[] BindAxes(IControls tv, Transaction tx, CalibrationOptions opts, int[] state, DisplayResponse map) {
             var axes = new List<ResponseAxis>();
             for (int i = 0; i < 6; i++) {
                 int j = i;
@@ -964,7 +976,11 @@ namespace D65Cal {
             if (opts.MapPanelLight) {
                 var provider = tv as IPanelLightProbe;
                 var light = provider == null ? null : provider.BindPanelLight();
-                if (light != null) axes.Add(light);
+                if (light != null) {
+                    probeLight = light.Center;
+                    axes.Add(new ResponseAxis(light.Id, light.Center, light.Min, light.Max, 1,
+                        v => { light.Set(v); probeLight = v; }));
+                }
                 else map.Skipped.Add("Backlight");
             }
             return axes.ToArray();
@@ -972,19 +988,36 @@ namespace D65Cal {
 
         void AcquireResponse(DisplayResponse map, Transaction tx, ResponseAxis[] axes, int[] levels) {
             try {
-                map.Acquire(axes, levels, new[] { VirtualTv.Label(2), VirtualTv.Label(5) },
+                var cross = new Dictionary<string,List<Reading>>();
+                bool linked = Learning != null && Learning.CrossChecks;
+                int[] channels = levels.Length > 3 ? new[] {0,1,2} : new[] {0};
+                string[] pair = new[] {2,5,0,3,1,4}.Where(i => axes[i].Radius > 0).Take(2).Select(i => axes[i].Id).ToArray();
+                map.Acquire(axes, levels, pair,
                     (name, level) => {
                         if (level == levels[0]) {
                             VerifySignalBetweenStages("Mappa " + name);
                             if (Log != null) Log("Mappa · " + name);
                         }
                         var r = SampleCore(Patterns.Gray(C, level), "Mappa " + name, true, false, true, false);
+                        if (linked && level == levels.Last() && name != "Verifica combinata" && name != "Controllo deriva") {
+                            cross[name] = channels.Select(i => SampleCore(Patterns.Colour75(C,i,0.75),
+                                "Colore WB2 " + name,true,false,true,false)).ToList();
+                            if (cross[name].Any(row => !row.IsAutoCalValid)) throw new InvalidDataException("Sonda colore instabile.");
+                        }
                         return ResponsePoint.From(level, r);
                     }, (n, count, label) => {
                         CurrentPatchIndex = n;
                         TotalPatchCount = count;
                         EmitProgress("Mappa SDR", label, n, count, n, "patch");
-                    }, Stop);
+                    }, Stop, Learning != null && levels.Length > 3 && axes.Count(a => a.Radius > 0) >= 4);
+                if (linked) AddColourLinks(map,cross,axes);
+                if (Learning != null) {
+                    var readings = Learning.Samples.Where(x => x.Phase.StartsWith("Mappa ") || x.Phase.StartsWith("Colore WB2 ")).ToList();
+                    if (readings.Count > 0) Note21(string.Format(CultureInfo.InvariantCulture,
+                        "Mappe WB2 · {0} patch in {1:F0} s di acquisizione. Stima prossima mappa simile {2:F1} min più comandi TV.",
+                        readings.Count,readings.Sum(x => x.Seconds),readings.Average(x => x.Seconds) *
+                        (map.Scans.Count*levels.Length + cross.Count*channels.Length)/60));
+                }
                 VerifySignalBetweenStages("Fine mappa");
                 tx.VerifyCurrent();
                 Stop.ThrowIfCancellationRequested();
@@ -1058,7 +1091,9 @@ namespace D65Cal {
             LastJoint = null;
             LastNitRun = null;
             LastCms = null;
-            if (opts.UseJointWb2) {
+            Learning = null;
+            if (opts.JointSession) {
+                if (opts.RunEotf) opts.ProbeCurve = true;
                 if (opts.Iterations == null) {
                     opts.Iterations = AdioIterations.Preset(1);
                     if (opts.Nits != null) {
@@ -1073,19 +1108,25 @@ namespace D65Cal {
                     opts.Nits.Passes = opts.Iterations.WbPasses;
                 }
             }
-            if (opts.JointColor && C.Limit < JointCms.MinimumTrials)
-                throw new InvalidOperationException(JointCms.BudgetMessage);
+            if ((opts.JointSession && (C.Hdr || opts.MapResponse)) ||
+                (opts.LightOnly && (opts.RunWb2 || opts.RunCms || opts.RunEotf || opts.RunWb20 || opts.Nits == null)) ||
+                (opts.JointCmsOnly && (opts.RunWb2 || !opts.RunCms || opts.UseJointWb2)) ||
+                (opts.ProbeCurve && (!opts.RunEotf || (opts.CurveOnly && !opts.DryRun))) ||
+                (opts.MapPanelLight && !opts.MapResponse && !opts.UseJointWb2))
+                throw new InvalidOperationException("Combinazione di stadi ADIO non valida.");
+            if (opts.JointColor && C.Limit < opts.MinimumCmsTrials)
+                throw new InvalidOperationException(JointCms.BudgetMessage(opts.MinimumCmsTrials));
             if (opts.AskBeforeKeep && (ConfirmKeep == null || opts.DryRun || opts.MapResponse))
                 throw new InvalidOperationException("Conferma finale non disponibile.");
             if (opts.Nits != null) {
                 opts.Nits.Validate(C);
-                if (!opts.UseJointWb2 || opts.MapPanelLight || !(tv is ITargetPanelLight) || opts.AdioGuards != null ||
+                if ((!opts.UseJointWb2 && !opts.LightOnly) || opts.MapPanelLight || !(tv is ITargetPanelLight) || opts.AdioGuards != null ||
                     opts.DomainGate != null || C.Limit < 15)
-                    throw new InvalidOperationException("Il target in nit richiede ADIO v2 SDR, controllo luce dedicato, almeno 15 prove e guardie standard.");
+                    throw new InvalidOperationException("Il target in nit richiede ADIO v2.1 SDR, controllo luce dedicato, almeno 15 prove e guardie standard.");
             }
             if (opts.UseJointWb2 && (opts.MapResponse || C.Hdr || !opts.RunWb2 || !opts.UseAdioWb2 ||
                 opts.Wb2HighIreSdr != 80 || opts.Wb2LowIreSdr != 30))
-                throw new InvalidOperationException("ADIO v2 richiede WB2 SDR 30/80.");
+                throw new InvalidOperationException("ADIO v2.1 richiede WB2 SDR 30/80.");
             Wb2Samples.Clear();
             CandidateGate = null;
             ReviewDecision = null;
@@ -1109,6 +1150,7 @@ namespace D65Cal {
             if (opts.Nits != null) opts.Nits = opts.Nits.Resolve(C, PreAnchor.White);
             C.ActiveGoal = opts.Nits;
             C.ValidateSdrReference();
+            if (opts.JointSession) StartLearning(tx, opts, expectedContext);
             var independent = Patterns.Fit(C, true);
             if (opts.JointColor)
                 for (int i = 0; i < 24; i++) independent.Add(Patterns.ColorCheckerPatch(C, i, C.ColorReferenceLevel));
@@ -1137,13 +1179,15 @@ namespace D65Cal {
                 double preFloor = floor;
                 if (Log != null) Log(string.Format(CultureInfo.InvariantCulture, "Calibrazione a stadi avviata · RMS iniziale = {0:F4}", Before));
 
-                if (opts.UseJointWb2) {
+                if (opts.JointSession) {
                     searchMinutes = opts.Iterations.Minutes;
                     nitClock = Stopwatch.StartNew();
                 }
                 ResponseAxis light = opts.Nits == null ? null : StartNitCycle(tv, tx, opts, state, capWb2);
                 // ── STAGE 1: EOTF / Gamma & Shadow Detail (pure photometric objective + measured direction hint) ──
-                if (opts.RunEotf && Trials < C.Limit) {
+                if (opts.ProbeCurve) {
+                    ProbeTone(tv, tx, state, ++currentStage, totalStages, capWb2);
+                } else if (opts.RunEotf && Trials < C.Limit) {
                     VerifySignalBetweenStages("EOTF e Ombre");
                     currentStage++;
                     int lim = (!opts.RunWb2 && !opts.RunCms && !doWb20) ? C.Limit : capEotf;
@@ -1281,11 +1325,12 @@ namespace D65Cal {
                     }
                     FreezeRange(state, tx, ref independent, ref preIndep);
                 }
-                if (opts.UseJointWb2) {
+                if (opts.JointSession) {
                     CheckNitTime();
                     nitClock = null; // Independent confirmation and recovery are outside the search budget.
                 }
                 // ── STAGE 5: Independent Verification, Post-Anchor Decomposition & Rollback Gate ──
+                training = null;
                 VerifySignalBetweenStages("Verifica Post-Calibrazione");
                 currentStage++;
                 EmitProgress("Verifica Post-Calibrazione", "Misura serie indipendente finale e bianco post-cal", currentStage, totalStages, 0);
@@ -1295,8 +1340,10 @@ namespace D65Cal {
                 Stop.ThrowIfCancellationRequested();
 
                 PostAnchor = MeasurePostAnchor(PreAnchor, opts.MeasurePostBlack);
-                bool useDomainGate = opts.EnforceDomainGate || opts.DomainGate != null || (!C.Hdr && opts.UseAdioWb2);
+                bool useDomainGate = opts.EnforceDomainGate || opts.DomainGate != null || opts.JointSession || (!C.Hdr && opts.UseAdioWb2);
                 var gateCriteria = opts.DomainGate ?? (opts.AdioGuards != null ? opts.AdioGuards.ToDomainGateCriteria() : DomainGateCriteria.AdioSdrV1PreRegistered());
+                if ((opts.JointCmsOnly || opts.LightOnly) && opts.DomainGate == null && opts.AdioGuards == null)
+                    gateCriteria.RequireGrayImprovement = false;
                 LastDomainVerification = Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, candIndep, gateCriteria);
                 if (opts.JointColor) CheckCmsGroups(LastDomainVerification, preIndep, candIndep, gateCriteria, "Candidata");
                 if (useDomainGate) CandidateGate = LastDomainVerification;
@@ -1312,10 +1359,11 @@ namespace D65Cal {
                         PostAnchor.BlackMeasured ? "misurato" : "ereditato da B0"));
                 }
 
-                bool review = !opts.DryRun && !C.Hdr && C.RelativeSdr && opts.UseAdioWb2 && opts.RunWb2 &&
+                bool review = !opts.DryRun && !C.Hdr && C.RelativeSdr && (opts.JointSession || (opts.UseAdioWb2 && opts.RunWb2)) &&
                     ReviewWarning != null && opts.DomainGate == null && opts.AdioGuards == null;
                 bool candidateWarning = opts.Nits == null ? PhotometricReview.Eligible(CandidateGate, independent.Count)
                     : CheckNitGate(CandidateGate, candIndep, independent.Count, "Candidata");
+                candidateWarning = Quality21(opts,CandidateGate,preIndep,candIndep,"Candidata",candidateWarning);
                 bool pending = review && candidateWarning;
                 bool keep = pending || !opts.DryRun && (useDomainGate
                     ? LastDomainVerification.Passed
@@ -1347,7 +1395,7 @@ namespace D65Cal {
                 bool confirmOk = true;
                 if (keep) {
                     if (useDomainGate) {
-                        if (review || opts.UseJointWb2) {
+                        if (review || opts.JointSession) {
                             VerifySignalBetweenStages("Conferma ADIO SDR");
                             tx.VerifyCurrent();
                             PostAnchor = MeasurePostAnchor(PreAnchor, opts.MeasurePostBlack);
@@ -1358,6 +1406,7 @@ namespace D65Cal {
                         LastPhotometricDecomposition = finalGate.Photometry;
                         bool finalWarning = opts.Nits == null ? PhotometricReview.Eligible(finalGate, independent.Count)
                             : CheckNitGate(finalGate, finalIndep, independent.Count, "Conferma");
+                        finalWarning = Quality21(opts,finalGate,preIndep,finalIndep,"Conferma",finalWarning);
                         confirmOk = finalGate.Passed;
                         if (review && (pending || !confirmOk) &&
                             (confirmOk || finalWarning)) {
@@ -1409,10 +1458,10 @@ namespace D65Cal {
                     if (Log != null) Log("Ripristino finale eseguito");
                     finalScore = Score(independent, "Ripristino");
                 }
-                if (keep && opts.UseJointWb2) {
+                if (keep && opts.JointSession) {
                     Stop.ThrowIfCancellationRequested();
-                    VerifySignalBetweenStages("Fine ADIO v2");
-                    AssertLutClean("Fine ADIO v2");
+                    VerifySignalBetweenStages("Fine ADIO v2.1");
+                    AssertLutClean("Fine ADIO v2.1");
                     tx.VerifyCurrent();
                 }
                 After = finalScore;

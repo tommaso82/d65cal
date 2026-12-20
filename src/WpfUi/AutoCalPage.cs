@@ -118,9 +118,9 @@ namespace D65Cal {
         }
 
         CalibrationOptions OptionsFor(Setup cfg, AutoCalPlan plan) {
-            if (plan.Motor(cfg) == CalEngine.Joint) {
+            if (plan.Motor(cfg) == CalEngine.Joint && (plan.HasWb || plan.HasCms)) {
                 plan.Iterations = new AdioIterations {
-                    Candidates = IterationValue(calCandidates, 1, 20), WbPasses = IterationValue(nitPasses, 1, 5),
+                    Candidates = IterationValue(calCandidates, 1, 20), WbPasses = plan.HasWb ? IterationValue(nitPasses, 1, 5) : 1,
                     CmsPasses = plan.HasCms ? IterationValue(calCmsPasses, 1, 5) : 1,
                     Refinements = IterationValue(calRefinements, 0, 3), Minutes = IterationValue(nitMinutes, 1, 180)
                 };
@@ -161,39 +161,61 @@ namespace D65Cal {
                 MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
         }
 
+        int? previousLightChoice;
         void UpdatePlan() {
             if (startCal == null || updatingPlan || running != null) return;
             updatingPlan = true;
             try {
                 ((ComboBoxItem)calProfile.Items[(int)CalProfile.Map]).IsEnabled = !setup.Hdr;
                 if (setup.Hdr && calProfile.SelectedIndex == (int)CalProfile.Map) calProfile.SelectedIndex = (int)CalProfile.Balance;
+                for (int i = (int)CalProfile.OnlyWb; i < calProfile.Items.Count; i++)
+                    ((ComboBoxItem)calProfile.Items[i]).IsEnabled = !setup.Hdr;
+                if (setup.Hdr && calProfile.SelectedIndex >= (int)CalProfile.OnlyWb) calProfile.SelectedIndex = 0;
                 var plan = ReadPlan();
+                if (!plan.HasWb && plan.Solver == CalEngine.Adaptive) { calSolver.SelectedIndex = 0; plan = ReadPlan(); }
+                if (plan.Profile == CalProfile.OnlyLight) {
+                    if (!previousLightChoice.HasValue) previousLightChoice = calLight.SelectedIndex;
+                } else if (previousLightChoice.HasValue) {
+                    calLight.SelectedIndex = previousLightChoice.Value;
+                    previousLightChoice = null;
+                    plan = ReadPlan();
+                }
                 bool joint = plan.Motor(setup) == CalEngine.Joint;
                 bool canTarget = plan.CanTarget(setup);
                 for (int i = 0; i < 3; i++) ((ComboBoxItem)calLight.Items[i]).IsEnabled = canTarget;
                 ((ComboBoxItem)calLight.Items[(int)LightChoice.Probe]).IsEnabled = setup.Hardware;
-                if (joint && ((!canTarget && plan.Light != LightChoice.Probe) || (!setup.Hardware && plan.Light == LightChoice.Probe)))
+                if (joint && plan.AllowLight && ((!canTarget && plan.Light != LightChoice.Probe) || (!setup.Hardware && plan.Light == LightChoice.Probe)))
                     calLight.SelectedIndex = (int)LightChoice.Fixed;
+                bool lightOnly = plan.Profile == CalProfile.OnlyLight;
+                if (lightOnly && (plan.Light == LightChoice.Fixed || plan.Light == LightChoice.Probe || plan.Light == LightChoice.Measured))
+                    calLight.SelectedIndex = (int)LightChoice.Manual;
+                ((ComboBoxItem)calLight.Items[(int)LightChoice.Measured]).IsEnabled = canTarget && !lightOnly;
+                ((ComboBoxItem)calLight.Items[(int)LightChoice.Fixed]).IsEnabled = !lightOnly;
+                ((ComboBoxItem)calLight.Items[(int)LightChoice.Probe]).IsEnabled = !lightOnly && setup.Hardware;
+                bool probeOnly = plan.Profile == CalProfile.Gamma || (joint && !plan.HasWb && !plan.HasCms && plan.Eotf && !plan.Wb20 && !lightOnly);
                 ((ComboBoxItem)calResult.Items[(int)CalResult.Review]).IsEnabled = plan.CanReview(setup);
-                if (plan.Map || (plan.Result == CalResult.Review && !plan.CanReview(setup)))
+                if (plan.Map || probeOnly || (plan.Result == CalResult.Review && !plan.CanReview(setup)))
                     calResult.SelectedIndex = (int)CalResult.Restore;
                 plan = ReadPlan();
-                calResult.IsEnabled = !plan.Map;
+                calResult.IsEnabled = !plan.Map && !probeOnly;
                 Visible(customStages, plan.Profile == CalProfile.Custom);
-                ShowField(calLight, joint);
+                ShowField(calLight, joint && plan.AllowLight);
                 ShowField(nitWhite, canTarget && plan.Light == LightChoice.Manual);
                 ShowField(nitLow, canTarget && plan.Light == LightChoice.Range);
                 ShowField(nitHigh, canTarget && plan.Light == LightChoice.Range);
-                ShowField(calSolver, plan.HasWb && !setup.Hdr && plan.Profile != CalProfile.Quick);
-                ShowField(calGrid, joint || plan.Map);
+                bool motor = plan.Profile == CalProfile.Custom || plan.Profile == CalProfile.OnlyCms || plan.HasWb;
+                ((ComboBoxItem)calSolver.Items[(int)CalEngine.Adaptive]).IsEnabled = plan.HasWb;
+                ShowField(calSolver, motor && !setup.Hdr && plan.Profile != CalProfile.Quick && plan.Profile != CalProfile.GammaWb);
+                ShowField(calGrid, (joint && plan.HasWb) || plan.Map);
                 Visible(probeMap, plan.Map && setup.Hardware);
                 Visible(measureBlack, !plan.Map && !setup.Hdr && setup.RelativeSdr && !setup.OverrideSdrBlack);
-                ShowField(calDepth, joint);
-                Visible(iterationFields, joint);
+                ShowField(calDepth, joint && (plan.HasWb || plan.HasCms));
+                ShowField(nitPasses, joint && plan.HasWb);
+                Visible(iterationFields, joint && (plan.HasWb || plan.HasCms));
                 ShowField(calCmsPasses, joint && plan.HasCms);
                 Visible(nitLimits, plan.UsesGoal(setup));
                 ShowField(nitTol, plan.Light != LightChoice.Range);
-                Visible(advancedCal, !setup.Hdr && (plan.Map || (plan.HasWb && plan.Profile != CalProfile.Quick) ||
+                Visible(advancedCal, !setup.Hdr && (plan.Map || joint || (plan.HasWb && plan.Profile != CalProfile.Quick) ||
                     measureBlack.Visibility == Visibility.Visible));
                 destination.Text = CalDestination();
                 if (setup.Hardware && !setup.PatternOnly && CalBlock(setup) == null)
@@ -232,8 +254,9 @@ namespace D65Cal {
             top.Children.Add(header);
 
             var row = new WrapPanel();
-            calProfile = Choice(row, "Profilo", 190, "Bilanciamento del bianco", "Rapida · WB2", "Scala di grigi",
-                "Completa", "Personalizzata", "Caratterizzazione SDR", "WB2 + CMS");
+            calProfile = Choice(row, "Profilo", 190, "WB2 e luce", "Rapida · WB2 v1.2", "Scala di grigi",
+                "Completa", "Personalizzata", "Mappa WB2 SDR", "WB2 + CMS e luce",
+                "Solo WB2", "Solo CMS", "Solo luminosità", "Mappa gamma e ombre", "Mappa gamma + WB2", "WB2 + CMS · luce fissa");
             calLight = Choice(row, "Luminanza", 206, "Mantieni il bianco misurato", "Imposta un valore", "Intervallo",
                 "Lascia fissa la luce", "Luce congiunta ±1");
             nitWhite = NumberField(row, "Bianco (nit)", "120");
@@ -251,11 +274,11 @@ namespace D65Cal {
 
             var advanced = new StackPanel();
             var choices = new WrapPanel();
-            calSolver = Choice(choices, "Motore WB2", 165, "ADIO v2 · congiunto", "ADIO v1.2", "Classico");
+            calSolver = Choice(choices, "Motore", 165, "ADIO v2.1 · congiunto", "ADIO v1.2", "Classico");
             calGrid = Choice(choices, "Livelli della mappa", 170, "6 · estesa", "3 · base");
             measureBlack = ToggleField(choices, "Rimisura il nero finale");
             probeMap = ToggleField(choices, "Prova luce ±1 se disponibile");
-            calDepth = Choice(choices, "Ricerca ADIO v2", 140, "Rapida", "Bilanciata", "Approfondita", "Personalizzata");
+            calDepth = Choice(choices, "Ricerca ADIO v2.1", 140, "Rapida", "Bilanciata", "Approfondita", "Personalizzata");
             advanced.Children.Add(choices);
             nitLimits = new WrapPanel();
             nitTol = NumberField(nitLimits, "Tolleranza ± nit", "2", 92);

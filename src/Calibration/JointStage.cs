@@ -32,15 +32,6 @@ namespace D65Cal {
             // An explicit guard contract is shared with v2. Otherwise v1.2 retains its own
             // conservative read ceiling within the remaining decision budget.
             guards.MaxPatchReads = Math.Min(guards.MaxPatchReads, DecisionLimit(opts) - spentReads);
-            if (opts.UseJointWb2) {
-                if (guards.MaxPhysicalMoves < 1 || guards.MaxPatchReads < 9) {
-                    LastJoint.Reason += " · budget insufficiente per v1.2";
-                    return false;
-                }
-                LastJoint.Fallback = true;
-                LastJoint.Reason += " · fallback v1.2";
-                if (Log != null) Log("ADIO v2 · " + LastJoint.Reason);
-            }
             var initial = new AdioWb2State(state.Take(6).ToArray(), Enumerable.Range(0,6).Select(tv.MinBound).ToArray(),
                 Enumerable.Range(0,6).Select(tv.MaxBound).ToArray());
             EmitProgress("Fase · WB 2 Punti (ADIO v1.2)", "Ottimizzazione inversa discreta SDR", stage, stages, 0, "m-u'v'");
@@ -62,19 +53,17 @@ namespace D65Cal {
             var history = new List<JointRun>();
             if (opts.AdioGuards != null) limit = Trials + Math.Min(limit - Trials, opts.AdioGuards.MaxPhysicalMoves);
             for (int pass = 1; pass <= opts.Iterations.WbPasses; pass++) {
-                if (pass > 1 && !LastJoint.Unreliable && limit - Trials < 15) break;
+                if (pass > 1 && (LastJoint.Selected || !LastJoint.Unreliable) && limit - Trials < 15) break;
                 bool selected = RunJoint(tv, tx, opts, state, context, limit, stage, stages, history);
                 var run = LastJoint;
                 if (!selected) {
                     if (RetryModel(opts, history, limit)) continue;
-                    if (run.Unreliable && !history.Any(h => h.Selected))
-                        RunAdaptiveWb(tv, tx, opts, state, limit, stage, stages, PreAnchor.White, history.Sum(h => h.DecisionReads));
                     break;
                 }
-                // A new local box is worthwhile at the edge, not after convergence.
-                if (run.AtTarget || !run.SelectedDelta.Take(6).Any(x => Math.Abs(x) == 2)) break;
+                // Confirmed gains can also be interior or empirical.
+                if (run.AtTarget) break;
             }
-            if (LastJoint.Selected && !LastJoint.AtTarget && LastJoint.SelectedDelta.Take(6).Any(x => Math.Abs(x) == 2))
+            if (LastJoint.Selected && !LastJoint.AtTarget)
                 LastJoint.Reason += " · " + (history.Count >= opts.Iterations.WbPasses ? AdaptiveSearch.Passes : AdaptiveSearch.Budget);
             if (Log != null) Log("Fine WB2 · " + LastJoint.Reason);
         }
@@ -89,7 +78,7 @@ namespace D65Cal {
             if (!LastJoint.Unreliable || history.Count >= opts.Iterations.WbPasses ||
                 history.Count(h => h.Refinement) >= opts.Iterations.Refinements || limit - Trials < RetryCost() ||
                 DecisionLimit(opts) - history.Sum(h => h.DecisionReads) < 2 * ResponseLevels(opts).Length) return false;
-            if (Log != null) Log("ADIO v2 · rifinitura WB2 a ±1 prima di valutare il fallback");
+            if (Log != null) Log("ADIO v2.1 · rifinitura WB2 a ±1 sugli assi incerti");
             return true;
         }
 
@@ -127,12 +116,12 @@ namespace D65Cal {
                 tx.VerifyCurrent();
                 if (!state.Take(6).SequenceEqual(axes.Take(6).Select(a => a.Center)))
                     throw new IOException("Ritorno WB2 incompleto.");
-                if (Log != null) Log("ADIO v2 · " + reason);
+                if (Log != null) Log("ADIO v2.1 · " + reason);
                 return false;
             };
             if (guards.MaxPatchReads < 2 * levels.Length || guards.MaxPhysicalMoves < 2)
                 return stop(AdaptiveSearch.Budget, false);
-            if (axes[2].Radius == 0 || axes[5].Radius == 0)
+            if (axes.Take(6).All(a => a.Radius == 0))
                 return stop("Prova combinata non disponibile ai limiti", false);
             Func<string,ResponseScan> read = name => {
                 Stop.ThrowIfCancellationRequested();
@@ -147,7 +136,7 @@ namespace D65Cal {
                 for (int i = 0; i < levels.Length; i++) {
                     int level = levels[i];
                     CurrentPatchIndex = i + 1;
-                    EmitProgress("ADIO v2", name + " · " + level + "%", stage, stages, i + 1, "patch");
+                    EmitProgress("ADIO v2.1", name + " · " + level + "%", stage, stages, i + 1, "patch");
                     var r = SampleCore(Patterns.Gray(C, level), name, true, false, true, false);
                     scan.Points.Add(ResponsePoint.From(level, r));
                     run.DecisionReads++;
@@ -156,26 +145,28 @@ namespace D65Cal {
                 return scan;
             };
             // A preceding EOTF change invalidates the response even if the backup still matches.
-            if (previous == null && opts.Nits == null && guards.MaxPatchReads >= 3 * levels.Length && state.SequenceEqual(tx.Original) && MatchesProfile(opts.PreviousMap, run.Profile, axes, levels)) {
+            if (previous == null && !opts.JointColor && opts.Nits == null && guards.MaxPatchReads >= 3 * levels.Length && state.SequenceEqual(tx.Original) && MatchesProfile(opts.PreviousMap, run.Profile, axes, levels)) {
                 var probe = read("Controllo mappa");
                 run.ProfileCheck = probe;
                 if (JointWb2.Consistent(opts.PreviousMap.Scans.Last(), probe, levels)) {
                     run.Profile = opts.PreviousMap;
                     run.Baseline = probe;
                     run.Reused = true;
-                    if (Log != null) Log("ADIO v2 · mappa precedente riconfermata");
-                } else if (Log != null) Log("ADIO v2 · deriva eccessiva, nuova caratterizzazione");
+                    if (Log != null) Log("ADIO v2.1 · mappa precedente riconfermata");
+                } else if (Log != null) Log("ADIO v2.1 · deriva eccessiva, nuova caratterizzazione");
             }
             if (!run.Reused) {
                 // Charge each non-center configuration once and reserve a candidate and its confirmation.
-                int count = 2 * axes.Count(a => a.Radius > 0) + 1;
+                int count = 2 * axes.Count(a => a.Radius > 0) + (axes.Take(6).Count(a => a.Radius > 0) >= 2 ? 1 : 0);
                 if (guards.MaxPhysicalMoves < count + 2) return stop(AdaptiveSearch.Budget, false);
                 AcquireResponse(run.Profile, tx, axes, levels);
                 Trials += count;
                 run.MappingTrials = count;
                 run.Baseline = run.Profile.Scans.Last();
             }
-            if (!JointWb2.Reliable(run.Profile, levels)) return stop("Deriva o errore di previsione eccessivo", true);
+            if (!(run.Profile.MaxReturnUvMilli <= 1.5 && run.Profile.MaxReturnYPct <= 1.5))
+                return stop("Deriva al ritorno · mappa esclusa", true);
+            run.Unreliable = !JointWb2.Reliable(run.Profile, levels);
             int cap = Math.Min(opts.Iterations.Candidates, guards.MaxPhysicalMoves - run.MappingTrials - 1);
             cap = Math.Min(cap, (guards.MaxPatchReads - run.DecisionReads) / levels.Length - 1);
             if (cap < 1) return stop(AdaptiveSearch.Budget, false);
@@ -183,15 +174,24 @@ namespace D65Cal {
             var optimizer = new JointWb2(C, guards, PreAnchor.White, axes, levels, run, Stop,
                 priorBest == null ? null : priorBest.Trials.Last().Measurement,
                 priorBest == null ? null : history.First(h => h.Selected).Baseline);
+            if (axes.Length == 6 && !opts.MapPanelLight) {
+                foreach (var earlier in history.Take(history.Count - 1)) {
+                    if (earlier.Profile.MaxReturnYPct > 1.5 || earlier.Profile.MaxReturnUvMilli > 1.5 ||
+                        earlier.Controls.Length != 6 || (LastNitRun != null && LastNitRun.Moves != earlier.LightMoves)) continue;
+                    foreach (var row in earlier.Probes.Concat(earlier.Trials).Where(t => t.Measurement != null))
+                        optimizer.Exclude(axes.Select(a => row.Measurement.State[a.Id]).ToArray());
+                }
+            }
+            run.LightMoves = LastNitRun == null ? 0 : LastNitRun.Moves;
             bool selected = optimizer.Search(cap, name => {
                 if (name.StartsWith("Prova", StringComparison.Ordinal)) Trials++;
                 var scan = read(name);
-                if (Log != null) Log("ADIO v2 · " + name + " · " +
+                if (Log != null) Log("ADIO v2.1 · " + name + " · " +
                     string.Join(", ", scan.State.Select(kv => kv.Key + "=" + kv.Value)));
                 return scan;
             });
             if (!selected) return stop(run.Reason, run.Unreliable);
-            if (Log != null) Log("ADIO v2 · " + run.Reason);
+            if (Log != null) Log("ADIO v2.1 · " + run.Reason);
             return true;
         }
     }

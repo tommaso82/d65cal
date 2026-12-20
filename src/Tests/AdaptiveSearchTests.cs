@@ -71,6 +71,8 @@ namespace D65Cal {
                         int red = Convert.ToInt32(fake.Store["R-Gain"]) - 10;
                         double tint = mode == "converge" ? 0 : mode == "flat" ? 0.05 :
                             (red + (mode == "fixed" || mode == "custom" ? 5 : 2))*0.018;
+                        if (mode == "persistent" || mode == "nits" || mode == "retry")
+                            tint += 0.011 * (Convert.ToInt32(fake.Store["G-Gain"]) + 1);
                         return p.Target + new V(tint * p.Target.Y, 0, 0);
                     }};
                     int fired = 0;
@@ -89,11 +91,11 @@ namespace D65Cal {
                     var j = e.LastJoint;
                     Assert(tv.LastRestoreVerification.FullCertified && Convert.ToInt32(fake.Store["R-Gain"]) == 10 &&
                         e.Trials <= c.Limit && !e.Accepted, "Recupero iterazioni " + mode);
-                    Assert((e.LastAdioTelemetry != null) == (mode == "persistent" || mode == "nits"),
-                        "Fallback solo per modello inaffidabile " + mode + " " + j.Reason);
+                    Assert(e.LastAdioTelemetry == null,
+                        "Nessun fallback automatico " + mode + " " + j.Reason);
                     if (mode == "converge") Assert(j.AtTarget && j.Trials.Count == 0, "Arresto a obiettivo");
-                    if (mode == "flat") Assert(!j.Selected && j.StopReason == AdaptiveSearch.Exhausted, "Mappa senza vantaggio");
-                    if (mode == "custom") Assert(j.Earlier == null && j.Selected && fired == 1, "Un passaggio richiesto");
+                    if (mode == "flat") Assert(!j.Selected && j.StopReason == AdaptiveSearch.Stalled, "Mappa senza vantaggio");
+                    if (mode == "custom") Assert(j.Earlier == null && j.Selected && fired == 0 && j.Winner == "Gain R -2", "Un passaggio richiesto");
                     if (mode == "cap") Assert(e.Trials <= 15 && j.DecisionReads <= 12, "Budget esplicito");
                     if (mode == "fixed") {
                         Assert(j.Earlier.Count == 2 && j.AtTarget && j.Selected && j.Trials.Last().Measurement.State["Gain R"] == 5,
@@ -104,10 +106,11 @@ namespace D65Cal {
                             "Cronologia delle mappe a luce fissa");
                     }
                     if (mode == "retry" || mode == "persistent" || mode == "nits") {
-                        var first = mode == "nits" ? e.LastNitRun.Maps.First() : j.Earlier.First();
-                        Assert(first.Unreliable && first.Updates == 0 && !first.Fallback && j.Refinement &&
-                            j.MappingTrials < first.MappingTrials, "Rimappa solo gli assi coinvolti " + mode);
-                        Assert(mode == "retry" ? j.Selected : j.Fallback && fired == 2, "Ordine dei tentativi " + mode);
+                        var first = mode == "nits" ? e.LastNitRun.Maps.First() : j.Earlier == null ? j : j.Earlier.First();
+                        Assert(fired > 0 && first.Unreliable && first.Updates == 0 && !first.Fallback,
+                            "WB2 · previsione errata isolata " + mode);
+                        Assert(first.Selected && first.Trials.Last().Source == "Conferma" &&
+                            first.Trials.Any(t => t.Empirical), "Recupero empirico " + mode);
                     }
                 }
             }

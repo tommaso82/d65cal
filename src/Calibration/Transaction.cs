@@ -32,6 +32,9 @@ namespace D65Cal {
         string BackupIdentity { get; }
     }
 
+    internal interface ICmsMode { void RestoreColourMode(); }
+    internal interface ILightState { int? InitialLight { get; } }
+
     public sealed class Transaction {
         readonly IControls tv;
         readonly string context;
@@ -40,6 +43,12 @@ namespace D65Cal {
         public bool LastRestoreCertified { get; private set; }
         public RestoreCertificationLevel LastRestoreLevel { get; private set; }
         int[] last;
+        internal int[] Current { get { return (int[])last.Clone(); } }
+        internal string Identity { get { return tv is IVerifiedControlSession ?
+            ((IVerifiedControlSession)tv).BackupIdentity : Backup.Fingerprint(context,Original); } }
+        internal int? InitialLight { get { var provider = tv as ILightState;
+            return provider == null ? null : provider.InitialLight; } }
+        internal int Epoch { get; private set; }
 
         public Transaction(IControls t, string expected, string file, Action<string> logger, CalibrationOptions opts = null) {
             tv = t;
@@ -95,7 +104,17 @@ namespace D65Cal {
         public void PrepareStage(bool enableWb20, bool enableCms) {
             Check();
             tv.PrepareStage(enableWb20, enableCms, log);
+            Epoch++;
             last = (int[])tv.Snapshot().Clone();
+        }
+
+        internal void EndCms() {
+            Check();
+            var adapter = tv as ICmsMode;
+            if (adapter != null) adapter.RestoreColourMode();
+            else if (tv.IsRealHardware) throw new IOException("Ripristino parziale CMS non supportato.");
+            Epoch++;
+            Check();
         }
 
         public void Restore(int[] values) {

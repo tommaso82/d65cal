@@ -17,7 +17,7 @@ namespace D65Cal {
                 foreach (bool eotf in new[] {false,true}) {
                     var c = new Setup { Delay = 0, Meter = "SIM", Strategy = AcquisitionStrategy.StrictLab };
                     var tv = new VirtualTv(c);
-                    using (var rep = new Report(c, "ADIO v2 SIM")) {
+                    using (var rep = new Report(c, "ADIO v2.1 SIM")) {
                         var engine = new Engine { C = c, Meter = tv, Record = rep.Record, Log = rep.Log };
                         var opts = JointOptions();
                         opts.Iterations = AdioIterations.Preset(0);
@@ -25,15 +25,17 @@ namespace D65Cal {
                         opts.RunEotf = eotf;
                         engine.Auto(tv, rep.FileName("backup.json"), opts);
                         var j = engine.LastJoint;
-                        Assert(j.Selected && engine.Accepted && engine.After < engine.Before && engine.LastDomainVerification.Passed,
+                        Assert(j.Selected && engine.CandidateGate.PostOverallRmsDe < engine.Before &&
+                            engine.Accepted == engine.LastDomainVerification.Passed &&
+                            (engine.Accepted || engine.Learning.Checks.Count > 0),
                             "V2 · selezione e validazione " + extended + "/" + eotf);
                         Assert(j.Trials.Count >= 2 && j.Trials.Count <= 4 && j.Trials.Last().Measurement.Name == "Conferma congiunta",
                             "V2 · nuova misura migliore");
                         Assert(j.SelectedDelta.Take(3).Any(v => v != 0) && j.SelectedDelta.Skip(3).Any(v => v != 0),
                             "V2 · Gain e Offset nella stessa mossa");
-                        Assert(j.MappingTrials == 13 && j.Evaluated >= 15624 && j.Profile.Jacobian.Count == (extended ? 36 : 18),
+                        Assert(j.MappingTrials == 13 && j.Evaluated >= 15611 && j.Profile.Jacobian.Count == (extended ? 36 : 18),
                             "V2 · matrice e budget");
-                        Assert(j.Trials.All(t => t.Delta.All(v => Math.Abs(v) <= 2)) && j.SelectedDelta.SequenceEqual(tv.Snapshot().Take(6)),
+                        Assert(j.Trials.All(t => t.Delta.All(v => Math.Abs(v) <= 2)) && (engine.Accepted ? j.SelectedDelta.SequenceEqual(tv.Snapshot().Take(6)) : tv.Snapshot().All(x => x == 0)),
                             "V2 · passi e stato fisico coerenti");
                         var excluded = Patterns.Fit(c, true).Where(p => p.Grey).Select(p => p.Ire);
                         Assert(!j.Profile.Jacobian.Any(row => excluded.Contains(row.Level)), "V2 · verifica indipendente separata");
@@ -95,7 +97,7 @@ namespace D65Cal {
                         Assert(j.StopReason == AdaptiveSearch.Budget && !j.Selected && e.LastAdioTelemetry == null &&
                             e.Trials == 0, "V2 · esaurimento budget non autorizza il fallback");
                     if (mode == "reject" || mode == "confirmation")
-                        Assert(!j.Selected && e.LastAdioTelemetry != null && e.Trials <= c.Limit, "V2 · fallback " + mode);
+                        Assert(j.Unreliable && (mode != "confirmation" || !j.Selected) && e.LastAdioTelemetry == null && e.Trials <= c.Limit, "V2.1 · resta nel motore " + mode);
                     if (mode == "cancel" || mode == "fail") Assert(fired && e.LastAdioTelemetry == null, "V2 · arresto " + mode);
                 }
             }

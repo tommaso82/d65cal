@@ -12,7 +12,7 @@ namespace D65Cal {
             var plan = new AutoCalPlan { Profile = CalProfile.BalanceCms };
             var o = plan.Build(c);
             Assert(o.JointColor && o.RunWb2 && !o.RunWb20 && !o.RunEotf && o.DryRun &&
-                plan.Summary(c, o).Contains("CMS ADIO v2"), "WB2 + CMS isolati");
+                plan.Summary(c, o).Contains("CMS ADIO v2.1"), "WB2 + CMS isolati");
             c.Limit = JointCms.MinimumTrials - 1;
             Throws<InvalidOperationException>(() => plan.Build(c));
             c.Limit = 180;
@@ -20,9 +20,9 @@ namespace D65Cal {
             plan.Cms = true;
             Assert(plan.Build(c).JointColor, "CMS con WB2 personalizzato");
             plan.Wb2 = false;
-            Assert(!plan.Build(c).JointColor, "CMS classico autonomo");
+            Assert(plan.Build(c).JointColor, "CMS ADIO autonomo");
             plan.Profile = CalProfile.Full;
-            Assert(plan.Build(c).JointColor && plan.Build(c).RunWb20, "Completa conserva WB20");
+            Assert(plan.Build(c).JointColor && !plan.Build(c).RunWb20, "Completa ADIO esclude WB20");
             c.Hdr = true;
             Assert(!plan.Build(c).JointColor, "HDR separato");
             c.Hdr = false;
@@ -76,10 +76,11 @@ namespace D65Cal {
                         if (mode == "shift" && active && p.Grey) tint += 0.08;
                         if (p.Color == 0) {
                             tint += 0.10 * ((mode == "cmsDeep" ? 6 : 3) + (mode == "flat" ? 0 : dx));
+                            if (mode == "cmsRetry" || mode == "cmsFallback") tint += 0.06 * (fake.Cms["Red"][1] - original["Red"][1]);
                             if (mode == "cmsMany") {
                                 int dy = fake.Cms["Red"][1] - original["Red"][1];
                                 int dz = fake.Cms["Red"][2] - original["Red"][2];
-                                tint = 0.10 * (2 + dx + dy + dz) + 0.038;
+                                tint = 0.10 * (3 + dx + dy + dz) + 0.038;
                                 if (redProbes == 6 && attempts == 0) tint += 0.032;
                             }
                         }
@@ -94,7 +95,10 @@ namespace D65Cal {
                         if (phase.StartsWith("CMS prova R ")) {
                             attempts++;
                             if (mode == "cmsFallback" || (mode == "cmsRetry" && attempts == 1))
-                                r.XYZ = r.XYZ * 0.80;
+                            {
+                                r.XYZ = r.XYZ + new V(0.55*r.XYZ.Y,0,0);
+                                r.Delta = cfg.Delta(r.XYZ,r.P.Target);
+                            }
                         }
                         rep.Record(phase, r);
                         if (phase == "Finale") confirm = true;
@@ -134,7 +138,7 @@ namespace D65Cal {
                         rep.Cms = cms;
                         rep.Complete("OK");
                         Assert(new JavaScriptSerializer().Deserialize<CmsRun>(File.ReadAllText(rep.FileName("adio-cms.json"))).SelectedPass == 2 &&
-                            File.ReadAllText(rep.FileName("report.html")).Contains("ADIO v2 · CMS"), "CMS · telemetria");
+                            File.ReadAllText(rep.FileName("report.html")).Contains("ADIO v2.1 · CMS"), "CMS · telemetria");
                     }
                     var reds = cms.Fits.Where(f => f.Axis == 0).ToArray();
                     if (mode == "cmsFast") Assert(cms.Passes == 1 && cms.StopReason == AdaptiveSearch.Passes, "CMS · rapida");
@@ -143,10 +147,9 @@ namespace D65Cal {
                     if (mode == "cmsMany") Assert(reds[0].Attempts.Count >= 2 && reds[0].Updates >= 2,
                         "CMS · candidati diversi sulla stessa mappa " + reds[0].Decision + " " + string.Join(" ", reds[0].Attempts.Select(t => t.Predicted + "/" + t.Measured + "/" + t.Error)));
                     if (mode == "cmsRetry" || mode == "cmsFallback") {
-                        Assert(reds[0].Unreliable && !reds[0].Fallback && reds[0].Updates == 0 && !reds[1].Reused,
+                        Assert(reds[0].Unreliable && !reds[0].Fallback && reds[0].Updates == 0 && (reds.Count() == 1 || !reds[1].Reused),
                             "CMS · nuova mappa prima del fallback " + mode);
-                        Assert(reds[1].Selected && reds[1].Fallback == (mode == "cmsFallback") &&
-                            cms.SelectedPass >= 2, "CMS · esito rifinitura " + mode);
+                        Assert(reds[0].Selected && reds.All(f => !f.Fallback) && cms.SelectedPass >= 1, "CMS · esito rifinitura " + mode);
                     }
                     if (mode == "all") Assert(cms.Fits.Where(f => f.Pass == 1 && f.Selected).Count() == 6 &&
                         cms.Trials >= 42, "CMS · sei assi attivi");

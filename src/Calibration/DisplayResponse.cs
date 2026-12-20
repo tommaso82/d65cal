@@ -58,6 +58,7 @@ namespace D65Cal {
     public sealed class ResponseSlope {
         public string Control;
         public int Level, Step;
+        public bool Unresolved, Curved;
         public double DX, DY, DZ, DYPercent, DuMilli, DvMilli, SigmaUvMilli, SigmaY, MidpointErrorUvMilli;
     }
 
@@ -71,6 +72,7 @@ namespace D65Cal {
     public sealed class PredictionCheck {
         public int Level;
         public double X, Y, Z, ErrorUvMilli, ErrorYPct;
+        public double ResidualX, ResidualY, ResidualZ;
     }
 
     public sealed class DisplayResponse {
@@ -80,6 +82,7 @@ namespace D65Cal {
         public List<string> Skipped = new List<string>();
         public List<ResponseScan> Scans = new List<ResponseScan>();
         public List<ResponseSlope> Jacobian = new List<ResponseSlope>();
+        public List<ColourLink> Links = new List<ColourLink>();
         public List<PredictionCheck> Validation = new List<PredictionCheck>();
         public double MaxReturnUvMilli, MaxReturnYPct;
 
@@ -106,6 +109,10 @@ namespace D65Cal {
                 V uv = (Science.UV(b.Vector()) - Science.UV(a.Vector())) * (1000 * k);
                 V mid = (a.Vector() + b.Vector()) * 0.5;
                 Jacobian.Add(new ResponseSlope { Control = axis.Id, Level = a.Level, Step = axis.Radius,
+                    Unresolved = (b.Vector()-a.Vector()).Norm <= 2*Math.Sqrt(a.SigmaY*a.SigmaY+b.SigmaY*b.SigmaY) &&
+                        1000*(Science.UV(b.Vector())-Science.UV(a.Vector())).Norm <= 2*Math.Sqrt(a.SigmaUvMilli*a.SigmaUvMilli+b.SigmaUvMilli*b.SigmaUvMilli),
+                    Curved = Math.Abs(mid.Y-center.Y) > Math.Max(center.Y*0.015,3*center.SigmaY) ||
+                        1000*(Science.UV(mid)-Science.UV(center.Vector())).Norm > Math.Max(1.5,3*center.SigmaUvMilli),
                     DX = d.X, DY = d.Y, DZ = d.Z, DYPercent = 100 * d.Y / center.Y,
                     DuMilli = uv.X, DvMilli = uv.Y, SigmaY = k * Math.Sqrt(a.SigmaY*a.SigmaY + b.SigmaY*b.SigmaY),
                     SigmaUvMilli = k * Math.Sqrt(a.SigmaUvMilli*a.SigmaUvMilli + b.SigmaUvMilli*b.SigmaUvMilli),
@@ -115,7 +122,7 @@ namespace D65Cal {
 
         // Every trial is relative to the same operating point. The caller must restore in finally.
         public void Acquire(IList<ResponseAxis> axes, int[] levels, IEnumerable<string> checkPair,
-            Func<string, int, ResponsePoint> read, Action<int, int, string> progress, CancellationToken stop) {
+            Func<string, int, ResponsePoint> read, Action<int, int, string> progress, CancellationToken stop, bool monitor = false) {
             if (Scans.Count != 0 || axes.Count == 0 || axes.Select(a => a.Id).Distinct().Count() != axes.Count ||
                 levels.Length == 0 || levels.Distinct().Count() != levels.Length || levels.Any(l => l <= 0 || l > 100))
                 throw new ArgumentException("Piano di caratterizzazione non valido.");
@@ -123,7 +130,7 @@ namespace D65Cal {
             Skipped.AddRange(axes.Where(a => a.Radius == 0).Select(a => a.Id));
             if (usable.Length == 0) throw new InvalidOperationException("Nessuna perturbazione simmetrica disponibile.");
             var pair = usable.Where(a => checkPair != null && checkPair.Contains(a.Id)).ToArray();
-            int total = (2 + 2 * usable.Length + (pair.Length == 2 ? 1 : 0)) * levels.Length;
+            int total = (2 + (monitor ? 1 : 0) + 2 * usable.Length + (pair.Length == 2 ? 1 : 0)) * levels.Length;
             int done = 0;
             var state = axes.ToDictionary(a => a.Id, a => a.Center);
             Action<ResponseAxis, int> move = (axis, delta) => {
@@ -146,6 +153,7 @@ namespace D65Cal {
                 return run;
             };
             var baseline = scan("Base");
+            int completed = 0;
             foreach (var a in usable) {
                 move(a, -a.Radius);
                 var minus = scan(a.Id + " -" + a.Radius);
@@ -153,6 +161,7 @@ namespace D65Cal {
                 var plus = scan(a.Id + " +" + a.Radius);
                 move(a, 0);
                 AddColumn(a, minus, plus);
+                if (monitor && ++completed == usable.Length/2) CompareCenter(baseline,scan("Controllo deriva"));
             }
             if (pair.Length == 2) {
                 var delta = new Dictionary<string, int> { { pair[0].Id, 1 }, { pair[1].Id, -1 } };
@@ -162,17 +171,22 @@ namespace D65Cal {
                 foreach (var p in test.Points) {
                     V pred = Predict(p.Level, delta);
                     Validation.Add(new PredictionCheck { Level = p.Level, X = pred.X, Y = pred.Y, Z = pred.Z,
+                        ResidualX = p.X-pred.X, ResidualY = p.Y-pred.Y, ResidualZ = p.Z-pred.Z,
                         ErrorUvMilli = 1000 * (Science.UV(pred) - Science.UV(p.Vector())).Norm,
                         ErrorYPct = 100 * (pred.Y / p.Y - 1) });
                 }
             }
-            foreach (var p in scan("Ritorno").Points) {
+            CompareCenter(baseline,scan("Ritorno"));
+            stop.ThrowIfCancellationRequested();
+            Complete = true;
+        }
+
+        void CompareCenter(ResponseScan baseline, ResponseScan scan) {
+            foreach (var p in scan.Points) {
                 var start = baseline.At(p.Level);
                 MaxReturnUvMilli = Math.Max(MaxReturnUvMilli, 1000 * (Science.UV(p.Vector()) - Science.UV(start.Vector())).Norm);
                 MaxReturnYPct = Math.Max(MaxReturnYPct, Math.Abs(100 * (p.Y / start.Y - 1)));
             }
-            stop.ThrowIfCancellationRequested();
-            Complete = true;
         }
     }
 }

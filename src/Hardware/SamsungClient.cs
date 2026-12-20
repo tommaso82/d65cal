@@ -2825,7 +2825,7 @@ namespace D65Cal {
     // Adapter exposing a real paired & unlocked Samsung TV to the Staged Calibration Engine (IControls).
     // Enforces the core invariant: NO modifiable parameter can EVER be written unless its real original value
     // has been acquired from the TV, validated in-range, persisted to disk (SchemaVersion=2 SHA-256), and reloaded/verified.
-    public sealed class SamsungTvControls : IVerifiedControlSession, IPanelLightProbe, ITargetPanelLight {
+    public sealed partial class SamsungTvControls : ICalibrationContinuity, ILightState, IVerifiedControlSession, IPanelLightProbe, ITargetPanelLight {
         static readonly string[] Wb2Keys = { "R-Gain", "G-Gain", "B-Gain", "R-Offset", "G-Offset", "B-Offset" };
         static readonly string[] CmsAxes = { "Red", "Green", "Blue", "Cyan", "Magenta", "Yellow" };
         static readonly string[] CmsChKeys = { "colorSpace.Red", "colorSpace.Green", "colorSpace.Blue" };
@@ -2860,6 +2860,11 @@ namespace D65Cal {
         bool panelLightTouched, panelLightBound, allowPanelLight, allowTargetLight;
         int panelLightOriginal, panelLightCurrent;
 
+        int? ILightState.InitialLight { get {
+            string raw; int v;
+            return verifiedPreCalBackup != null && verifiedPreCalBackup.Values.TryGetValue("backlight", out raw) &&
+                TryParseInt(raw, out v) ? (int?)v : null;
+        } }
         public ResponseAxis BindPanelLight() { return BindLight(false); }
         public ResponseAxis BindTargetLight() { return BindLight(true); }
 
@@ -3272,14 +3277,16 @@ namespace D65Cal {
                     string.Join(", ", SamsungClient.ComputeMissingExpectedControls(verifiedRec)));
             }
             ValidateBackupCompleteForCalibration(verifiedRec, opts, cfg.Hdr, multipoint);
+            if (opts != null && opts.ConfirmBaseline != null)
+                BeginContinuity(ctxDir, verifiedRec, opts.ConfirmBaseline, log);
             tv.PersistVerifiedBackup(finalRec, Path.Combine(ctxDir, "latest-pre-autocal.json"));
 
             backupIsComplete = true;
             verifiedPreCalBackup = verifiedRec;
             panelLightTouched = panelLightBound = false;
-            allowTargetLight = opts != null && opts.Nits != null && opts.UseJointWb2 && !opts.MapResponse;
+            allowTargetLight = opts != null && opts.Nits != null && (opts.UseJointWb2 || opts.LightOnly) && !opts.MapResponse;
             allowPanelLight = opts != null && (opts.MapPanelLight || allowTargetLight) &&
-                ((opts.MapResponse && opts.DryRun) || (opts.UseJointWb2 && opts.RunWb2 && opts.UseAdioWb2));
+                ((opts.MapResponse && opts.DryRun) || (opts.LightOnly && allowTargetLight) || (opts.UseJointWb2 && opts.RunWb2 && opts.UseAdioWb2));
             ApplySnapshotIntoMemory(fullSnap, true);
 
             if (log != null) {

@@ -64,11 +64,11 @@ namespace D65Cal {
                     else if (mode == "cancel" || mode == "abortAfterWrite") Throws<OperationCanceledException>(run);
                     else run();
                     var n = e.LastNitRun;
-                    bool keep = mode == "apply" || mode == "shift" || mode == "lower" || mode == "warning" || mode == "within";
+                    bool keep = mode == "apply" || mode == "budget" || mode == "shift" || mode == "lower" || mode == "warning" || mode == "within";
                     Assert(e.Accepted == keep, "Nit · esito " + mode + " " + string.Join(" / ", n.Verification) + " " +
                         (e.LastDomainVerification == null ? "" : string.Join(" ", e.LastDomainVerification.RejectionReasons)));
                     Assert(n.Accepted == keep && n.Restored != keep, "Nit · esito registrato " + mode);
-                    Assert(prompts == (mode == "warning" || mode == "declined" || mode == "budget" ? 1 : 0), "Nit · conferma " + mode);
+                    Assert(prompts == (mode == "warning" || mode == "declined" ? 1 : 0), "Nit · conferma " + mode);
                     Assert(c.ActiveGoal == null && c.MeasuredWhite == n.InitialWhite, "Nit · riferimento originale " + mode);
                     Assert(n.Checks.All(x => Math.Abs(x.Light - n.InitialLight) <= NitGoal.Travel) &&
                         n.Maps.Count <= 3 && e.Trials <= c.Limit, "Nit · limiti " + mode);

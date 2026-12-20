@@ -7,6 +7,8 @@ using System.Threading;
 namespace D65Cal {
     public sealed class JointTrial {
         public int[] Delta;
+        public string Source;
+        public bool Empirical, PredictionFailed;
         public double PredictedScore, MeasuredScore, MeasuredDe, MeasuredUv, White, MaxErrorUv, MaxErrorYPct;
         public string Outcome, GuardDetail;
         public ResponseScan Measurement;
@@ -18,13 +20,15 @@ namespace D65Cal {
         public DisplayResponse Profile;
         public bool Reused, Selected, Unreliable, Fallback, AtTarget, Refinement;
         public string StopReason = "Interrotta";
-        public int CandidateLimit, Updates;
+        public int CandidateLimit, Updates, LightMoves;
         public AdioIterations Limits;
         public List<JointRun> Earlier;
         public string Reason = "Interrotta";
         public int Evaluated, MappingTrials, DecisionReads;
         public double InitialScore, InitialDe, InitialUv;
         public ResponseScan Baseline, ProfileCheck;
+        public List<JointTrial> Probes = new List<JointTrial>();
+        public string Winner;
         public List<JointTrial> Trials = new List<JointTrial>();
         public int[] SelectedDelta;
     }
@@ -43,7 +47,7 @@ namespace D65Cal {
         readonly JointRun run;
         readonly CancellationToken stop;
         readonly HashSet<int> visited = new HashSet<int>();
-        readonly int[] actual;
+        readonly int[] actual, support;
         readonly int combinations;
         readonly Score initial;
         readonly ResponseScan guardOrigin;
@@ -76,6 +80,7 @@ namespace D65Cal {
             setup = cfg; guards = limits; white = w0; axes = controls; levels = grid; run = trace; stop = token;
             whiteIndex = Array.IndexOf(levels, 100);
             actual = new int[axes.Length];
+            support = axes.Select(a => a.Radius).ToArray();
             targets = levels.Select(l => Patterns.Gray(cfg, l).Target).ToArray();
             origin = levels.Select(l => run.Baseline.At(l).Vector()).ToArray();
             slopes = levels.Select(l => new V[axes.Length]).ToArray();
@@ -87,7 +92,8 @@ namespace D65Cal {
                 for (int i = 0; i < levels.Length; i++) {
                     var c = run.Profile.Jacobian.Single(x => x.Control == axes[j].Id && x.Level == levels[i]);
                     if (c.Step != axes[j].Radius) throw new InvalidOperationException("Passo diverso dalla mappa.");
-                    slopes[i][j] = new V(c.DX, c.DY, c.DZ);
+                    if (c.Curved) support[j] = 1;
+                    slopes[i][j] = c.Unresolved ? new V() : new V(c.DX, c.DY, c.DZ);
                     noise[i,j] = c.SigmaUvMilli * c.SigmaUvMilli;
                 }
             }
@@ -109,6 +115,7 @@ namespace D65Cal {
             bool relative = setup.ActiveGoal != null;
             double w = relative ? values[whiteIndex].Y : white;
             double start = relative ? origin[whiteIndex].Y : white;
+            double guardWhite = relative && guardOrigin != null ? guardOrigin.At(100).Y : start;
             if (relative && (!(w > 5) || Math.Abs(w / start - 1) > 0.15)) return new Score();
             for (int i = 0; i < levels.Length; i++) {
                 V v = values[i];
@@ -116,7 +123,7 @@ namespace D65Cal {
                 V baseline = guardOrigin == null ? origin[i] : guardOrigin.At(levels[i]).Vector();
                 if (relative) {
                     v = v * (setup.EffectiveWhite / w);
-                    baseline = baseline * (setup.EffectiveWhite / start);
+                    baseline = baseline * (setup.EffectiveWhite / guardWhite);
                 }
                 double err = 100 * (v.Y / targets[i].Y - 1);
                 double pre = 100 * (baseline.Y / targets[i].Y - 1);
@@ -161,9 +168,10 @@ namespace D65Cal {
                     int r = axes[j].Radius, radix = 2 * r + 1;
                     delta[j] = value % radix - r;
                     value /= radix;
+                    if (Math.Abs(delta[j]) > support[j]) { changed = -1; break; }
                     if (delta[j] != 0) changed++;
                 }
-                if (changed == 0) continue;
+                if (changed <= 0) continue;
                 run.Evaluated++;
                 double variance = 0;
                 for (int i = 0; i < levels.Length; i++) {
@@ -178,8 +186,17 @@ namespace D65Cal {
                 if (!score.Allowed || !(score.De < initial.De && score.Uv < initial.Uv)) continue;
                 double cost = score.Loss + 0.20 * Math.Sqrt(variance / levels.Length) + 0.01 * changed;
                 if (!(cost < rank)) continue;
+                foreach (var link in run.Profile.Links) {
+                    if (link.Slopes.Count != axes.Length) continue;
+                    V next = link.Origin;
+                    for (int j = 0; j < delta.Length; j++) next += link.Slopes[j]*delta[j];
+                    // Do not veto WB on an extrapolated colour response.
+                    if (Reading.ValidXYZ(next) && next.Y > 0)
+                        cost += Math.Min(0.15,0.04*Math.Max(0,setup.Delta(next,link.Target)-link.Baseline));
+                }
+                if (!(cost < rank)) continue;
                 bestCode = code; rank = cost;
-                result = new JointTrial { Delta = (int[])delta.Clone(), PredictedScore = score.Loss };
+                result = new JointTrial { Source = "Modello", Delta = (int[])delta.Clone(), PredictedScore = score.Loss };
                 for (int i = 0; i < levels.Length; i++)
                     result.Predictions.Add(new PredictionCheck { Level = levels[i], X = pred[i].X, Y = pred[i].Y, Z = pred[i].Z });
             }
@@ -198,7 +215,7 @@ namespace D65Cal {
 
         // Damped secant correction on the measured direction, including cross responses.
         // The fit remains local to this run. An outlier never updates the model.
-        bool Observe(JointTrial trial, double best, bool update) {
+        bool Observe(JointTrial trial, double best, bool update, bool confirming = false) {
             var scan = trial.Measurement;
             stop.ThrowIfCancellationRequested();
             var measured = levels.Select(l => scan.At(l).Vector()).ToArray();
@@ -207,19 +224,23 @@ namespace D65Cal {
             trial.MeasuredScore = score.Loss; trial.MeasuredDe = score.De; trial.MeasuredUv = score.Uv;
             trial.White = scan.At(100).Y;
             var residual = new V[levels.Length];
-            for (int i = 0; i < levels.Length; i++) {
+            for (int i = 0; i < trial.Predictions.Count; i++) {
                 var p = trial.Predictions[i];
                 V prediction = new V(p.X, p.Y, p.Z);
                 residual[i] = measured[i] - prediction;
+                p.ResidualX = residual[i].X; p.ResidualY = residual[i].Y; p.ResidualZ = residual[i].Z;
                 p.ErrorUvMilli = 1000 * (Science.UV(prediction) - Science.UV(measured[i])).Norm;
                 p.ErrorYPct = 100 * (prediction.Y / measured[i].Y - 1);
                 trial.MaxErrorUv = Math.Max(trial.MaxErrorUv, p.ErrorUvMilli);
                 trial.MaxErrorYPct = Math.Max(trial.MaxErrorYPct, Math.Abs(p.ErrorYPct));
             }
             if (!(trial.MaxErrorUv <= 2 && trial.MaxErrorYPct <= 2)) {
-                trial.Outcome = "Previsione inattendibile"; return false;
+                trial.PredictionFailed = true;
+                if (confirming) { trial.Outcome = "Misura non ripetibile"; return false; }
+                run.Unreliable = true;
+                update = false;
             }
-            if (update) {
+            if (update && !trial.Empirical) {
                 for (int i = 0; i < levels.Length; i++)
                     AdaptiveSearch.Update(slopes[i], trial.Delta, residual[i]);
                 run.Updates++;
@@ -245,8 +266,37 @@ namespace D65Cal {
             return true;
         }
 
-        public bool Search(int limit, Func<string, ResponseScan> read) {
+        int Code(int[] d) {
+            int code = 0;
+            for (int i = d.Length - 1; i >= 0; i--) {
+                int r = axes[i].Radius;
+                if (Math.Abs(d[i]) > r) return -1;
+                code = code * (2*r + 1) + d[i] + r;
+            }
+            return code;
+        }
+
+        internal void Exclude(int[] native) {
+            if (native.Length == axes.Length)
+                visited.Add(Code(native.Select((v,i) => v - axes[i].Center).ToArray()));
+        }
+
+        JointTrial BestProbe() {
             JointTrial best = null;
+            // Reused slopes are a prior. Old readings never compete with live measurements.
+            if (run.Reused) return null;
+            foreach (var scan in run.Profile.Scans) {
+                var d = axes.Select(a => scan.State[a.Id] - a.Center).ToArray();
+                if (d.All(v => v == 0)) continue;
+                visited.Add(Code(d));
+                var probe = new JointTrial { Delta = d, Measurement = scan, Empirical = true, Source = scan.Name };
+                run.Probes.Add(probe);
+                if (Observe(probe, startingLoss, false) && (best == null || probe.MeasuredScore < best.MeasuredScore)) best = probe;
+            }
+            return best;
+        }
+
+        public bool Search(int limit, Func<string, ResponseScan> read) {
             int misses = 0;
             run.CandidateLimit = limit;
             run.StopReason = limit < run.Limits.Candidates ? AdaptiveSearch.Budget : AdaptiveSearch.Candidates;
@@ -255,24 +305,33 @@ namespace D65Cal {
                 run.Reason = run.StopReason = AdaptiveSearch.Target;
                 return false;
             }
+            JointTrial best = BestProbe();
+            int[] hi = support, lo = hi.Select(v => -v).ToArray();
             for (int n = 1; n <= limit; n++) {
+                if (best != null && AtTarget(best.Measurement)) { run.StopReason = AdaptiveSearch.Target; break; }
                 double threshold = best == null ? startingLoss : best.MeasuredScore;
-                var trial = Next(threshold);
+                var trial = run.Unreliable ? null : Next(threshold);
                 if (trial == null) {
-                    run.StopReason = misses > 0 ? AdaptiveSearch.Noise : AdaptiveSearch.Exhausted;
-                    break;
+                    // Confirm a trusted edge solution before moving the box.
+                    if (best != null && !run.Unreliable && best.Delta.Where((v,k) => hi[k] > 0 && Math.Abs(v) == hi[k]).Any()) {
+                        run.StopReason = "Bordo della mappa"; break;
+                    }
+                    int[] d = AdaptiveSearch.Neighbor(best == null ? new int[axes.Length] : best.Delta,
+                        lo, hi, x => visited.Contains(Code(x)));
+                    if (d == null) { run.StopReason = AdaptiveSearch.Exhausted; break; }
+                    visited.Add(Code(d));
+                    trial = new JointTrial { Delta = d, Source = "Vicinato", Empirical = true };
                 }
                 run.Trials.Add(trial);
                 Apply(trial.Delta);
-                trial.Measurement = read("Prova congiunta " + n);
+                trial.Measurement = read((trial.Empirical ? "Prova empirica " : "Prova congiunta ") + n);
                 if (Observe(trial, threshold, true)) {
                     best = trial;
                     misses = 0;
                     if (AtTarget(trial.Measurement)) { run.StopReason = AdaptiveSearch.Target; break; }
-                } else if (!(trial.MaxErrorUv <= 2 && trial.MaxErrorYPct <= 2)) {
-                    run.Unreliable = true;
+                } else if (trial.PredictionFailed) {
+                    misses = 0;
                     run.StopReason = AdaptiveSearch.Model;
-                    break;
                 } else if (++misses >= AdaptiveSearch.MaxMisses) {
                     run.StopReason = AdaptiveSearch.Stalled;
                     break;
@@ -280,12 +339,13 @@ namespace D65Cal {
             }
             if (best != null) {
                 Apply(best.Delta);
-                var confirm = new JointTrial { Delta = best.Delta, PredictedScore = best.MeasuredScore,
+                var confirm = new JointTrial { Source = "Conferma", Delta = best.Delta, PredictedScore = best.MeasuredScore,
                     Predictions = best.Measurement.Points.Select(p => new PredictionCheck { Level = p.Level,
                         X = p.X, Y = p.Y, Z = p.Z }).ToList() };
                 run.Trials.Add(confirm);
                 confirm.Measurement = read("Conferma congiunta");
-                if (Observe(confirm, startingLoss, false)) {
+                if (Observe(confirm, startingLoss, false, true)) {
+                    run.Winner = best.Source;
                     run.SelectedDelta = (int[])best.Delta.Clone();
                     run.AtTarget = AtTarget(confirm.Measurement);
                     if (run.AtTarget) run.StopReason = AdaptiveSearch.Target;
@@ -293,7 +353,7 @@ namespace D65Cal {
                     run.Reason = "Configurazione congiunta riconfermata · " + run.StopReason;
                     return run.Selected = true;
                 }
-                run.Unreliable = !(confirm.MaxErrorUv <= 2 && confirm.MaxErrorYPct <= 2);
+                run.Unreliable |= !(confirm.MaxErrorUv <= 2 && confirm.MaxErrorYPct <= 2);
                 run.StopReason = run.Unreliable ? AdaptiveSearch.Model : "Conferma insufficiente";
             }
             Apply(new int[axes.Length]);

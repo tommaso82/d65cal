@@ -2320,6 +2320,9 @@ namespace D65Cal {
                             report.RebasePre(rows);
                             Dispatcher.Invoke(() => { preReadings.Clear(); preReadings.AddRange(rows); });
                         };
+                        if (realTv) opts.ConfirmBaseline = message => ShowSafeDialog(() =>
+                            MessageBox.Show(this, message, "AutoCal · sessione precedente non certificata", MessageBoxButton.YesNo,
+                                MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes);
                         if (opts.AskBeforeKeep) engine.ConfirmKeep = message => ShowSafeDialog(() =>
                             MessageBox.Show(this, message, "AutoCal · conferma risultato", MessageBoxButton.YesNo,
                                 MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes);
@@ -2352,8 +2355,8 @@ namespace D65Cal {
                         engine.Progress = prog => Dispatcher.BeginInvoke(new Action(() => {
                             txtAutoStage.Text = prog.Stage + " · " + prog.Detail;
                             if (prog.Stage == "Mappa SDR") explanation.Text = "Misuro come ogni controllo cambia i diversi livelli di grigio.";
-                            else if (prog.Stage == "CMS ADIO v2") explanation.Text = "Misuro le interazioni RGB e ricontrollo i sei colori e il bianco.";
-                            else if (prog.Stage == "ADIO v2") explanation.Text = "Confronto la risposta reale con la previsione della mappa.";
+                            else if (prog.Stage == "CMS ADIO v2.1") explanation.Text = "Misuro le interazioni RGB e ricontrollo i sei colori e il bianco.";
+                            else if (prog.Stage == "ADIO v2.1") explanation.Text = "Confronto la risposta reale con la previsione della mappa.";
                             else if (prog.Stage == "Pre-Calibrazione") explanation.Text = "Queste patch restano escluse dalla scelta delle regolazioni.";
                             else if (prog.Stage == "Verifica Post-Calibrazione") explanation.Text = "Verifico grigi, colori e luminanza su una serie indipendente.";
                             else if (prog.Stage == "Ripristino TV") explanation.Text = "Ripristino i valori del backup e controllo la rilettura.";
@@ -2414,13 +2417,16 @@ namespace D65Cal {
                                 txtAutoStage.Text = engine.ReviewDecision ?? (engine.Accepted ? "Calibrazione completata e accettata" : (dryRun ? "Dry-run completato · ripristinato" : "Ripristinato · miglioramento insufficiente"));
                                 explanation.Text = engine.LastNitRun != null && engine.LastNitRun.Verification.Count > 0
                                     ? engine.LastNitRun.Verification.Last() : "";
-                                if (!engine.Accepted && !dryRun && opts.UseAdioWb2 && engine.LastDomainVerification != null) {
+                                if (!engine.Accepted && !dryRun && (opts.UseAdioWb2 || opts.JointSession) && engine.LastDomainVerification != null) {
                                     string reasons = string.Join(" · ", engine.LastDomainVerification.RejectionReasons);
                                     txtAutoStage.ToolTip = reasons;
                                     if (reasons.Length > 0) {
                                         AddLog("Ripristino · " + reasons);
                                         explanation.Text = engine.LastDomainVerification.RejectionReasons[0];
                                     }
+                                } else if (engine.Learning != null && engine.Learning.Checks.Count > 0) {
+                                    txtAutoStage.ToolTip = string.Join("\n", engine.Learning.Checks);
+                                    explanation.Text = engine.Learning.Checks[0];
                                 } else txtAutoStage.ToolTip = null;
                                 txtAutoStats.Text = string.Format(CultureInfo.InvariantCulture, "RMS {0:F4} → {1:F4} · {2} prove ({3} patch)", engine.Before, engine.After, engine.Trials, engine.PatchReads);
                                 pbAuto.Value = 100;
@@ -2431,6 +2437,7 @@ namespace D65Cal {
                             throw;
                         } finally {
                             report.Response = engine.LastResponse;
+                            report.Learning = engine.Learning;
                             report.Joint = engine.LastJoint;
                             report.Cms = engine.LastCms;
                             report.NitRun = engine.LastNitRun;
@@ -2497,7 +2504,8 @@ namespace D65Cal {
                 engine.Display = p => {
                     Dispatcher.Invoke(() => surface.PaintPatch(p));
                     report.Log("DXGI " + p.Name + " · RGB " + p.Codes);
-                    if (ct.WaitHandle.WaitOne(cfg.Delay)) ct.ThrowIfCancellationRequested();
+                    int settle = engine.Learning == null ? cfg.Delay : engine.Learning.SettleMs(cfg,p);
+                    if (ct.WaitHandle.WaitOne(settle)) ct.ThrowIfCancellationRequested();
                 };
                 engine.CoolDown = () => {
                     var black = cfg.Clone();

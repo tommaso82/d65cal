@@ -28,7 +28,7 @@ namespace D65Cal {
             Assert(opts.UseAdioWb2 && !opts.UseJointWb2 && !opts.RunCms && !opts.RunEotf && opts.Nits == null, "Profilo rapido");
             form.Profile = CalProfile.Grayscale;
             opts = form.Build(c);
-            Assert(opts.RunWb2 && opts.RunWb20 && opts.RunEotf && !opts.RunCms, "Scala di grigi");
+            Assert(opts.RunWb2 && !opts.RunWb20 && opts.ProbeCurve && opts.RunEotf && !opts.RunCms, "Scala di grigi");
             form.Profile = CalProfile.Full;
             Assert(form.Build(c).RunCms, "Completa");
             form.Profile = CalProfile.Map;
