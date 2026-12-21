@@ -15,7 +15,10 @@ namespace D65Cal {
         WrapPanel customStages, nitLimits, iterationFields;
         TextBlock destination, preview, explanation;
         Button startCal;
-        Expander advancedCal;
+        Expander advancedCal, cmsAdvanced;
+        CheckBox cmsWarningsOnly;
+        ComboBox[] cmsModes;
+        TextBox[] cmsThresholds;
         bool updatingPlan;
 
         static void Visible(UIElement item, bool show) {
@@ -118,14 +121,66 @@ namespace D65Cal {
             };
         }
 
+        Expander BuildCmsControls() {
+            var body = new StackPanel();
+            var actions = new WrapPanel();
+            cmsWarningsOnly = ToggleField(actions,"Rendi tutti i veto qualitativi CMS non bloccanti");
+            var reset = new Button { Content = "Ripristina valori CMS", Margin = new Thickness(6,0,0,0) };
+            actions.Children.Add(reset);
+            body.Children.Add(actions);
+            var rules = new CmsPolicy().Rules;
+            cmsModes = new ComboBox[rules.Length];
+            cmsThresholds = new TextBox[rules.Length];
+            var fields = new WrapPanel();
+            for (int i = 0; i < rules.Length; i++) {
+                var row = new StackPanel { Orientation = Orientation.Horizontal };
+                cmsModes[i] = Choice(row,rules[i].Name,219,"Disattivato","Avviso","Bloccante");
+                cmsModes[i].SelectedIndex = (int)rules[i].Mode;
+                cmsThresholds[i] = NumberField(row,"Soglia",rules[i].Threshold.ToString("G"),65);
+                fields.Children.Add(row);
+            }
+            reset.Click += (sender,args) => {
+                updatingPlan = true;
+                try {
+                    cmsWarningsOnly.IsChecked = false;
+                    for (int i = 0; i < rules.Length; i++) {
+                        cmsModes[i].SelectedIndex = (int)rules[i].Mode;
+                        cmsThresholds[i].Text = rules[i].Threshold.ToString("G");
+                    }
+                } finally { updatingPlan = false; }
+                UpdatePlan();
+            };
+            body.Children.Add(fields);
+            body.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap, Text =
+                "Le soglie valgono per la sessione. Il rumore può aumentare il margine. " +
+                "Restano attivi i controlli tecnici e la verifica del ripristino." });
+            return new Expander { Header = "CMS 2.2 · soglie e veto", Content = body };
+        }
+
+        CmsPolicy ReadCmsControls() {
+            var policy = new CmsPolicy { WarningsOnly = cmsWarningsOnly.IsChecked == true };
+            var rules = policy.Rules;
+            for (int i = 0; i < rules.Length; i++) {
+                var rule = rules[i];
+                rule.Mode = (CmsMode)cmsModes[i].SelectedIndex;
+                cmsThresholds[i].IsEnabled = rule.Mode != CmsMode.Off;
+                if (rule.Mode == CmsMode.Off) continue;
+                if (!double.TryParse(cmsThresholds[i].Text.Trim().Replace(',','.'),NumberStyles.AllowDecimalPoint,
+                    CultureInfo.InvariantCulture,out rule.Threshold) || !(rule.Threshold >= 0) || double.IsInfinity(rule.Threshold))
+                    throw new FormatException("Controlla la soglia per " + rule.Name + ".");
+            }
+            return policy;
+        }
+
         CalibrationOptions OptionsFor(Setup cfg, AutoCalPlan plan) {
             if (!plan.Experimental && plan.Motor(cfg) == CalEngine.Joint && (plan.HasWb || plan.HasCms)) {
                 plan.Iterations = new AdioIterations {
-                    Candidates = IterationValue(calCandidates, 1, 20), WbPasses = plan.HasWb ? IterationValue(nitPasses, 1, 5) : 1,
+                    Candidates = IterationValue(calCandidates, 1, 20), WbPasses = plan.HasWb && !plan.Combined22(cfg) ? IterationValue(nitPasses, 1, 5) : 1,
                     CmsPasses = plan.HasCms ? IterationValue(calCmsPasses, 1, 5) : 1,
                     Refinements = IterationValue(calRefinements, 0, 3), Minutes = IterationValue(nitMinutes, 1, 180)
                 };
             }
+            if (plan.HasCms && plan.Motor(cfg) == CalEngine.Joint) plan.CmsSettings = ReadCmsControls();
             if (plan.UsesGoal(cfg)) plan.Goal = ReadNitGoal(plan.Light);
             var opts = plan.Build(cfg);
             if (!plan.Experimental && opts.UseJointWb2 && opts.Nits == null) opts.PreviousMap = previousMap;
@@ -189,13 +244,15 @@ namespace D65Cal {
                 ShowField(nitHigh, canTarget && plan.Light == LightChoice.Range);
                 bool motor = plan.Profile == CalProfile.Custom || plan.Profile == CalProfile.OnlyCms || plan.HasWb;
                 ((ComboBoxItem)calSolver.Items[(int)CalEngine.Adaptive]).IsEnabled = plan.HasWb;
-                ShowField(calRb, plan.Experimental);
+                bool combined = plan.Combined22(setup);
+                ShowField(calRb, plan.Experimental || combined);
+                Visible(cmsAdvanced,joint && plan.HasCms);
                 ShowField(calSolver, !plan.Experimental && motor && !setup.Hdr && plan.Profile != CalProfile.Quick && plan.Profile != CalProfile.GammaWb);
-                ShowField(calGrid, (!plan.Experimental && joint && plan.HasWb) || plan.Map);
+                ShowField(calGrid, (!plan.Experimental && !combined && joint && plan.HasWb) || plan.Map);
                 Visible(probeMap, plan.Map && setup.Hardware);
                 Visible(measureBlack, !plan.Map && !setup.Hdr && setup.RelativeSdr && !setup.OverrideSdrBlack);
                 ShowField(calDepth, !plan.Experimental && joint && (plan.HasWb || plan.HasCms));
-                ShowField(nitPasses, joint && plan.HasWb);
+                ShowField(nitPasses, joint && plan.HasWb && !combined);
                 Visible(iterationFields, !plan.Experimental && joint && (plan.HasWb || plan.HasCms));
                 ShowField(calCmsPasses, joint && plan.HasCms);
                 Visible(nitLimits, plan.UsesGoal(setup));
@@ -260,11 +317,11 @@ namespace D65Cal {
 
             var advanced = new StackPanel();
             var choices = new WrapPanel();
-            calSolver = Choice(choices, "Motore", 165, "ADIO v2.1 · congiunto", "ADIO v1.2", "Classico");
+            calSolver = Choice(choices, "Motore", 165, "ADIO · congiunto", "ADIO v1.2", "Classico");
             calGrid = Choice(choices, "Livelli della mappa", 170, "6 · estesa", "3 · base");
             measureBlack = ToggleField(choices, "Rimisura il nero finale");
             probeMap = ToggleField(choices, "Prova luce ±1 se disponibile");
-            calDepth = Choice(choices, "Ricerca ADIO v2.1", 140, "Rapida", "Bilanciata", "Approfondita", "Personalizzata");
+            calDepth = Choice(choices, "Ricerca ADIO", 140, "Rapida", "Bilanciata", "Approfondita", "Personalizzata");
             advanced.Children.Add(choices);
             nitLimits = new WrapPanel();
             nitTol = NumberField(nitLimits, "Tolleranza ± nit", "2", 92);
@@ -287,6 +344,8 @@ namespace D65Cal {
             calDepth.SelectionChanged += (s,e) => SetDepth();
             calDepth.SelectedIndex = 1;
             advanced.Children.Add(iterationFields);
+            cmsAdvanced = BuildCmsControls();
+            advanced.Children.Add(cmsAdvanced);
             advancedCal = new Expander { Header = "Impostazioni avanzate", Content = advanced, Margin = new Thickness(0,3,0,4) };
             advancedCal.SetResourceReference(Control.ForegroundProperty, "TextSecondary");
             top.Children.Add(advancedCal);

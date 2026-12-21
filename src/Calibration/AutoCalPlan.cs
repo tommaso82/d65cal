@@ -1,6 +1,7 @@
 // D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: GPL-3.0-or-later
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace D65Cal {
     internal enum CalProfile { Balance, Quick, Grayscale, Full, Custom, Map, BalanceCms, OnlyCms, OnlyLight, Gamma, GammaWb, ExperimentalWb }
@@ -17,6 +18,10 @@ namespace D65Cal {
         internal bool Eotf, Wb2 = true, Wb20, Cms, Extended, ProbeMap, PostBlack;
         internal NitGoal Goal;
         internal AdioIterations Iterations = AdioIterations.Preset(1);
+        internal CmsPolicy CmsSettings = new CmsPolicy();
+        internal bool Combined22(Setup cfg) {
+            return Profile == CalProfile.BalanceCms && Motor(cfg) == CalEngine.Joint && cfg.RelativeSdr;
+        }
         internal int RbIterations = 2;
         internal bool Experimental { get { return Profile == CalProfile.ExperimentalWb; } }
         internal bool Map { get { return Profile == CalProfile.Map; } }
@@ -79,6 +84,12 @@ namespace D65Cal {
                 o.Iterations.Refinements = 0;
                 o.ValidateExperimental(cfg);
             } else if (o.JointSession) o.Iterations = Iterations.Snapshot();
+            if (o.JointColor) o.Cms22 = CmsSettings.Snapshot();
+            if (Combined22(cfg)) {
+                o.RbIterations = RbIterations;
+                o.MapExtended = true;
+                o.ValidateExperimental(cfg);
+            }
             if (o.JointColor && cfg.Limit < o.MinimumCmsTrials)
                 throw new InvalidOperationException(JointCms.BudgetMessage(o.MinimumCmsTrials));
             if (UsesGoal(cfg)) {
@@ -102,7 +113,7 @@ namespace D65Cal {
                 steps.Add("mappa " + (o.MapExtended ? "20/30/50/80/90/100%" : "30/80/100%"));
                 if (o.MapPanelLight) steps.Add("luce ±1 se disponibile");
             }
-            if (Experimental) {
+            if (o.RbIterations.HasValue) {
                 steps.Add("ADIO 2.2 · WB2 RGB");
                 if (o.RbIterations > 0) steps.Add("fino a " + o.RbIterations + " iterazioni RB a verde fisso");
                 steps.Add("nuova mappa RGB ±2");
@@ -110,23 +121,28 @@ namespace D65Cal {
             } else if (!Map && o.RunWb2) steps.Add("WB2 " + (o.UseJointWb2 ? "ADIO v2.1" : o.UseAdioWb2 ? "ADIO v1.2" : "classico"));
             if (o.UseJointWb2) steps.Add("retroilluminazione fissa");
             if (o.RunWb20) steps.Add("WB20");
-            if (o.RunCms) steps.Add(o.JointColor ? "CMS ADIO v2.1 (max " + o.Iterations.CmsPasses + " passaggi)" : "CMS classico");
+            if (o.RunCms) steps.Add(o.JointColor ? "CMS ADIO 2.2 (max " + o.Iterations.CmsPasses + " passaggi)" : "CMS classico");
             if (!Map) steps.Add((o.MeasurePostBlack ? "verifica e nero" : "verifica") + (o.JointColor ? " con ColorChecker 24" : ""));
             steps.Add(o.DryRun ? "ripristino" : o.AskBeforeKeep ? "conferma manuale" :
                 Result == CalResult.Review ? "chiedi sui compromessi" : "mantieni solo se conforme");
             int axes = o.MapPanelLight ? 7 : 6;
             int patches = (3 + 2*axes + (o.UseJointWb2 && o.MapExtended ? 1 : 0)) * (o.MapExtended ? 6 : 3);
-            if (o.UseJointWb2 && o.JointColor) patches += (2 + 2*axes) * (o.MapExtended ? 3 : 1);
+            if (o.UseJointWb2 && o.JointColor && !o.RbIterations.HasValue) patches += (2 + 2*axes) * (o.MapExtended ? 3 : 1);
             string detail = "";
             if (g != null) {
                 detail = g.Description();
             } else if (Map || o.UseJointWb2) {
                 detail = "Fino a " + patches + " patch per mappa · Gain e Offset RGB ±2";
             }
-            if (o.FixedWbPolicy) detail += " · limiti finali · bianco ±5%, errore Y +2 pp, EOTF +1,5 pp";
+            if (o.FixedWbPolicy && !o.JointColor) detail += " · limiti finali · bianco ±5%, errore Y +2 pp, EOTF +1,5 pp";
             if (o.ProbeCurve) detail += " · gamma e ombre temporanei";
-            if (o.JointColor && o.UseJointWb2) detail += " · sonde colore incrociate";
-            if (Experimental) detail += " · ricerca max " + o.Iterations.Minutes + " min";
+            if (o.JointColor && o.UseJointWb2 && !o.RbIterations.HasValue) detail += " · sonde colore incrociate";
+            if (o.Cms22 != null) {
+                detail += (detail == "" ? "" : " · ") + "CMS OFAT ±3";
+                if (!o.Cms22.Rules.Any(o.Cms22.Blocks)) detail += " · veto CMS non bloccanti";
+                if (!o.UseJointWb2) detail += " · ricerca max " + o.Iterations.Minutes + " min";
+            }
+            if (o.RbIterations.HasValue) detail += " · ricerca max " + o.Iterations.Minutes + " min";
             else if (o.UseJointWb2) {
                 var it = o.Iterations;
                 detail += " · max " + it.Candidates + " candidati per mappa" + (o.RunCms ? " e per colore" : "") +

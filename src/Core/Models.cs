@@ -1044,12 +1044,9 @@ namespace D65Cal {
             return res;
         }
 
-        public static DomainVerificationResult EvaluateDomainGate(
+        internal static DomainVerificationResult MeasureDomains(
             Setup baseSetup, PhotometricAnchor preAnchor, PhotometricAnchor postAnchor,
-            IEnumerable<Reading> preReadings, IEnumerable<Reading> postReadings,
-            DomainGateCriteria criteria) {
-            var inv = System.Globalization.CultureInfo.InvariantCulture;
-            var crit = criteria ?? DomainGateCriteria.AdioSdrV1PreRegistered();
+            IEnumerable<Reading> preReadings, IEnumerable<Reading> postReadings) {
             var res = new DomainVerificationResult {
                 Photometry = ComputePhotometricDecomposition(baseSetup, preAnchor, postAnchor, preReadings, postReadings)
             };
@@ -1112,6 +1109,16 @@ namespace D65Cal {
                 res.PostColorNoise = Math.Sqrt(postColors.Average(r => r.Noise * r.Noise));
             }
 
+            return res;
+        }
+
+        public static DomainVerificationResult EvaluateDomainGate(
+            Setup baseSetup, PhotometricAnchor preAnchor, PhotometricAnchor postAnchor,
+            IEnumerable<Reading> preReadings, IEnumerable<Reading> postReadings,
+            DomainGateCriteria criteria) {
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            var crit = criteria ?? DomainGateCriteria.AdioSdrV1PreRegistered();
+            var res = MeasureDomains(baseSetup, preAnchor, postAnchor, preReadings, postReadings);
             // 1. Photometric guards (SDR Relative Y)
             bool enforceSdrPhoto = crit.EnforcePhotometricGuards && baseSetup != null && !baseSetup.Hdr;
             if (!enforceSdrPhoto) {

@@ -102,7 +102,7 @@ namespace D65Cal {
             probeLight = null;
             Learning = new AdioSession { Context = context, Conditions = C.AcquisitionKey(), Setup = C,
                 Backup = tx.Identity, Black = C.BlackReferenceLabel, FixedLight = tx.InitialLight,
-                CrossChecks = opts.JointColor && opts.UseJointWb2 && opts.AdioGuards == null,
+                CrossChecks = opts.JointColor && !opts.RbIterations.HasValue && opts.UseJointWb2 && opts.AdioGuards == null,
                 UncertainBlack = C.IsBt1886 && (C.BlackFallback || C.BlackBelowFloor ||
                     (C.RelativeSdr && !C.OverrideSdrBlack && C.EffectiveBlack < C.Floor)) };
             if (Learning.UncertainBlack) {
@@ -171,7 +171,10 @@ namespace D65Cal {
                         report(string.Format(CultureInfo.InvariantCulture,"Grigi ΔE00 medio {0:F2}, massimo {1:F2}",mean,max),
                             !fixedWb && exceeds);
                 }
-                if (opts.JointColor && gamut.Count == 6) {
+                if (opts.Cms22 != null && LastCms.PreCmsRestored) {
+                    if (opts.JointCmsOnly) report("CMS non applicato · " + LastCms.StopReason,true);
+                    else report("Solo WB · " + LastCms.StopReason,false);
+                } else if (opts.JointColor && gamut.Count == 6) {
                     double mean = gamut.Average(r => r.Delta), max = gamut.Max(r => r.Delta);
                     if (mean > 1.5 || max > 3)
                         report(string.Format(CultureInfo.InvariantCulture,"Gamut ΔE00 medio {0:F2}, massimo {1:F2}",mean,max),

@@ -37,7 +37,7 @@ namespace D65Cal {
                 Tuple.Create("Calibrazione automatica",
                     "AutoCal apre il piano. Meter determina la destinazione. Per la TV seleziona la sonda con pattern HDMI e sblocca le scritture in Display.\n" +
                     "Il profilo iniziale in SDR Relative Y misura il bianco al 100% e lo mantiene come obiettivo, con luce regolabile di ±6 tacche. Puoi anche impostare un valore o una fascia.\n" +
-                    "WB2 + CMS con ADIO v2.1 regola prima il bianco, poi i sei colori, senza WB20. La verifica comprende ColorChecker 24.\n" +
+                    "WB2 + CMS con ADIO 2.2 regola prima il bianco, poi i sei colori, senza WB20. La verifica comprende ColorChecker 24.\n" +
                     "Solo WB2 e Solo CMS lasciano fissa la luce. Mappa gamma e ombre usa variazioni temporanee e ripristina i registri. ADIO v1.2 è una scelta manuale per il WB2.\n" +
                     "Al termine indica cosa fare del risultato. Anche Ripristina sempre modifica temporaneamente la TV. Controlla la certificazione di ripristino nel report."),
                 Tuple.Create("Metrologia SDR (Relative Y) & HDR10 (BT.2408)",

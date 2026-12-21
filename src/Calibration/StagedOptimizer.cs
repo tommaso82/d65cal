@@ -13,6 +13,7 @@ namespace D65Cal {
         public bool RunWb2;
         public bool RunWb20;
         public bool RunCms;
+        public CmsPolicy Cms22;
         public bool JointCmsOnly, LightOnly, ProbeCurve;
         internal bool JointColor { get { return (UseJointWb2 || JointCmsOnly) && RunCms; } }
         internal bool JointSession { get { return UseJointWb2 || JointCmsOnly || LightOnly || ProbeCurve; } }
@@ -28,8 +29,8 @@ namespace D65Cal {
         internal void ValidateExperimental(Setup cfg) {
             if (!RbIterations.HasValue) return;
             if (RbIterations < 0 || RbIterations > 4 || !UseJointWb2 || !MapExtended || !cfg.RelativeSdr ||
-                cfg.Hdr || Nits != null || MapPanelLight || RunEotf || RunWb20 || RunCms || LightOnly || JointCmsOnly || ProbeCurve)
-                throw new InvalidOperationException("ADIO 2.2 richiede solo WB2 SDR Relative Y, luce fissa, mappa estesa e 0–4 iterazioni RB.");
+                cfg.Hdr || Nits != null || MapPanelLight || RunEotf || RunWb20 || (RunCms && Cms22 == null) || LightOnly || JointCmsOnly || ProbeCurve)
+                throw new InvalidOperationException("ADIO 2.2 richiede WB2 SDR Relative Y, luce fissa, mappa estesa e 0–4 iterazioni RB.");
             if (cfg.Limit < 30) throw new InvalidOperationException("ADIO 2.2 richiede almeno 30 prove per due mappe WB2.");
         }
         internal DisplayResponse PreviousMap;
@@ -1119,6 +1120,11 @@ namespace D65Cal {
                     opts.Nits.Passes = opts.Iterations.WbPasses;
                 }
             }
+            if (opts.Cms22 != null) {
+                if (!opts.JointColor || opts.Nits != null || opts.DomainGate != null || opts.AdioGuards != null || opts.EnforceDomainGate)
+                    throw new InvalidOperationException("CMS 2.2 richiede la propria politica di verifica e luce fissa.");
+                opts.Cms22 = opts.Cms22.Snapshot();
+            }
             opts.ValidateExperimental(C);
             if ((opts.JointSession && (C.Hdr || opts.MapResponse)) ||
                 (opts.LightOnly && (opts.RunWb2 || opts.RunCms || opts.RunEotf || opts.RunWb20 || opts.Nits == null)) ||
@@ -1180,7 +1186,7 @@ namespace D65Cal {
 
             if (opts.JointColor) {
                 int beforeCms = C.Limit - JointCms.SweepBudget;
-                capWb2 = Math.Min(capWb2, beforeCms);
+                capWb2 = opts.RbIterations.HasValue ? beforeCms : Math.Min(capWb2, beforeCms);
                 capWb20 = Math.Min(capWb20, beforeCms);
             }
             bool restoreFailedInTry = false;
@@ -1309,7 +1315,7 @@ namespace D65Cal {
                         if (C.ActiveGoal.Mode == WhiteMode.Range)
                             C.ActiveGoal.Target = C.ActiveGoal.Nearest(NitMeasure(tx, state, new[] {100}, "Riferimento CMS").White);
                     }
-                    RunJointCms(tv, tx, state, ++currentStage, totalStages, opts.Iterations);
+                    RunJointCms(tv, tx, state, ++currentStage, totalStages, opts.Iterations, opts.Cms22);
                 } else if (opts.RunCms && Trials < cmsLimit) {
                     VerifySignalBetweenStages("CMS 6 Assi");
                     tx.PrepareStage(false, true);
@@ -1346,147 +1352,168 @@ namespace D65Cal {
                 VerifySignalBetweenStages("Verifica Post-Calibrazione");
                 currentStage++;
                 EmitProgress("Verifica Post-Calibrazione", "Misura serie indipendente finale e bianco post-cal", currentStage, totalStages, 0);
-                List<Reading> candIndep;
-                After = Score(independent, "Candidata", out candIndep);
-                double candFloor = floor;
-                Stop.ThrowIfCancellationRequested();
+                // A failed CMS quality check can be retried once with the verified
+                // pre-CMS settings. Reacquire both series before retaining WB alone.
+                while (true) {
+                    bool cms22 = opts.Cms22 != null && !LastCms.PreCmsRestored;
+                    bool recoverWb = cms22 && opts.RunWb2 && !opts.DryRun;
+                    List<Reading> candIndep;
+                    After = Score(independent, "Candidata", out candIndep);
+                    double candFloor = floor;
+                    Stop.ThrowIfCancellationRequested();
 
-                PostAnchor = MeasurePostAnchor(PreAnchor, opts.MeasurePostBlack);
-                bool useDomainGate = opts.EnforceDomainGate || opts.DomainGate != null || opts.JointSession || (!C.Hdr && opts.UseAdioWb2);
-                var gateCriteria = opts.DomainGate ?? (opts.AdioGuards != null ? opts.AdioGuards.ToDomainGateCriteria() : DomainGateCriteria.AdioSdrV1PreRegistered());
-                if (opts.FixedWbPolicy) gateCriteria = PhotometricReview.FixedWbCriteria();
-                if ((opts.JointCmsOnly || opts.LightOnly) && opts.DomainGate == null && opts.AdioGuards == null)
-                    gateCriteria.RequireGrayImprovement = false;
-                LastDomainVerification = Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, candIndep, gateCriteria);
-                if (opts.JointColor) CheckCmsGroups(LastDomainVerification, preIndep, candIndep, gateCriteria, "Candidata");
-                if (useDomainGate) CandidateGate = LastDomainVerification;
-                LastPhotometricDecomposition = LastDomainVerification.Photometry;
+                    PostAnchor = MeasurePostAnchor(PreAnchor, opts.MeasurePostBlack);
+                    bool useDomainGate = opts.EnforceDomainGate || opts.DomainGate != null || opts.JointSession || (!C.Hdr && opts.UseAdioWb2);
+                    var gateCriteria = opts.DomainGate ?? (opts.AdioGuards != null ? opts.AdioGuards.ToDomainGateCriteria() : DomainGateCriteria.AdioSdrV1PreRegistered());
+                    if (opts.FixedWbPolicy) gateCriteria = PhotometricReview.FixedWbCriteria();
+                    if ((opts.JointCmsOnly || opts.LightOnly) && opts.DomainGate == null && opts.AdioGuards == null)
+                        gateCriteria.RequireGrayImprovement = false;
+                    LastDomainVerification = cms22 ? Metrics.MeasureDomains(C,PreAnchor,PostAnchor,preIndep,candIndep) :
+                        Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, candIndep, gateCriteria);
+                    if (opts.JointColor && opts.Cms22 == null) CheckCmsGroups(LastDomainVerification, preIndep, candIndep, gateCriteria, "Candidata");
+                    if (useDomainGate) CandidateGate = LastDomainVerification;
+                    LastPhotometricDecomposition = LastDomainVerification.Photometry;
 
-                if (Log != null && LastPhotometricDecomposition != null && LastPhotometricDecomposition.HasData && !C.Hdr) {
-                    var pd = LastPhotometricDecomposition;
-                    Log(string.Format(CultureInfo.InvariantCulture,
-                        "Decomposizione fotometrica SDR · W {0:F2} → {1:F2} nit (ΔW {2:+0.00;-0.00;0.00}%) · MAPE Y fisico {3:F2}% → {4:F2}% ({5:+0.00;-0.00;0.00} pp) · MAPE EOTF pura {6:F2}% → {7:F2}% ({8:+0.00;-0.00;0.00} pp) · B_post {9}",
-                        PreAnchor.White, PostAnchor.White, pd.DeltaWhitePct,
-                        pd.PreTotalMeanAbsYPct, pd.PostTotalMeanAbsYPct, pd.DeltaTotalMeanAbsYPct,
-                        pd.PrePureEotfMeanAbsYPct, pd.PostPureEotfMeanAbsYPct, pd.DeltaPureEotfMeanAbsYPct,
-                        PostAnchor.BlackMeasured ? "misurato" : "ereditato da B0"));
-                }
-
-                bool review = !opts.DryRun && !C.Hdr && C.RelativeSdr && (opts.JointSession || (opts.UseAdioWb2 && opts.RunWb2)) &&
-                    ReviewWarning != null && opts.DomainGate == null && opts.AdioGuards == null;
-                bool candidateWarning = opts.Nits == null ? PhotometricReview.Eligible(CandidateGate, independent.Count)
-                    : CheckNitGate(CandidateGate, candIndep, independent.Count, "Candidata");
-                candidateWarning = Quality21(opts,CandidateGate,preIndep,candIndep,"Candidata",candidateWarning);
-                bool pending = review && candidateWarning;
-                bool keep = pending || !opts.DryRun && (useDomainGate
-                    ? LastDomainVerification.Passed
-                    : Improves(Before, preFloor, After, candFloor));
-                if (!keep) {
-                    if (Log != null && useDomainGate && !LastDomainVerification.Passed)
-                        Log("Esito candidata prima del ripristino · " + string.Join(" | ", LastDomainVerification.RejectionReasons));
-                    EmitProgress("Ripristino TV", "Ripristino e verifica integrale dei parametri originali…", currentStage, totalStages, After);
-                    if (OnEnterTvIoStandby != null) OnEnterTvIoStandby();
-                    try { tx.Restore(tx.Original); }
-                    catch { restoreFailedInTry = true; throw; }
-                }
-                if (Log != null) {
-                    string gateMsg = pending ? "avviso · in attesa di conferma" : keep
-                        ? "candidata ammessa alla conferma"
-                        : (opts.DryRun ? "dry-run ripristinato"
-                           : (useDomainGate && LastDomainVerification.RejectionReasons.Count > 0
-                              ? "rifiutata da gate multi-dominio (" + string.Join("; ", LastDomainVerification.RejectionReasons) + "), ripristino"
-                              : "miglioramento insufficiente, ripristino"));
-                    Log(string.Format(CultureInfo.InvariantCulture,
-                        "RMS indipendente {0:F4} → {1:F4} · {2} prove ({3} letture patch) · {4}",
-                        Before, After, Trials, PatchReads, gateMsg));
-                }
-
-                List<Reading> finalIndep;
-                double finalScore = Score(independent, "Finale", out finalIndep);
-                double finalFloor = floor;
-                Stop.ThrowIfCancellationRequested();
-                bool confirmOk = true;
-                if (keep) {
-                    if (useDomainGate) {
-                        if (review || opts.JointSession) {
-                            VerifySignalBetweenStages("Conferma ADIO SDR");
-                            tx.VerifyCurrent();
-                            PostAnchor = MeasurePostAnchor(PreAnchor, opts.MeasurePostBlack);
-                        }
-                        var finalGate = Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, finalIndep, gateCriteria);
-                        if (opts.JointColor) CheckCmsGroups(finalGate, preIndep, finalIndep, gateCriteria, "Conferma");
-                        LastDomainVerification = finalGate;
-                        LastPhotometricDecomposition = finalGate.Photometry;
-                        bool finalWarning = opts.Nits == null ? PhotometricReview.Eligible(finalGate, independent.Count)
-                            : CheckNitGate(finalGate, finalIndep, independent.Count, "Conferma");
-                        finalWarning = Quality21(opts,finalGate,preIndep,finalIndep,"Conferma",finalWarning);
-                        confirmOk = finalGate.Passed;
-                        if (review && (finalWarning || (pending && confirmOk))) {
-                            Stop.ThrowIfCancellationRequested();
-                            confirmOk = ReviewWarning(opts.Nits == null ? PhotometricReview.Prompt(CandidateGate, finalGate) :
-                                string.Join("\n", LastNitRun.Verification) + "\n\n" +
-                                PhotometricReview.Prompt(CandidateGate, finalGate).Replace("riferimento iniziale", "target in nit"));
-                            Stop.ThrowIfCancellationRequested();
-                            if (confirmOk) {
-                                VerifySignalBetweenStages("Conferma operatore");
-                                if (CheckLutIntegrity != null) {
-                                    string issue = CheckLutIntegrity("Conferma operatore");
-                                    if (!string.IsNullOrEmpty(issue)) throw new InvalidOperationException(issue);
-                                }
-                                tx.VerifyCurrent();
-                            }
-                            Stop.ThrowIfCancellationRequested();
-                            ReviewDecision = confirmOk ? "Compromesso accettato dall’operatore" : "Ripristino richiesto dall’operatore";
-                            if (Log != null) Log(ReviewDecision);
-                        }
-                        if (!confirmOk && Log != null)
-                            Log("Conferma finale · " + string.Join(" | ", finalGate.RejectionReasons));
-                    } else {
-                        confirmOk = Improves(Before, preFloor, finalScore, finalFloor);
+                    if (Log != null && LastPhotometricDecomposition != null && LastPhotometricDecomposition.HasData && !C.Hdr) {
+                        var pd = LastPhotometricDecomposition;
+                        Log(string.Format(CultureInfo.InvariantCulture,
+                            "Decomposizione fotometrica SDR · W {0:F2} → {1:F2} nit (ΔW {2:+0.00;-0.00;0.00}%) · MAPE Y fisico {3:F2}% → {4:F2}% ({5:+0.00;-0.00;0.00} pp) · MAPE EOTF pura {6:F2}% → {7:F2}% ({8:+0.00;-0.00;0.00} pp) · B_post {9}",
+                            PreAnchor.White, PostAnchor.White, pd.DeltaWhitePct,
+                            pd.PreTotalMeanAbsYPct, pd.PostTotalMeanAbsYPct, pd.DeltaTotalMeanAbsYPct,
+                            pd.PrePureEotfMeanAbsYPct, pd.PostPureEotfMeanAbsYPct, pd.DeltaPureEotfMeanAbsYPct,
+                            PostAnchor.BlackMeasured ? "misurato" : "ereditato da B0"));
                     }
-                }
-                // An eligible warning already required a decision. A hard failure can never be overridden.
-                if (keep && confirmOk && opts.AskBeforeKeep && ReviewDecision == null) {
+
+                    bool review = !opts.DryRun && !C.Hdr && C.RelativeSdr && (opts.JointSession || (opts.UseAdioWb2 && opts.RunWb2)) &&
+                        ReviewWarning != null && opts.DomainGate == null && opts.AdioGuards == null;
+                    bool candidateWarning = opts.Nits == null ? PhotometricReview.Eligible(CandidateGate, independent.Count)
+                        : CheckNitGate(CandidateGate, candIndep, independent.Count, "Candidata");
+                    candidateWarning = cms22 ? CheckCms22(CandidateGate,preIndep,candIndep,"Candidata") :
+                        Quality21(opts,CandidateGate,preIndep,candIndep,"Candidata",candidateWarning);
+                    if (recoverWb && !CandidateGate.Passed) {
+                        RestorePreCms(tx,state,"Veto CMS sulla candidata");
+                        continue;
+                    }
+                    bool pending = review && candidateWarning;
+                    bool keep = pending || !opts.DryRun && (useDomainGate
+                        ? LastDomainVerification.Passed
+                        : Improves(Before, preFloor, After, candFloor));
+                    if (!keep) {
+                        if (Log != null && useDomainGate && !LastDomainVerification.Passed)
+                            Log("Esito candidata prima del ripristino · " + string.Join(" | ", LastDomainVerification.RejectionReasons));
+                        EmitProgress("Ripristino TV", "Ripristino e verifica integrale dei parametri originali…", currentStage, totalStages, After);
+                        if (OnEnterTvIoStandby != null) OnEnterTvIoStandby();
+                        try { tx.Restore(tx.Original); }
+                        catch { restoreFailedInTry = true; throw; }
+                    }
+                    if (Log != null) {
+                        string gateMsg = pending ? "avviso · in attesa di conferma" : keep
+                            ? "candidata ammessa alla conferma"
+                            : (opts.DryRun ? "dry-run ripristinato"
+                               : (useDomainGate && LastDomainVerification.RejectionReasons.Count > 0
+                                  ? "rifiutata da gate multi-dominio (" + string.Join("; ", LastDomainVerification.RejectionReasons) + "), ripristino"
+                                  : "miglioramento insufficiente, ripristino"));
+                        Log(string.Format(CultureInfo.InvariantCulture,
+                            "RMS indipendente {0:F4} → {1:F4} · {2} prove ({3} letture patch) · {4}",
+                            Before, After, Trials, PatchReads, gateMsg));
+                    }
+
+                    List<Reading> finalIndep;
+                    double finalScore = Score(independent, "Finale", out finalIndep);
+                    double finalFloor = floor;
                     Stop.ThrowIfCancellationRequested();
-                    tx.VerifyCurrent();
-                    string details = LastNitRun != null ? string.Join("\n", LastNitRun.Verification) :
-                        string.Format(CultureInfo.InvariantCulture, "Errore RMS indipendente {0:F3} → {1:F3}", Before, finalScore);
-                    confirmOk = ConfirmKeep(details + "\n\nMantenere le modifiche? Con No viene ripristinato il backup.");
-                    Stop.ThrowIfCancellationRequested();
-                    if (confirmOk) {
-                        VerifySignalBetweenStages("Conferma finale operatore");
-                        AssertLutClean("Conferma finale operatore");
+                    bool confirmOk = true;
+                    if (keep) {
+                        if (useDomainGate) {
+                            if (review || opts.JointSession) {
+                                VerifySignalBetweenStages("Conferma ADIO SDR");
+                                tx.VerifyCurrent();
+                                PostAnchor = MeasurePostAnchor(PreAnchor, opts.MeasurePostBlack);
+                            }
+                            var finalGate = cms22 ? Metrics.MeasureDomains(C,PreAnchor,PostAnchor,preIndep,finalIndep) :
+                                Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, finalIndep, gateCriteria);
+                            if (opts.JointColor && opts.Cms22 == null) CheckCmsGroups(finalGate, preIndep, finalIndep, gateCriteria, "Conferma");
+                            LastDomainVerification = finalGate;
+                            LastPhotometricDecomposition = finalGate.Photometry;
+                            bool finalWarning = opts.Nits == null ? PhotometricReview.Eligible(finalGate, independent.Count)
+                                : CheckNitGate(finalGate, finalIndep, independent.Count, "Conferma");
+                            finalWarning = cms22 ? CheckCms22(finalGate,preIndep,finalIndep,"Conferma") :
+                                Quality21(opts,finalGate,preIndep,finalIndep,"Conferma",finalWarning);
+                            if (recoverWb && !finalGate.Passed) {
+                                RestorePreCms(tx,state,"Veto CMS alla conferma");
+                                continue;
+                            }
+                            confirmOk = finalGate.Passed;
+                            if (review && (finalWarning || (pending && confirmOk))) {
+                                Stop.ThrowIfCancellationRequested();
+                                confirmOk = ReviewWarning(opts.Nits == null ? PhotometricReview.Prompt(CandidateGate, finalGate) :
+                                    string.Join("\n", LastNitRun.Verification) + "\n\n" +
+                                    PhotometricReview.Prompt(CandidateGate, finalGate).Replace("riferimento iniziale", "target in nit"));
+                                Stop.ThrowIfCancellationRequested();
+                                if (confirmOk) {
+                                    VerifySignalBetweenStages("Conferma operatore");
+                                    if (CheckLutIntegrity != null) {
+                                        string issue = CheckLutIntegrity("Conferma operatore");
+                                        if (!string.IsNullOrEmpty(issue)) throw new InvalidOperationException(issue);
+                                    }
+                                    tx.VerifyCurrent();
+                                }
+                                Stop.ThrowIfCancellationRequested();
+                                ReviewDecision = confirmOk ? "Compromesso accettato dall’operatore" : "Ripristino richiesto dall’operatore";
+                                if (Log != null) Log(ReviewDecision);
+                            }
+                            if (!confirmOk && Log != null)
+                                Log("Conferma finale · " + string.Join(" | ", finalGate.RejectionReasons));
+                        } else {
+                            confirmOk = Improves(Before, preFloor, finalScore, finalFloor);
+                        }
+                    }
+                    // An eligible warning already required a decision. A hard failure can never be overridden.
+                    if (keep && confirmOk && opts.AskBeforeKeep && ReviewDecision == null) {
+                        Stop.ThrowIfCancellationRequested();
+                        tx.VerifyCurrent();
+                        string details = LastNitRun != null ? string.Join("\n", LastNitRun.Verification) :
+                            string.Format(CultureInfo.InvariantCulture, "Errore RMS indipendente {0:F3} → {1:F3}", Before, finalScore);
+                        confirmOk = ConfirmKeep(details + "\n\nMantenere le modifiche? Con No viene ripristinato il backup.");
+                        Stop.ThrowIfCancellationRequested();
+                        if (confirmOk) {
+                            VerifySignalBetweenStages("Conferma finale operatore");
+                            AssertLutClean("Conferma finale operatore");
+                            tx.VerifyCurrent();
+                        }
+                        ReviewDecision = confirmOk ? "Risultato confermato dall’operatore" : "Ripristino richiesto dall’operatore";
+                        if (Log != null) Log(ReviewDecision);
+                    }
+                    if (keep && !confirmOk) {
+                        EmitProgress("Ripristino TV", ReviewDecision ?? "Conferma finale insufficiente · ripristino stato originale…", currentStage, totalStages, finalScore);
+                        if (OnEnterTvIoStandby != null) OnEnterTvIoStandby();
+                        try { tx.Restore(tx.Original); }
+                        catch { restoreFailedInTry = true; throw; }
+                        keep = false;
+                        if (Log != null) Log("Ripristino finale eseguito");
+                        finalScore = Score(independent, "Ripristino");
+                    }
+                    if (keep && opts.JointSession) {
+                        Stop.ThrowIfCancellationRequested();
+                        VerifySignalBetweenStages("Fine ADIO");
+                        AssertLutClean("Fine ADIO");
                         tx.VerifyCurrent();
                     }
-                    ReviewDecision = confirmOk ? "Risultato confermato dall’operatore" : "Ripristino richiesto dall’operatore";
-                    if (Log != null) Log(ReviewDecision);
+                    After = finalScore;
+                    Accepted = keep;
+                    if (LastCms != null) {
+                        LastCms.Accepted = keep && !LastCms.PreCmsRestored;
+                        LastCms.Restored = !keep && tx.LastRestoreCertified;
+                    }
+                    if (LastNitRun != null) {
+                        LastNitRun.Accepted = keep;
+                        LastNitRun.Restored = !keep && tx.LastRestoreCertified;
+                    }
+                    string outcome = keep && LastCms != null && LastCms.PreCmsRestored ?
+                        "WB mantenuto · CMS non applicato" : keep ? "Calibrazione accettata" : "Stato originale ripristinato";
+                    EmitProgress("Completata", outcome, totalStages, totalStages, keep ? finalScore : Before);
+                    break;
                 }
-                if (keep && !confirmOk) {
-                    EmitProgress("Ripristino TV", ReviewDecision ?? "Conferma finale insufficiente · ripristino stato originale…", currentStage, totalStages, finalScore);
-                    if (OnEnterTvIoStandby != null) OnEnterTvIoStandby();
-                    try { tx.Restore(tx.Original); }
-                    catch { restoreFailedInTry = true; throw; }
-                    keep = false;
-                    if (Log != null) Log("Ripristino finale eseguito");
-                    finalScore = Score(independent, "Ripristino");
-                }
-                if (keep && opts.JointSession) {
-                    Stop.ThrowIfCancellationRequested();
-                    VerifySignalBetweenStages("Fine ADIO v2.1");
-                    AssertLutClean("Fine ADIO v2.1");
-                    tx.VerifyCurrent();
-                }
-                After = finalScore;
-                Accepted = keep;
-                if (LastCms != null) {
-                    LastCms.Accepted = keep;
-                    LastCms.Restored = !keep && tx.LastRestoreCertified;
-                }
-                if (LastNitRun != null) {
-                    LastNitRun.Accepted = keep;
-                    LastNitRun.Restored = !keep && tx.LastRestoreCertified;
-                }
-                EmitProgress("Completata", keep ? "Calibrazione accettata" : "Stato originale ripristinato", totalStages, totalStages, keep ? finalScore : Before);
             } catch (Exception failure) {
                 if (Log != null) {
                     try { Log("AutoCal interrotta · " + failure.Message); } catch (IOException) { }

@@ -4692,6 +4692,7 @@ namespace D65Cal {
                 JointWb2Tests();
                 AdioSessionTests();
                 JointCmsTests();
+                Cms22Tests();
                 AdaptiveSearchTests();
                 NitCycleTests();
                 AutoCalPlanTests();

@@ -70,8 +70,8 @@ namespace D65Cal {
                     var plan = new AutoCalPlan { Result = CalResult.Keep, Light = LightChoice.Manual,
                         Profile = mode == "cms" ? CalProfile.OnlyCms : mode == "light" ? CalProfile.OnlyLight :
                             mode == "tone" || mode == "curveFail" ? CalProfile.Gamma :
-                            mode == "full" ? CalProfile.Full : mode == "cross" ? CalProfile.BalanceCms : CalProfile.Balance,
-                        Extended = mode == "full" };
+                            mode == "full" ? CalProfile.Full : mode == "cross" ? CalProfile.Custom : CalProfile.Balance,
+                        Cms = mode == "cross", Extended = mode == "full" };
                     if (mode == "manual") { plan.Solver = CalEngine.Adaptive; plan.Result = CalResult.Restore; }
                     var opt = plan.Build(cfg);
                     var meter = new ScriptedMeter { Next = (p, seq) => {

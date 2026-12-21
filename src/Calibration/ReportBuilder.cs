@@ -107,6 +107,15 @@ namespace D65Cal {
                 c.Hdr ? "PQ" : (c.IsBt1886 ? "BT.1886" : c.EffectiveGamma.ToString("F2", CultureInfo.InvariantCulture)), r.AboveMaxCLL, r.BlackSource));
 
             if (phase.StartsWith("Prova") || phase == "Base" || phase == "Conferma" || phase.StartsWith("ADIO ") || phase == "Ancoraggio Post") return;
+            // Preserve a rejected CMS series separately when the WB-only fallback
+            // is measured again. The final paired report must use the retained state.
+            if (phase == "CMS ripristino pre-CMS" && series.ContainsKey("Candidata")) {
+                foreach (string key in new[]{"Candidata","Finale"}) {
+                    if (!series.ContainsKey(key)) continue;
+                    series[key + " · CMS scartato"] = series[key];
+                    series.Remove(key);
+                }
+            }
             if (!series.ContainsKey(phase)) series[phase] = new List<Reading>();
             series[phase].Add(r);
             if (Notify != null) Notify(phase, r);
@@ -267,9 +276,12 @@ namespace D65Cal {
                 b.Append("</div>");
             }
             if (Cms != null) {
-                b.Append("<div class='card'><h2>ADIO v2.1 · CMS</h2>");
+                b.Append("<div class='card'><h2>ADIO " + Html(Cms.Version) + " · CMS</h2>");
                 b.AppendFormat(inv, "<p>{0} prove · passaggio scelto {1} (0 = base) · {2}</p>", Cms.Trials,
-                    Cms.SelectedPass, Cms.Accepted ? "mantenuto" : Cms.Restored ? "backup ripristinato" : "esito non certificato");
+                    Cms.SelectedPass, Cms.Accepted ? "mantenuto" : Cms.Restored ? "backup ripristinato" : Cms.PreCmsRestored ? "CMS non applicato" : "esito non certificato");
+                if (Cms.Policy != null) b.AppendFormat(inv,
+                    "<p>OFAT · {0} letture · {1} scritture di mappa · {2} scritture CMS totali · {3} riusi · {4} conferme locali risparmiate</p>",
+                    Cms.ProbeReads,Cms.ProbeWrites,Cms.Writes,Cms.Fits.Count(f => f.Reused),Cms.Fits.Count(f => f.DirectSelection));
                 b.Append("<p>Arresto CMS · " + Html(Cms.StopReason) + "</p>");
                 b.Append("<table><tr><th>Passaggio</th><th>Asse</th><th>Tentativi</th><th>Δ RGB</th><th>ΔE00 base</th><th>Previsto</th><th>Misurato</th><th>Esito locale</th></tr>");
                 foreach (var fit in Cms.Fits)

@@ -12,7 +12,7 @@ namespace D65Cal {
             var plan = new AutoCalPlan { Profile = CalProfile.BalanceCms };
             var o = plan.Build(c);
             Assert(o.JointColor && o.RunWb2 && !o.RunWb20 && !o.RunEotf && o.DryRun &&
-                plan.Summary(c, o).Contains("CMS ADIO v2.1"), "WB2 + CMS isolati");
+                plan.Summary(c, o).Contains("CMS ADIO 2.2") && o.RbIterations == 2 && o.Cms22 != null, "WB2 + CMS isolati");
             c.Limit = JointCms.MinimumTrials - 1;
             Throws<InvalidOperationException>(() => plan.Build(c));
             c.Limit = 180;

@@ -48,7 +48,7 @@ namespace D65Cal {
                 foreach (int step in new[] {sign,-sign}) {
                     int[] d = (int[])center.Clone();
                     d[i] += step;
-                    if (d[i] >= lo[i] && d[i] <= hi[i] && d.Any(v => v != 0) && !seen(d)) return d;
+                    if (d.Any(v => v != 0) && !d.Where((v,k) => v < lo[k] || v > hi[k]).Any() && !seen(d)) return d;
                 }
             }
             return null;

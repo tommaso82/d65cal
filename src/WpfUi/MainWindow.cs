@@ -2300,6 +2300,7 @@ namespace D65Cal {
                         report.SignalCheck = baselineAudit;
                         report.Notify = (ph, r) => Dispatcher.Invoke(() => {
                             if (ph == "Prima") preReadings.Add(r);
+                            else if (ph == "CMS ripristino pre-CMS") postReadings.Clear();
                             else if (ph == "Finale") postReadings.Add(r);
                             else if (ph == "Ripristino") {
                                 if (postReadings.Count > 0 && postReadings[0].Phase != ph) postReadings.Clear();
@@ -2355,7 +2356,7 @@ namespace D65Cal {
                         engine.Progress = prog => Dispatcher.BeginInvoke(new Action(() => {
                             txtAutoStage.Text = prog.Stage + " · " + prog.Detail;
                             if (prog.Stage == "Mappa SDR") explanation.Text = "Misuro come ogni controllo cambia i diversi livelli di grigio.";
-                            else if (prog.Stage == "CMS ADIO v2.1") explanation.Text = "Misuro le interazioni RGB e ricontrollo i sei colori e il bianco.";
+                            else if (prog.Stage.StartsWith("CMS ADIO")) explanation.Text = "Misuro le interazioni RGB e ricontrollo i sei colori e il bianco.";
                             else if (prog.Stage == "ADIO v2.1") explanation.Text = "Confronto la risposta reale con la previsione della mappa.";
                             else if (prog.Stage == "Pre-Calibrazione") explanation.Text = "Queste patch restano escluse dalla scelta delle regolazioni.";
                             else if (prog.Stage == "Verifica Post-Calibrazione") explanation.Text = "Verifico grigi, colori e luminanza su una serie indipendente.";
@@ -2401,7 +2402,8 @@ namespace D65Cal {
                                     cfg.BlackBelowFloor = engine.PostAnchor.BlackBelowFloor;
                                 }
                             }
-                            finalStatus = engine.Accepted ? "Completata · accettata" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato");
+                            bool wbOnly = engine.Accepted && engine.LastCms != null && engine.LastCms.PreCmsRestored;
+                            finalStatus = wbOnly ? "WB mantenuto · CMS non applicato" : engine.Accepted ? "Completata · accettata" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato");
                             Dispatcher.Invoke(() => {
                                 preSetup = postSetup = activeSessionSetup = cfg.Clone();
                                 if (opts.Nits != null) {
@@ -2414,7 +2416,7 @@ namespace D65Cal {
                                     RebuildActivePatch();
                                 }
                                 drawer.UpdateAnchorLabel();
-                                txtAutoStage.Text = engine.ReviewDecision ?? (engine.Accepted ? "Calibrazione completata e accettata" : (dryRun ? "Dry-run completato · ripristinato" : "Ripristinato · miglioramento insufficiente"));
+                                txtAutoStage.Text = wbOnly ? finalStatus : engine.ReviewDecision ?? (engine.Accepted ? "Calibrazione completata e accettata" : (dryRun ? "Dry-run completato · ripristinato" : "Ripristinato · miglioramento insufficiente"));
                                 explanation.Text = engine.LastNitRun != null && engine.LastNitRun.Verification.Count > 0
                                     ? engine.LastNitRun.Verification.Last() : "";
                                 if (!engine.Accepted && !dryRun && (opts.UseAdioWb2 || opts.JointSession) && engine.LastDomainVerification != null) {
@@ -2428,6 +2430,11 @@ namespace D65Cal {
                                     txtAutoStage.ToolTip = string.Join("\n", engine.Learning.Checks);
                                     explanation.Text = engine.Learning.Checks[0];
                                 } else txtAutoStage.ToolTip = null;
+                                if (wbOnly) explanation.Text = engine.LastCms.StopReason;
+                                else if (engine.Accepted && engine.LastCms != null && engine.LastDomainVerification.Warnings.Count > 0) {
+                                    txtAutoStage.ToolTip = string.Join("\n",engine.LastDomainVerification.Warnings);
+                                    explanation.Text = engine.LastDomainVerification.Warnings[0];
+                                }
                                 txtAutoStats.Text = string.Format(CultureInfo.InvariantCulture, "RMS {0:F4} → {1:F4} · {2} prove ({3} patch)", engine.Before, engine.After, engine.Trials, engine.PatchReads);
                                 pbAuto.Value = 100;
                             });

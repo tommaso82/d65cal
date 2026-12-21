@@ -44,9 +44,9 @@ Il limite di ricerca è 120 minuti. Servono almeno 30 prove disponibili. La rice
 
 Nel rapporto HTML controlla le configurazioni e gli esiti delle singole fasi. In `adio-2.2.json` trovi la fase finale, le precedenti in `Earlier`, le previsioni, le letture XYZ, i tempi e fino a tre alternative classificate per ogni fase RB e RGB finale. Un miglioramento locale può essere respinto dalla verifica indipendente. In Dry-Run verifica sempre il ripristino del backup.
 
-## Quanto insistere con ADIO v2.1
+## Quanto insistere con ADIO
 
-In **AutoCal → Impostazioni avanzate → Ricerca ADIO v2.1** scegli quanto tempo dedicare alla ricerca. Il profilo **Rapida · WB2 v1.2** nel menu principale continua a selezionare v1.2. La profondità **Rapida** in questa sezione mantiene il motore v2.1.
+In **AutoCal → Impostazioni avanzate → Ricerca ADIO** scegli quanto tempo dedicare alla ricerca. Il profilo **Rapida · WB2 v1.2** nel menu principale continua a selezionare v1.2. La profondità **Rapida** in questa sezione mantiene il motore selezionato. Con WB2 2.2 il campo **Iterazioni RB** sostituisce **Passaggi WB2**.
 
 | Ricerca | Candidati per mappa | Passaggi WB2 | Passaggi CMS | Rifiniture | Minuti ricerca |
 |---|---:|---:|---:|---:|---:|
@@ -58,30 +58,34 @@ Sono limiti massimi sperimentali. Puoi cambiare un singolo campo e passare a **P
 
 - **Candidati per mappa** limita le proposte congiunte misurate per ciascuna mappa WB2 e per ciascun colore in ogni passaggio CMS. Le misure della mappa e le conferme sono conteggiate a parte. La ricerca scarta i candidati già provati nella stessa mappa, aggiorna le pendenze XYZ con una secante smorzata e si ferma dopo due tentativi consecutivi senza un miglioramento significativo, quando non vede ulteriori mosse utili o quando raggiunge il target.
 - **Passaggi** limita le ricentrature successive a una correzione utile. In CMS ogni passaggio ricontrolla tutti i colori. Se un colore è già a posto, il motore può evitarne la nuova caratterizzazione.
-- **Rifiniture** limita le ripartenze a passo ridotto dopo un passaggio inconcludente. Occorre un passaggio disponibile. Nel CMS il valore zero disattiva anche la seconda misura di una pendenza debole o curva a passo diverso.
+- **Rifiniture** limita le ripartenze a passo ridotto dopo un passaggio inconcludente. Occorre un passaggio disponibile. Il CMS 2.2 adatta il passo durante la mappa anche con zero rifiniture, entro il budget disponibile.
 - **Minuti ricerca** vale anche a luce fissa. Scaduto il tempo si ripristina il backup. **Max prove Auto** in Targets rimane il tetto globale. Se le prove residue sono insufficienti, il motore può fermarsi prima e portare la migliore configurazione disponibile alla verifica. I limiti dei profili non aumentano automaticamente Max prove Auto.
 
 Il report indica obiettivo raggiunto, assenza di mosse utili, rumore, stagnazione, limiti di ricerca o modello inattendibile. Il raggiungimento dell’obiettivo locale va sempre verificato sulla serie indipendente.
 
-## WB2 + CMS in SDR con ADIO v2.1
+## CMS 2.2 in SDR
 
-Per la prima prova scegli **WB2 + CMS** e **Ripristina sempre (Dry-Run)**. In **Impostazioni avanzate** usa **ADIO v2.1 · congiunto**. Puoi provare un solo passaggio WB2 per misurare il costo della sessione. Il limite **Passaggi WB2** riguarda solo il bianco. Lascia **Max prove Auto** a 180 in Targets. La soglia minima per questo percorso è 72, di cui 42 riservate al primo passaggio CMS. Una prova indica una configurazione, che può comportare più scritture e letture.
+In **AutoCal** scegli **Solo CMS** oppure **WB2 + CMS**, motore **ADIO · congiunto**. Per la prima prova usa **Ripristina sempre (Dry-Run)** e lascia **Max prove Auto** a 180 in Targets. La ricerca richiede almeno 42 prove per il solo CMS, 72 con WB2 e 77 con WB2 e mappa gamma. Una prova può richiedere più comandi TV e più letture.
 
-Anche **Solo CMS** consente la ricerca ADIO. Se scegli il motore classico, v1.2 per il WB2 oppure HDR10, il CMS resta classico. Con ADIO 2.1 servono almeno 42 prove per il solo CMS, 72 con WB2 e 77 con WB2 e mappa gamma. La verifica del neutro viene eseguita anche entrando direttamente dal CMS.
+**WB2 + CMS** in SDR Relative Y esegue le due mappe WB2 2.2 con le passate RB intermedie, poi il CMS. Le misure CMS iniziano dopo la rifinitura del bianco. I percorsi combinati con WB2 2.1 mantengono le sonde colore incrociate. Con motore classico, WB2 v1.2 o HDR10, il CMS resta classico.
 
-### Sequenza e motivi di arresto
+### Ricerca
 
-1. La sessione conserva i valori presenti nel backup. Controlla prima eventuali divergenze da una prova precedente. Nessun azzeramento automatico. Terminate le regolazioni di bianco e luce, il motore misura 30%, 80% e 100%. Se al 30/80% il ΔE00 medio o massimo supera le soglie di avviso, oppure il bianco supera l’avviso in nit quando attivo, interrompe e ripristina. Senza target in nit usa 2 e 3 per media e massimo.
-2. Il motore attiva il CMS, ricontrolla i tre grigi e tiene fissi WB e luce. Una deriva superiore a 0,75 millesimi in u′v′ o 1,5% di Y su un livello all’attivazione porta al ripristino. Queste soglie sperimentali vanno verificate sul pannello.
-3. Per ciascun colore RGBCMY oltre ΔE00 1 al 75% di stimolo e 75% di saturazione, prova i tre comandi RGB a ±2 tacche entro i limiti del dispositivo. Dalle differenze XYZ stima una Jacobiana locale 3×3. Cerca insieme i tre valori interi, misura la proposta e la mantiene localmente solo se il vantaggio supera il rumore e 0,05 ΔE00.
-4. Le sonde misurate concorrono alla scelta insieme alle combinazioni proposte dal modello. Una previsione errata di oltre il maggiore tra 1 ΔE00 e tre volte il margine di misura blocca l’aggiornamento della pendenza. Il motore può ancora usare il risultato reale, cercare a una tacca di distanza e riconfermare la scelta. Verifica tutti e sei i colori e tre grigi dopo ogni passaggio. Se perde il vantaggio o peggiora troppo un altro colore, recupera e ricontrolla l’ultimo stato valido. Il confronto include l’effetto dell’attivazione della modalità CMS. Se il beneficio complessivo manca, il motore torna allo stato precedente al CMS. Il WB2 può restare solo se supera le verifiche indipendenti. **Solo CMS** richiede un guadagno confermato sui colori.
-5. Le serie indipendenti contano 37 patch ciascuna, con sette grigi, sei colori al 56% di saturazione e 24 ColorChecker. Restano escluse dall’ottimizzazione. Una regressione di RMS o massimo oltre la tolleranza in uno dei due gruppi cromatici blocca il mantenimento. Restano in vigore i controlli su grigi, bianco ed EOTF. La soglia locale di 1 sui sei colori è un criterio di arresto della ricerca. I controlli indipendenti misurano la regressione rispetto alla partenza.
+1. Il motore misura i grigi 30/80/100% e i sei colori prima di attivare Custom. Misura nuovamente il neutro e i colori in Custom. Durante il CMS lascia fissi i registri del bianco e la luce.
+2. Per ogni colore con ΔE00 sopra 1 a stimolo e saturazione 75%, varia un comando RGB alla volta fra −3 e +3 e ritorna al centro. Su un canale debole prova ±5, su uno curvo restringe a ±2 e poi ±1. Si adatta ai fine corsa ed esclude le pendenze incerte. La prima ricerca è limitata a ±3 anche se una sonda è arrivata a ±5. Seguono ±2 e ±1.
+3. Il motore confronta le combinazioni intere previste e le sonde misurate entro il raggio di ricerca. Aggiorna il modello solo se la previsione è attendibile. Se il vincitore è l’ultima proposta ancora applicata e la mappa è affidabile, passa alla verifica globale senza una lettura locale duplicata.
+4. Dopo ogni passaggio ricontrolla sei colori e tre grigi. Conserva il miglioramento RMS oltre il rumore. Sui colori residui riusa le pendenze del passaggio accettato se il centro ottico e i registri dell’asse concordano, anche se sono cambiati altri assi CMS. Una previsione fallita può riaprire la mappa del solo colore coinvolto entro il budget.
+5. Le serie indipendenti di 37 patch includono sette grigi, sei colori al 56% e 24 ColorChecker. Restano escluse dalla ricerca. In Dry-Run confronta **Prima** con **Candidata**. La serie **Finale** segue il ripristino.
 
-### Come leggere il collaudo
+### Impostazioni avanzate → CMS 2.2 · soglie e veto
 
-Le misure aggiuntive allungano la sessione. **Minuti ricerca** include il CMS nei percorsi combinati ed esclude le serie indipendenti e il ripristino. In Dry-Run confronta **Prima** con **Candidata** per giudicare la correzione. **Finale** segue il ripristino. Controlla sempre `FullCertified` in `restore-verification.json` sulla TV prima di riprovare.
+Ogni regola dispone di una soglia e delle modalità **Disattivato**, **Avviso** e **Bloccante**. Per iniziare è bloccante solo il guadagno RMS colori, con soglia 0,05 ΔE00 e margine di rumore. Si applica al confronto fra i sei colori prima e dopo il CMS e all’insieme dei 30 colori delle verifiche indipendenti rispetto all’inizio della sessione. Grigi, luminanza, MAPE Y, EOTF, singoli colori e RMS ColorChecker generano avvisi. Sotto 1 ΔE00 l’oscillazione individuale è tollerata. Le patch fuori gamut, incluso CC 18 in Rec.709, rimangono nelle statistiche e hanno una regola individuale distinta.
 
-In `report.html` cerca **ADIO v2.1 · CMS**. In `adio-cms.json` le voci `Limits`, `StopReason` e `Fits[].Attempts` documentano limiti, motivi e singoli tentativi. Trovi i registri iniziali, le pendenze XYZ, gli ID delle letture, le previsioni, i valori misurati e i motivi delle decisioni. `Fits[].Selected` indica una scelta locale. `SelectedPass` indica il passaggio confermato sulla griglia di lavoro, con 0 per il centro iniziale. `Accepted` e `Restored` descrivono l’esito della sessione. Conserva l’intera cartella della prova.
+**Rendi tutti i veto qualitativi CMS non bloccanti** converte i blocchi in avvisi. Può consentire di mantenere Custom anche senza un vantaggio misurabile. La ricerca continua a selezionare le mosse che migliorano il risultato. **Chiedi sui compromessi** richiede la decisione dell’operatore sugli avvisi. Le verifiche tecniche e il ripristino certificato restano obbligatori.
+
+Se il WB iniziale supera una soglia bloccante, il CMS viene saltato. Se Custom altera il neutro oltre un limite bloccante o il CMS viene respinto, il motore recupera registri e modalità precedenti e ricontrolla grigi e colori. In una catena può conservare il WB solo dopo le sue verifiche indipendenti. Errori di comunicazione, misure non valide e rientro non verificabile comportano il tentativo di ripristino integrale.
+
+In **ADIO 2.2 · CMS** nel rapporto HTML e in `adio-cms.json` controlla `Policy`, `ProbeReads`, `ProbeWrites`, `Fits[].Reused`, `Fits[].DirectSelection` e `SelectedPass`. Le scritture di mappa contano regolazioni di registro, esclusi i selettori. `PreCmsRestored` indica CMS saltato o annullato. `Accepted` riguarda il CMS e `Restored` il ripristino integrale. Sulla TV controlla sempre `FullCertified` in `restore-verification.json` dopo un ripristino integrale. Validazione hardware ancora da eseguire.
 
 ## Caratterizzazione separata
 
@@ -123,7 +127,7 @@ Il comando di mappatura separata è facoltativo. Con ADIO v2.1 il motore acquisi
 4. Confronta le configurazioni osservate nella mappa corrente e le proposte successive. Può esplorare mosse vicine alla migliore misura quando il modello esaurisce le proposte utili. Rimisura la vincitrice su tutta la griglia. Se la conferma fallisce, torna al centro. Con tempo e prove disponibili riparte da una correzione confermata anche interna alla mappa. ADIO v1.2 resta selezionabile a mano. Errori di comunicazione, misure invalide e cancellazione attivano il recupero.
 5. Il motore completa gli eventuali altri stadi selezionati. Le due serie di verifica indipendenti e il nuovo controllo del bianco rimangono decisivi. I valori scelti localmente possono essere scartati in questa fase.
 
-La mappa WB2 di AutoCal richiede fino a 45 patch di base o 96 estese, compreso il controllo intermedio di deriva nella seconda. In combinazione con CMS si aggiungono misure a 75/75 sul rosso nella base e su RGB nell’estesa, rispettivamente 14 e 42 patch con i soli sei registri WB2. Le sensibilità colore contribuiscono a ordinare proposte WB2 di qualità simile. La ricerca rimane locale e per stadi. Le interazioni fra i sei colori si verificano a ogni passaggio CMS. Il motore esclude il riuso della mappa separata nei percorsi con target in nit o CMS congiunto.
+La mappa WB2 di AutoCal richiede fino a 45 patch di base o 96 estese, compreso il controllo intermedio di deriva nella seconda. Con WB2 2.1 in combinazione con CMS si aggiungono misure a 75/75 sul rosso nella base e su RGB nell’estesa, rispettivamente 14 e 42 patch con i soli sei registri WB2. Le sensibilità colore contribuiscono a ordinare proposte WB2 di qualità simile. La ricerca rimane locale e per stadi. Le interazioni fra i sei colori si verificano a ogni passaggio CMS. Il motore esclude il riuso della mappa separata nei percorsi con target in nit o CMS congiunto.
 
 Il report HTML e `adio-joint.json` mostrano sorgente della mappa, configurazioni, previsioni e misure. Le variazioni sono relative al centro di ogni mappa. Senza ciclo in nit, `Earlier` contiene i passaggi precedenti. `Winner` identifica la provenienza della scelta locale, `StopReason` il motivo di arresto. In caso di riuso gli identificatori nella mappa si riferiscono alla sessione originale.
 
@@ -149,9 +153,9 @@ In **Mantieni se conforme** un avviso consente di conservare il risultato dopo l
 | Grigi, ΔE00 medio o massimo | media oltre 2 o massimo oltre 3 | valgono anche le verifiche di regressione |
 | Aumento ΔE00 di una patch | oltre 0,50 e oltre 3 volte il rumore combinato | oltre 2 e oltre 3 volte il rumore combinato |
 
-Le due verifiche devono confermare il miglioramento dei grigi e la tenuta dei colori. Un aumento del ΔE00 RMS complessivo oltre il maggiore tra 0,05 e il rumore combinato RMS blocca il mantenimento. Restano obbligatori i controlli su completezza delle misure, segnale, LUT e stato della TV. Il CMS mantiene i controlli separati sui gruppi Gamut e ColorChecker, anche per il massimo del gruppo. Gli avvisi compaiono nel rapporto e nel campo `warnings` dei file di verifica, separati dai motivi di ripristino.
+Le due verifiche devono confermare il miglioramento dei grigi e la tenuta dei colori. Un aumento del ΔE00 RMS complessivo oltre il maggiore tra 0,05 e il rumore combinato RMS blocca il mantenimento. Restano obbligatori i controlli su completezza delle misure, segnale, LUT e stato della TV. Per le verifiche di CMS 2.2 valgono le soglie dedicate descritte sopra. Gli avvisi compaiono nel rapporto e nel campo `warnings` dei file di verifica, separati dai motivi di ripristino.
 
-Per **Solo CMS** e **Solo luminosità** restano le regole precedenti. Su ogni patch un aumento ΔE00 oltre il maggiore tra 0,20 e due volte il rumore combinato genera un avviso, oltre il maggiore tra 0,50 e tre volte il rumore blocca il mantenimento. Gli avvisi richiedono le altre verifiche e una scelta esplicita. Per il gamut gli obiettivi di media e massimo sono 1,5 e 3, con limiti di avviso 2,5 e 4.
+Per **Solo luminosità** restano le regole precedenti. Su ogni patch un aumento ΔE00 oltre il maggiore tra 0,20 e due volte il rumore combinato genera un avviso, oltre il maggiore tra 0,50 e tre volte il rumore blocca il mantenimento. Gli avvisi richiedono le altre verifiche e una scelta esplicita. Per il gamut gli obiettivi di media e massimo sono 1,5 e 3, con limiti di avviso 2,5 e 4.
 
 ## Target SDR in nit
 
