@@ -6,6 +6,17 @@ using System.Linq;
 namespace D65Cal {
     // Opt-in SDR experiment. Keep the original result intact even when the operator accepts.
     internal static class PhotometricReview {
+        internal const double WhiteLimit = 5, TotalYLimit = 2, EotfLimit = 1.5;
+
+        internal static DomainGateCriteria FixedWbCriteria() {
+            var criteria = DomainGateCriteria.AdioSdrV1PreRegistered();
+            criteria.MaxWhiteLossPct = WhiteLimit;
+            criteria.SymmetricWhiteLimit = true;
+            criteria.MaxTotalYRegressionPp = TotalYLimit;
+            criteria.MaxPureEotfRegressionPp = EotfLimit;
+            return criteria;
+        }
+
         public static bool Eligible(DomainVerificationResult d, int expectedCount) {
             if (d == null || d.Passed || !d.PassGrayDomain || !d.PassColorDomain ||
                 (d.PassDeltaWhite && d.PassTotalY && d.PassPureEotf) ||
@@ -13,8 +24,8 @@ namespace D65Cal {
                 return false;
             var p = d.Photometry;
             return p != null && p.LevelCount == d.GrayCount && p.Levels.Count == d.GrayCount &&
-                p.DeltaWhitePct >= -5 && p.DeltaWhitePct <= 5 && p.DeltaTotalMeanAbsYPct <= 2 &&
-                p.DeltaPureEotfMeanAbsYPct <= 1.5 &&
+                Math.Abs(p.DeltaWhitePct) <= WhiteLimit && p.DeltaTotalMeanAbsYPct <= TotalYLimit &&
+                p.DeltaPureEotfMeanAbsYPct <= EotfLimit &&
                 d.PostGrayRmsDe + Math.Max(0.015, 0.55 * Math.Max(d.PreGrayNoise, d.PostGrayNoise)) < d.PreGrayRmsDe &&
                 d.PostColorRmsDe <= d.PreColorRmsDe && d.PostOverallRmsDe < d.PreOverallRmsDe;
         }
@@ -27,7 +38,7 @@ namespace D65Cal {
                 d.PreOverallRmsDe, d.PostOverallRmsDe, d.PreGrayRmsDe, d.PostGrayRmsDe,
                 d.PreColorRmsDe, d.PostColorRmsDe, p.PreAnchor.White, p.PostAnchor.White,
                 p.DeltaWhitePct, p.DeltaTotalMeanAbsYPct, p.DeltaPureEotfMeanAbsYPct)
-                + string.Join("\n", d.RejectionReasons);
+                + string.Join("\n", d.RejectionReasons.Concat(d.Warnings));
         }
 
         public static string Prompt(DomainVerificationResult candidate, DomainVerificationResult final) {

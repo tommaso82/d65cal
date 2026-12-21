@@ -162,37 +162,20 @@ namespace D65Cal {
                 MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
         }
 
-        int? previousLightChoice;
         void UpdatePlan() {
             if (startCal == null || updatingPlan || running != null) return;
             updatingPlan = true;
             try {
                 ((ComboBoxItem)calProfile.Items[(int)CalProfile.Map]).IsEnabled = !setup.Hdr;
                 if (setup.Hdr && calProfile.SelectedIndex == (int)CalProfile.Map) calProfile.SelectedIndex = (int)CalProfile.Balance;
-                for (int i = (int)CalProfile.OnlyWb; i < calProfile.Items.Count; i++)
+                for (int i = (int)CalProfile.OnlyCms; i < calProfile.Items.Count; i++)
                     ((ComboBoxItem)calProfile.Items[i]).IsEnabled = !setup.Hdr;
-                if (setup.Hdr && calProfile.SelectedIndex >= (int)CalProfile.OnlyWb) calProfile.SelectedIndex = 0;
+                if (setup.Hdr && calProfile.SelectedIndex >= (int)CalProfile.OnlyCms) calProfile.SelectedIndex = 0;
                 var plan = ReadPlan();
                 if (!plan.HasWb && plan.Solver == CalEngine.Adaptive) { calSolver.SelectedIndex = 0; plan = ReadPlan(); }
-                if (plan.Profile == CalProfile.OnlyLight) {
-                    if (!previousLightChoice.HasValue) previousLightChoice = calLight.SelectedIndex;
-                } else if (previousLightChoice.HasValue) {
-                    calLight.SelectedIndex = previousLightChoice.Value;
-                    previousLightChoice = null;
-                    plan = ReadPlan();
-                }
                 bool joint = plan.Motor(setup) == CalEngine.Joint;
-                bool canTarget = plan.CanTarget(setup);
-                for (int i = 0; i < 3; i++) ((ComboBoxItem)calLight.Items[i]).IsEnabled = canTarget;
-                ((ComboBoxItem)calLight.Items[(int)LightChoice.Probe]).IsEnabled = setup.Hardware;
-                if (joint && plan.AllowLight && ((!canTarget && plan.Light != LightChoice.Probe) || (!setup.Hardware && plan.Light == LightChoice.Probe)))
-                    calLight.SelectedIndex = (int)LightChoice.Fixed;
+                bool canTarget = plan.UsesGoal(setup);
                 bool lightOnly = plan.Profile == CalProfile.OnlyLight;
-                if (lightOnly && (plan.Light == LightChoice.Fixed || plan.Light == LightChoice.Probe || plan.Light == LightChoice.Measured))
-                    calLight.SelectedIndex = (int)LightChoice.Manual;
-                ((ComboBoxItem)calLight.Items[(int)LightChoice.Measured]).IsEnabled = canTarget && !lightOnly;
-                ((ComboBoxItem)calLight.Items[(int)LightChoice.Fixed]).IsEnabled = !lightOnly;
-                ((ComboBoxItem)calLight.Items[(int)LightChoice.Probe]).IsEnabled = !lightOnly && setup.Hardware;
                 bool probeOnly = plan.Profile == CalProfile.Gamma || (joint && !plan.HasWb && !plan.HasCms && plan.Eotf && !plan.Wb20 && !lightOnly);
                 ((ComboBoxItem)calResult.Items[(int)CalResult.Review]).IsEnabled = plan.CanReview(setup);
                 if (plan.Map || probeOnly || (plan.Result == CalResult.Review && !plan.CanReview(setup)))
@@ -200,7 +183,7 @@ namespace D65Cal {
                 plan = ReadPlan();
                 calResult.IsEnabled = !plan.Map && !probeOnly;
                 Visible(customStages, plan.Profile == CalProfile.Custom);
-                ShowField(calLight, joint && plan.AllowLight);
+                ShowField(calLight, canTarget);
                 ShowField(nitWhite, canTarget && plan.Light == LightChoice.Manual);
                 ShowField(nitLow, canTarget && plan.Light == LightChoice.Range);
                 ShowField(nitHigh, canTarget && plan.Light == LightChoice.Range);
@@ -256,13 +239,12 @@ namespace D65Cal {
             top.Children.Add(header);
 
             var row = new WrapPanel();
-            calProfile = Choice(row, "Profilo", 224, "WB2 e luce", "Rapida · WB2 v1.2", "Scala di grigi",
-                "Completa", "Personalizzata", "Mappa WB2 SDR", "WB2 + CMS e luce",
-                "Solo WB2", "Solo CMS", "Solo luminosità", "Mappa gamma e ombre", "Mappa gamma + WB2", "WB2 + CMS · luce fissa", "ADIO 2.2 · WB2 sperimentale");
+            calProfile = Choice(row, "Profilo", 224, "Solo WB2", "Rapida · WB2 v1.2", "Scala di grigi",
+                "Completa", "Personalizzata", "Mappa WB2 SDR", "WB2 + CMS",
+                "Solo CMS", "Solo luminosità", "Mappa gamma e ombre", "Mappa gamma + WB2", "ADIO 2.2 · WB2 sperimentale");
             calRb = Choice(row, "Iterazioni RB intermedie", 156, "0", "1", "2", "3", "4");
             calRb.SelectedIndex = 2;
-            calLight = Choice(row, "Luminanza", 206, "Mantieni il bianco misurato", "Imposta un valore", "Intervallo",
-                "Lascia fissa la luce", "Luce congiunta ±1");
+            calLight = Choice(row, "Luminanza", 206, "Imposta un valore", "Intervallo");
             nitWhite = NumberField(row, "Bianco (nit)", "120");
             nitLow = NumberField(row, "Min (nit)", "110");
             nitHigh = NumberField(row, "Max (nit)", "130");

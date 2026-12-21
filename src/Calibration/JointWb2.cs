@@ -102,9 +102,10 @@ namespace D65Cal {
                         slopes[i][j] = fitted[i][j];
                     } else {
                         if (c.Step != axes[j].Radius) throw new InvalidOperationException("Passo diverso dalla mappa.");
-                        if (c.Curved) support[j] = 1;
                         slopes[i][j] = c.Unresolved ? new V() : new V(c.DX, c.DY, c.DZ);
                     }
+                    // A fitted slope does not extend the measured linear range.
+                    if (c.Curved) support[j] = Math.Min(support[j], 1);
                     noise[i,j] = c.SigmaUvMilli * c.SigmaUvMilli;
                 }
             }
@@ -115,6 +116,11 @@ namespace D65Cal {
             startingLoss = previousBest == null ? initial.Loss :
                 Math.Min(initial.Loss, Evaluate(levels.Select(l => previousBest.At(l).Vector()).ToArray()).Loss);
             run.InitialScore = initial.Loss; run.InitialDe = initial.De; run.InitialUv = initial.Uv;
+        }
+
+        // SigmaY and Y must refer to the same physical measurement, before W100 scaling.
+        internal static double NoisePadPct(ResponsePoint point) {
+            return Math.Max(0.08, 50 * point.SigmaY / point.Y);
         }
 
         // No independent verification samples enter the local objective.
@@ -146,7 +152,7 @@ namespace D65Cal {
                     bool high = levels[i] == 80;
                     double limit = high ? guards.MaxLocalY80DriftPct : guards.MaxLocalY30DriftPct;
                     // Predictions get no tolerance. Measurements use the same noise margin as v1.2.
-                    double pad = scan == null ? 0 : Math.Max(0.08, 50 * scan.At(levels[i]).SigmaY / v.Y);
+                    double pad = scan == null ? 0 : NoisePadPct(scan.At(levels[i]));
                     pass = guards.EvaluateLocalPhotometry(err, drift, pre, limit, high, true, pad).StrictAcceptable;
                 } else pass = Math.Abs(err) <= Math.Abs(pre) + 1.25;
                 if (!pass) {

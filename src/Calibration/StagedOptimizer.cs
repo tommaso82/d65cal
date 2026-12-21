@@ -16,6 +16,8 @@ namespace D65Cal {
         public bool JointCmsOnly, LightOnly, ProbeCurve;
         internal bool JointColor { get { return (UseJointWb2 || JointCmsOnly) && RunCms; } }
         internal bool JointSession { get { return UseJointWb2 || JointCmsOnly || LightOnly || ProbeCurve; } }
+        internal bool FixedWbPolicy { get { return RunWb2 && UseJointWb2 && Nits == null && !MapPanelLight &&
+            DomainGate == null && AdioGuards == null && !EnforceDomainGate; } }
         internal bool CurveOnly { get { return ProbeCurve && !RunWb2 && !RunCms && !RunWb20; } }
         internal int MinimumCmsTrials { get { return (UseJointWb2 ? JointCms.MinimumTrials : JointCms.SweepBudget) + (ProbeCurve ? 5 : 0); } }
         public bool DryRun;
@@ -1352,6 +1354,7 @@ namespace D65Cal {
                 PostAnchor = MeasurePostAnchor(PreAnchor, opts.MeasurePostBlack);
                 bool useDomainGate = opts.EnforceDomainGate || opts.DomainGate != null || opts.JointSession || (!C.Hdr && opts.UseAdioWb2);
                 var gateCriteria = opts.DomainGate ?? (opts.AdioGuards != null ? opts.AdioGuards.ToDomainGateCriteria() : DomainGateCriteria.AdioSdrV1PreRegistered());
+                if (opts.FixedWbPolicy) gateCriteria = PhotometricReview.FixedWbCriteria();
                 if ((opts.JointCmsOnly || opts.LightOnly) && opts.DomainGate == null && opts.AdioGuards == null)
                     gateCriteria.RequireGrayImprovement = false;
                 LastDomainVerification = Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, candIndep, gateCriteria);
@@ -1387,7 +1390,7 @@ namespace D65Cal {
                     catch { restoreFailedInTry = true; throw; }
                 }
                 if (Log != null) {
-                    string gateMsg = pending ? "avviso fotometrico · in attesa di conferma" : keep
+                    string gateMsg = pending ? "avviso · in attesa di conferma" : keep
                         ? "candidata ammessa alla conferma"
                         : (opts.DryRun ? "dry-run ripristinato"
                            : (useDomainGate && LastDomainVerification.RejectionReasons.Count > 0
@@ -1418,8 +1421,7 @@ namespace D65Cal {
                             : CheckNitGate(finalGate, finalIndep, independent.Count, "Conferma");
                         finalWarning = Quality21(opts,finalGate,preIndep,finalIndep,"Conferma",finalWarning);
                         confirmOk = finalGate.Passed;
-                        if (review && (pending || !confirmOk) &&
-                            (confirmOk || finalWarning)) {
+                        if (review && (finalWarning || (pending && confirmOk))) {
                             Stop.ThrowIfCancellationRequested();
                             confirmOk = ReviewWarning(opts.Nits == null ? PhotometricReview.Prompt(CandidateGate, finalGate) :
                                 string.Join("\n", LastNitRun.Verification) + "\n\n" +
@@ -1434,7 +1436,7 @@ namespace D65Cal {
                                 tx.VerifyCurrent();
                             }
                             Stop.ThrowIfCancellationRequested();
-                            ReviewDecision = confirmOk ? "Compromesso fotometrico accettato dall’operatore" : "Ripristino richiesto dall’operatore";
+                            ReviewDecision = confirmOk ? "Compromesso accettato dall’operatore" : "Ripristino richiesto dall’operatore";
                             if (Log != null) Log(ReviewDecision);
                         }
                         if (!confirmOk && Log != null)

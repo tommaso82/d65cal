@@ -93,6 +93,7 @@ namespace D65Cal {
             bool rb = step != null && step.RbIndex > 0;
             string label = step == null ? "ADIO v2.1" : "ADIO 2.2 · " + step.Phase;
             var guards = (opts.AdioGuards ?? AdioGuards.PreRegisteredSdrV1()).Copy();
+            if (opts.FixedWbPolicy) guards.MaxWhiteLossPct = PhotometricReview.WhiteLimit;
             guards.MaxPhysicalMoves = limit - Trials;
             guards.MaxPatchReads = DecisionLimit(opts) - history.Sum(h => h.DecisionReads);
             var previous = history.LastOrDefault();

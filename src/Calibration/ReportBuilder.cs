@@ -243,7 +243,7 @@ namespace D65Cal {
             }
 
             if (Learning != null) {
-                b.Append("<div class='card'><h2>ADIO 2.1 · Misure e decisioni</h2><p>" + Learning.Samples.Count +
+                b.Append("<div class='card'><h2>ADIO · Misure e decisioni</h2><p>" + Learning.Samples.Count +
                     " misure di lavoro · " + Learning.Effects.Count + " differenze locali · nero " + Html(Learning.Black) + "</p>");
                 foreach (string line in Learning.Notes.Concat(Learning.Checks)) b.Append("<p>" + Html(line) + "</p>");
                 b.Append("</div>");
@@ -410,6 +410,11 @@ namespace D65Cal {
                         ? string.Format(inv, "Nero post-calibrazione B_1 = {0:F4} nit (ri-misurato).", ph.PostAnchor.Black)
                         : string.Format(inv, "Nero post-calibrazione B_1 = {0:F4} nit (ereditato da B_0 · ri-misura 0% non richiesta).", ph.PostAnchor.Black);
                     b.Append("<p style='color:#95aac0;font-size:12px;margin:4px 0 8px'>" + Html(bNote) + " La variazione fisica di Y non è mai normalizzata via.</p>");
+                }
+                if (dv.Warnings.Count > 0) {
+                    b.Append("<h3>Avvisi</h3><ul>");
+                    foreach (var warning in dv.Warnings) b.Append("<li>" + Html(warning) + "</li>");
+                    b.Append("</ul>");
                 }
                 if (dv.RejectionReasons != null && dv.RejectionReasons.Count > 0) {
                     b.Append("<ul style='color:#f87171;font-size:12.5px;margin:4px 0 8px;padding-left:20px'>");

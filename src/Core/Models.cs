@@ -791,6 +791,7 @@ namespace D65Cal {
 
     public sealed class DomainGateCriteria {
         public double MaxWhiteLossPct = 2.0;
+        internal bool SymmetricWhiteLimit;
         public double MaxTotalYRegressionPp = 0.5;
         public double MaxPureEotfRegressionPp = 0.5;
         public double MaxColorDeRegression = 0.35;
@@ -836,6 +837,7 @@ namespace D65Cal {
         public bool PassColorDomain;
         public bool Passed;
         public List<string> RejectionReasons = new List<string>();
+        public List<string> Warnings = new List<string>();
 
         static object Clean(double v) {
             return double.IsNaN(v) || double.IsInfinity(v) ? (object)null : Math.Round(v, 5);
@@ -850,6 +852,7 @@ namespace D65Cal {
                 { "passGrayDomain", PassGrayDomain },
                 { "passColorDomain", PassColorDomain },
                 { "rejectionReasons", RejectionReasons.ToArray() },
+                { "warnings", Warnings.ToArray() },
                 { "grayCount", GrayCount },
                 { "colorCount", ColorCount },
                 { "preGrayRmsUvMilli", Clean(PreGrayRmsUvMilli) },
@@ -1117,14 +1120,16 @@ namespace D65Cal {
                 res.PassPureEotf = true;
             } else {
                 res.PassDeltaWhite = !double.IsNaN(res.Photometry.DeltaWhitePct)
-                    && res.Photometry.DeltaWhitePct >= -crit.MaxWhiteLossPct - 1e-9;
+                    && res.Photometry.DeltaWhitePct >= -crit.MaxWhiteLossPct - 1e-9
+                    && (!crit.SymmetricWhiteLimit || res.Photometry.DeltaWhitePct <= crit.MaxWhiteLossPct + 1e-9);
                 if (baseSetup.ActiveGoal != null)
                     res.PassDeltaWhite = postAnchor != null && baseSetup.ActiveGoal.Contains(postAnchor.White);
                 if (!res.PassDeltaWhite && baseSetup.ActiveGoal != null) {
                     res.RejectionReasons.Add("Bianco fuori obiettivo · " + baseSetup.ActiveGoal.Description());
                 } else if (!res.PassDeltaWhite) {
                     res.RejectionReasons.Add(string.Format(inv,
-                        "Guardia δ_W violata: ΔW = {0:+0.00;-0.00;0.00}% (limite minimo -{1:0.0}%)",
+                        crit.SymmetricWhiteLimit ? "ΔW = {0:+0.00;-0.00;0.00}% (limite ±{1:0.0}%)" :
+                            "Guardia δ_W violata: ΔW = {0:+0.00;-0.00;0.00}% (limite minimo -{1:0.0}%)",
                         res.Photometry.DeltaWhitePct, crit.MaxWhiteLossPct));
                 }
 

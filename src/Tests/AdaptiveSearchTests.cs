@@ -41,8 +41,8 @@ namespace D65Cal {
                 var limits = AdioIterations.Preset(i);
                 var plan = new AutoCalPlan { Profile = CalProfile.BalanceCms, Iterations = limits };
                 var opts = plan.Build(cfg);
-                Assert(opts.Iterations.Candidates == new[] {3,8,20}[i] && opts.Nits.Passes == 1 + 2*i &&
-                    opts.Iterations.CmsPasses == opts.Nits.Passes && opts.Nits.Minutes == new[] {30,90,180}[i],
+                Assert(opts.Iterations.Candidates == new[] {3,8,20}[i] && opts.Nits == null && opts.Iterations.WbPasses == 1 + 2*i &&
+                    opts.Iterations.CmsPasses == opts.Iterations.WbPasses && opts.Iterations.Minutes == new[] {30,90,180}[i],
                     "ADIO · limiti WB2/CMS " + i);
                 limits.Candidates = 0;
                 Assert(opts.Iterations.Candidates > 0, "Limiti congelati");

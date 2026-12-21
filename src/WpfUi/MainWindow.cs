@@ -2327,7 +2327,7 @@ namespace D65Cal {
                             MessageBox.Show(this, message, "AutoCal · conferma risultato", MessageBoxButton.YesNo,
                                 MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes);
                         if (review) engine.ReviewWarning = message => ShowSafeDialog(() =>
-                            MessageBox.Show(this, message, "ADIO · compromesso fotometrico", MessageBoxButton.YesNo,
+                            MessageBox.Show(this, message, "ADIO · verifica degli avvisi", MessageBoxButton.YesNo,
                                 MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes);
                         engine.OnEnterTvIoStandby = () => {
                             if (!cfg.Hardware) return;

@@ -7,7 +7,101 @@ using System.Web.Script.Serialization;
 
 namespace D65Cal {
     public partial class Tests {
+        static void CheckReusedSlopeBounds() {
+            Near(JointWb2.NoisePadPct(new ResponsePoint { Y = 40, SigmaY = 0.16 }), 0.2);
+            Near(JointWb2.NoisePadPct(new ResponsePoint { Y = 80, SigmaY = 0.32 }), 0.2);
+            Near(JointWb2.NoisePadPct(new ResponsePoint { Y = 80, SigmaY = 0.001 }), 0.08);
+            var cfg = new Setup { Delay = 0, White = 120 };
+            int[] levels = {20,30,50,80,90,100};
+            var axes = Enumerable.Range(0,6).Select(i => new ResponseAxis("ch"+i,0,-12,12,2,v => {})).ToArray();
+            foreach (bool curved in new[] {false,true}) {
+                var run = new JointRun { Profile = new DisplayResponse(), Baseline = new ResponseScan(),
+                    Reused = true, Experimental = new Wb22Step { RbIndex = 1 }, Limits = AdioIterations.Preset(1) };
+                var slopes = levels.Select(l => new V[6]).ToArray();
+                for (int i = 0; i < levels.Length; i++) {
+                    var target = Patterns.Gray(cfg,levels[i]).Target;
+                    run.Baseline.Points.Add(new ResponsePoint { Level = levels[i], X = target.X - 0.04*target.Y,
+                        Y = target.Y, Z = target.Z, Replicas = 3 });
+                    slopes[i][0] = new V(0.02*target.Y,0,0);
+                    foreach (var a in axes) run.Profile.Jacobian.Add(new ResponseSlope { Control = a.Id,
+                        Level = levels[i], Step = 2, Curved = curved && i == 0 && a == axes[0] });
+                }
+                var search = new JointWb2(cfg,new AdioGuards(),120,axes,levels,run,CancellationToken.None,null,null,slopes);
+                search.Search(1, name => run.Baseline);
+                Assert(run.Trials.First().Delta[0] == (curved ? 1 : 2), "RB · limite di curvatura sul primo livello");
+            }
+        }
+
+        static void CheckFixedWbPolicy() {
+            foreach (string mode in new[] {"keep","review","decline","finalOnly","white","rise","total","shape","patch","late","overall","dry","strict"}) {
+                var cfg = new Setup { Delay = 0, Meter = "SIM", Gamma = 2.2, OverrideSdrBlack = true };
+                var tv = new VirtualTv(cfg);
+                var original = tv.Snapshot();
+                var opts = new AutoCalPlan { Profile = CalProfile.ExperimentalWb,
+                    Result = mode == "dry" ? CalResult.Restore : CalResult.Keep }.Build(cfg);
+                if (mode == "strict") opts.DomainGate = DomainGateCriteria.AdioSdrV1PreRegistered();
+                int prompts = 0, anchors = 0;
+                bool verification = false;
+                using (var rep = new Report(cfg, "Verifica WB2 " + mode)) {
+                    var meter = new ScriptedMeter { Next = (patch, seq) => {
+                        if (!patch.Grey) return patch.Target;
+                        if (verification && patch.Ire == 100)
+                            return patch.Target * (mode == "white" ? 0.94 : mode == "rise" ? 1.06 :
+                                mode == "finalOnly" || mode == "shape" ? 1 : 0.972);
+                        var shift = (tv.Snapshot()[0] - 11) * 0.008;
+                        return patch.Target + new V(shift * patch.Target.Y,0,0);
+                    }};
+                    var e = new Engine { C = cfg, Meter = meter, Log = rep.Log };
+                    e.Record = (phase,r) => {
+                        bool post = phase == "Candidata" || phase == "Finale";
+                        if (phase == "Ancoraggio Post") anchors++;
+                        if (post) verification = true;
+                        // Isolate independent scores and physical luminance from the simulated search.
+                        if (r.P.Grey && (phase == "Prima" || post)) {
+                            if (post) {
+                                bool mild = mode != "finalOnly" || phase == "Finale";
+                                r.XYZ = r.P.Target * (mode == "total" ? 0.978 : mode == "finalOnly" ? 1 : 0.984);
+                                r.Delta = mild ? 2.3 : 0.6;
+                            } else r.Delta = 4;
+                            if (r.P.Ire == 74) r.Delta = !post ? 0.15 :
+                                mode == "patch" || mode == "late" && phase == "Finale" ? 2.7 :
+                                mode == "finalOnly" && phase == "Candidata" ? 0.15 : 0.78;
+                        }
+                        if (mode == "overall" && (phase == "Prima" || post))
+                            r.Delta = r.P.Grey ? (post ? 0.9 : 1) : (post ? 3.3 : 3);
+                        rep.Record(phase,r);
+                    };
+                    if (mode != "keep" && mode != "strict") e.ReviewWarning = message => {
+                        prompts++;
+                        Assert(message.Contains("74%"), "Dettaglio della patch in avviso");
+                        return mode != "decline";
+                    };
+                    e.Auto(tv, rep.FileName("backup.json"), opts);
+                    bool accepted = mode == "keep" || mode == "review" || mode == "finalOnly";
+                    Assert(e.Accepted == accepted && tv.Snapshot().SequenceEqual(original) == !accepted,
+                        "WB2 · esito " + mode + " " + string.Join(" / ", e.LastDomainVerification.RejectionReasons));
+                    Assert(prompts == (mode == "review" || mode == "decline" || mode == "finalOnly" ? 1 : 0),
+                        "WB2 · una sola decisione, nessuna deroga ai limiti " + mode);
+                    if (mode == "keep") {
+                        var gate = e.LastDomainVerification;
+                        Assert(gate.Passed && anchors == 2 && gate.RejectionReasons.Count == 0 &&
+                            new[] {"Bianco","MAPE Y","MAPE EOTF","Grigi","74%"}.All(name => gate.Warnings.Any(x => x.Contains(name))),
+                            "WB2 · avvisi distinti dai veti su entrambe le serie");
+                    }
+                    if (mode == "late") Assert(e.CandidateGate.Passed && !e.LastDomainVerification.Passed,
+                        "WB2 · regressione alla conferma");
+                    if (mode == "white" || mode == "rise") Assert(!e.CandidateGate.PassDeltaWhite, "Limite ±5%");
+                    if (mode == "total") Assert(!e.CandidateGate.PassTotalY && e.CandidateGate.PassPureEotf, "Limite Y");
+                    if (mode == "shape") Assert(e.CandidateGate.PassTotalY && !e.CandidateGate.PassPureEotf, "Limite EOTF");
+                    if (mode == "overall") Assert(e.CandidateGate.PassGrayDomain && e.CandidateGate.PassColorDomain &&
+                        e.CandidateGate.RejectionReasons.Any(x => x.Contains("RMS complessivo")), "Regressione globale isolata");
+                }
+            }
+        }
+
         static void CheckExperimentalWb() {
+            CheckReusedSlopeBounds();
+            CheckFixedWbPolicy();
             var c = new Setup { Delay = 0 };
             var form = new AutoCalPlan { Profile = CalProfile.ExperimentalWb, Solver = CalEngine.Legacy,
                 Light = LightChoice.Manual, Eotf = true, Cms = true, Wb20 = true };

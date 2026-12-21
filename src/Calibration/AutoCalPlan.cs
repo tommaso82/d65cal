@@ -1,13 +1,12 @@
 // D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: GPL-3.0-or-later
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 
 namespace D65Cal {
-    internal enum CalProfile { Balance, Quick, Grayscale, Full, Custom, Map, BalanceCms, OnlyWb, OnlyCms, OnlyLight, Gamma, GammaWb, FixedWbCms, ExperimentalWb }
+    internal enum CalProfile { Balance, Quick, Grayscale, Full, Custom, Map, BalanceCms, OnlyCms, OnlyLight, Gamma, GammaWb, ExperimentalWb }
     internal enum CalEngine { Joint, Adaptive, Legacy }
     internal enum CalResult { Restore, Keep, Review, Ask }
-    internal enum LightChoice { Measured, Manual, Range, Fixed, Probe }
+    internal enum LightChoice { Manual, Range }
 
     // One source of truth for the preview, the confirmation and the actual session.
     internal sealed class AutoCalPlan {
@@ -21,7 +20,7 @@ namespace D65Cal {
         internal int RbIterations = 2;
         internal bool Experimental { get { return Profile == CalProfile.ExperimentalWb; } }
         internal bool Map { get { return Profile == CalProfile.Map; } }
-        internal bool HasCms { get { return Profile == CalProfile.Custom ? Cms : Profile == CalProfile.Full || Profile == CalProfile.BalanceCms || Profile == CalProfile.OnlyCms || Profile == CalProfile.FixedWbCms; } }
+        internal bool HasCms { get { return Profile == CalProfile.Custom ? Cms : Profile == CalProfile.Full || Profile == CalProfile.BalanceCms || Profile == CalProfile.OnlyCms; } }
         internal bool HasWb { get { return !Map && Profile != CalProfile.OnlyLight && Profile != CalProfile.Gamma && Profile != CalProfile.OnlyCms && (Profile != CalProfile.Custom || Wb2); } }
         internal CalEngine Motor(Setup cfg) {
             if (cfg.Hdr || Map) return CalEngine.Legacy;
@@ -30,12 +29,7 @@ namespace D65Cal {
             if (!HasWb && Solver == CalEngine.Adaptive) return CalEngine.Legacy;
             return Profile == CalProfile.Quick ? CalEngine.Adaptive : Solver;
         }
-        internal bool AllowLight { get { return Profile == CalProfile.OnlyLight ||
-            (HasWb && !Experimental && Profile != CalProfile.OnlyWb && Profile != CalProfile.GammaWb && Profile != CalProfile.FixedWbCms); } }
-        internal bool CanTarget(Setup cfg) { return AllowLight && cfg.RelativeSdr && Motor(cfg) == CalEngine.Joint; }
-        internal bool UsesGoal(Setup cfg) {
-            return CanTarget(cfg) && (Light == LightChoice.Measured || Light == LightChoice.Manual || Light == LightChoice.Range);
-        }
+        internal bool UsesGoal(Setup cfg) { return Profile == CalProfile.OnlyLight && cfg.RelativeSdr && !cfg.Hdr; }
         internal bool CanReview(Setup cfg) { return cfg.RelativeSdr && Motor(cfg) != CalEngine.Legacy; }
 
         internal static string BlockReason(Setup cfg, bool paired, bool unlocked) {
@@ -50,7 +44,7 @@ namespace D65Cal {
             if (!Enum.IsDefined(typeof(CalProfile), Profile) || !Enum.IsDefined(typeof(CalEngine), Solver) ||
                 !Enum.IsDefined(typeof(CalResult), Result) || !Enum.IsDefined(typeof(LightChoice), Light))
                 throw new InvalidOperationException("Completa la selezione del profilo e del risultato.");
-            if (Profile >= CalProfile.OnlyWb && cfg.Hdr) throw new InvalidOperationException("Profilo disponibile in SDR.");
+            if (Profile >= CalProfile.OnlyCms && cfg.Hdr) throw new InvalidOperationException("Profilo disponibile in SDR.");
             if (Profile == CalProfile.OnlyLight && !UsesGoal(cfg))
                 throw new InvalidOperationException("Scegli un obiettivo di luminanza SDR relativa.");
             if (Map) {
@@ -70,7 +64,6 @@ namespace D65Cal {
                 RunCms = HasCms, UseAdioWb2 = HasWb && motor != CalEngine.Legacy,
                 UseJointWb2 = HasWb && joint, MapExtended = motor == CalEngine.Joint && Extended,
                 MeasurePostBlack = !cfg.Hdr && cfg.RelativeSdr && !cfg.OverrideSdrBlack && PostBlack,
-                MapPanelLight = AllowLight && HasWb && joint && Light == LightChoice.Probe && cfg.Hardware,
                 DryRun = Result == CalResult.Restore, AskBeforeKeep = Result == CalResult.Ask
             };
             if (o.CurveOnly) { o.DryRun = true; o.AskBeforeKeep = false; }
@@ -91,8 +84,7 @@ namespace D65Cal {
             if (UsesGoal(cfg)) {
                 if (cfg.Limit < 15) throw new InvalidOperationException("Servono almeno 15 prove per il ciclo di luminanza.");
                 o.Nits = Goal == null ? new NitGoal() : Goal.Copy();
-                o.Nits.Mode = Light == LightChoice.Measured ? WhiteMode.Measured :
-                    Light == LightChoice.Range ? WhiteMode.Range : WhiteMode.Manual;
+                o.Nits.Mode = Light == LightChoice.Range ? WhiteMode.Range : WhiteMode.Manual;
                 o.Nits.Passes = o.Iterations.WbPasses;
                 o.Nits.Minutes = o.Iterations.Minutes;
                 o.Nits.Validate(cfg);
@@ -116,7 +108,7 @@ namespace D65Cal {
                 steps.Add("nuova mappa RGB ±2");
                 steps.Add("rifinitura RGB ±1");
             } else if (!Map && o.RunWb2) steps.Add("WB2 " + (o.UseJointWb2 ? "ADIO v2.1" : o.UseAdioWb2 ? "ADIO v1.2" : "classico"));
-            if (g != null && o.RunWb2) steps.Add("ricontrollo luce");
+            if (o.UseJointWb2) steps.Add("retroilluminazione fissa");
             if (o.RunWb20) steps.Add("WB20");
             if (o.RunCms) steps.Add(o.JointColor ? "CMS ADIO v2.1 (max " + o.Iterations.CmsPasses + " passaggi)" : "CMS classico");
             if (!Map) steps.Add((o.MeasurePostBlack ? "verifica e nero" : "verifica") + (o.JointColor ? " con ColorChecker 24" : ""));
@@ -127,15 +119,14 @@ namespace D65Cal {
             if (o.UseJointWb2 && o.JointColor) patches += (2 + 2*axes) * (o.MapExtended ? 3 : 1);
             string detail = "";
             if (g != null) {
-                string white = g.Mode == WhiteMode.Measured ? "bianco iniziale ±" + g.Tolerance.ToString("0.##", CultureInfo.InvariantCulture) + " nit" : g.Description();
-                detail = string.Format(CultureInfo.InvariantCulture,
-                    o.LightOnly ? "{0}" : "{0} · {1} patch per mappa completa", white, patches);
+                detail = g.Description();
             } else if (Map || o.UseJointWb2) {
                 detail = "Fino a " + patches + " patch per mappa · Gain e Offset RGB ±2";
             }
+            if (o.FixedWbPolicy) detail += " · limiti finali · bianco ±5%, errore Y +2 pp, EOTF +1,5 pp";
             if (o.ProbeCurve) detail += " · gamma e ombre temporanei";
             if (o.JointColor && o.UseJointWb2) detail += " · sonde colore incrociate";
-            if (Experimental) detail += " · luce fissa · ricerca max " + o.Iterations.Minutes + " min";
+            if (Experimental) detail += " · ricerca max " + o.Iterations.Minutes + " min";
             else if (o.UseJointWb2) {
                 var it = o.Iterations;
                 detail += " · max " + it.Candidates + " candidati per mappa" + (o.RunCms ? " e per colore" : "") +

@@ -45,12 +45,11 @@ namespace D65Cal {
         static void AdioSessionTests() {
             InterruptedBaseline();
             var c = new Setup { Delay = 0, Gamma = 2.2, White = 120, OverrideSdrBlack = true };
-            foreach (var profile in new[]{CalProfile.OnlyWb,CalProfile.OnlyCms,CalProfile.OnlyLight,
-                CalProfile.Gamma,CalProfile.GammaWb,CalProfile.FixedWbCms,CalProfile.Full}) {
+            foreach (var profile in new[]{CalProfile.Balance,CalProfile.OnlyCms,CalProfile.OnlyLight,
+                CalProfile.Gamma,CalProfile.GammaWb,CalProfile.BalanceCms,CalProfile.Full}) {
                 var plan = new AutoCalPlan { Profile = profile, Light = LightChoice.Manual, Result = CalResult.Keep };
                 var o = plan.Build(c);
-                Assert(o.JointSession && !o.RunWb20 && (o.Nits != null) == (profile == CalProfile.OnlyLight ||
-                    profile == CalProfile.Full), "Autorizzazioni " + profile);
+                Assert(o.JointSession && !o.RunWb20 && (o.Nits != null) == (profile == CalProfile.OnlyLight), "Autorizzazioni " + profile);
                 if (profile == CalProfile.Gamma) Assert(o.CurveOnly && o.DryRun, "Sola mappa reversibile");
             }
             var v = new VirtualTv(c) { Noise = 0 };
@@ -71,7 +70,7 @@ namespace D65Cal {
                     var plan = new AutoCalPlan { Result = CalResult.Keep, Light = LightChoice.Manual,
                         Profile = mode == "cms" ? CalProfile.OnlyCms : mode == "light" ? CalProfile.OnlyLight :
                             mode == "tone" || mode == "curveFail" ? CalProfile.Gamma :
-                            mode == "full" ? CalProfile.Full : mode == "cross" ? CalProfile.FixedWbCms : CalProfile.OnlyWb,
+                            mode == "full" ? CalProfile.Full : mode == "cross" ? CalProfile.BalanceCms : CalProfile.Balance,
                         Extended = mode == "full" };
                     if (mode == "manual") { plan.Solver = CalEngine.Adaptive; plan.Result = CalResult.Restore; }
                     var opt = plan.Build(cfg);

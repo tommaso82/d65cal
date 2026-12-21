@@ -6,21 +6,19 @@ La mappa misura la risposta locale del display. Il modello predice XYZ a più li
 
 Apri **AutoCal** dalla barra inferiore. La pagina 7 mostra la destinazione scelta in **Meter**. Per una prova offline usa **Simulatore offline**. Per il televisore seleziona **Sonda ArgyllCMS + Pattern HDMI**, verifica sonda e correzione, poi associa il televisore e sblocca le scritture in **Display**. Con **Solo Pattern HDMI** o con il televisore bloccato l’avvio hardware è disabilitato.
 
-Per testare il WB2 lascia **WB2 e luce**, **Mantieni il bianco misurato** e **Ripristina sempre (Dry-Run)** in SDR Relative Y. Controlla il riepilogo, poi premi **Avvia prova e ripristina**. La conferma per la TV mostra l’indirizzo, l’ingresso e la modalità letti al momento, il controllo del segnale e le regolazioni consentite. Anche la prova scrive temporaneamente sul televisore. Verifica sempre l’esito del ripristino.
+Per testare il WB2 lascia **Solo WB2** e **Ripristina sempre (Dry-Run)** in SDR Relative Y. Controlla il riepilogo, poi premi **Avvia prova e ripristina**. La conferma per la TV mostra l’indirizzo, l’ingresso e la modalità letti al momento, il controllo del segnale e le regolazioni consentite. Anche la prova scrive temporaneamente sul televisore. Verifica sempre l’esito del ripristino.
 
 | Profilo | Operazioni |
 |---|---|
-| WB2 e luce | Bilanciamento a due punti e gestione della luce secondo la scelta in Luminanza |
 | Solo WB2 | Gain e Offset con luce fissa |
 | ADIO 2.2 · WB2 sperimentale | Due mappe RGB con 0–4 passate intermedie a verde fisso, solo SDR Relative Y |
 | Solo CMS | Verifica del neutro e regolazione dei sei colori, con luce e WB fissi |
 | Solo luminosità | Obiettivo manuale o intervallo in SDR Relative Y. Mantiene fissi WB e CMS |
 | Mappa gamma e ombre | Misura temporanea dei due controlli con ripristino obbligatorio |
 | Mappa gamma + WB2 | Prima la mappa reversibile, poi il WB2 a luce fissa |
-| WB2 + CMS · luce fissa | Regola il WB2 e poi i sei colori |
-| WB2 + CMS e luce | Consente anche il controllo della luminanza prima del CMS |
+| WB2 + CMS | Regola il WB2 e poi i sei colori a luce fissa |
 | Rapida · WB2 v1.2 | ADIO v1.2 in SDR, senza mappa e senza controllo luce |
-| Scala di grigi | Con ADIO 2.1 misura gamma e ombre, ripristina i due controlli e regola il WB2 con gestione luce |
+| Scala di grigi | Con ADIO 2.1 misura gamma e ombre, ripristina i due controlli e regola il WB2 a luce fissa |
 | Completa | Scala di grigi seguita dal CMS. In ADIO 2.1 il WB20 resta escluso |
 | Personalizzata | Scelta degli stadi. Il WB20 è disponibile come stadio classico separato |
 | Mappa WB2 SDR | Misura la mappa RGB e ripristina il backup, con prova luce ±1 facoltativa sulla TV |
@@ -39,7 +37,7 @@ In **Al termine** scegli una delle quattro politiche.
 In **AutoCal** scegli **ADIO 2.2 · WB2 sperimentale**. Per la prima prova lascia **Iterazioni RB intermedie** su **2** e scegli **Ripristina sempre (Dry-Run)**. Per isolare il contributo di RB confronta una prova a 2 con una a 0 partendo dalle stesse regolazioni. Il numero scelto è un massimo. Il profilo lascia fissi retroilluminazione, gamma, ombre, WB20 e CMS.
 
 1. ADIO acquisisce una nuova mappa RGB a 20, 30, 50, 80, 90 e 100%. Prova Gain e Offset fino a ±2 tacche nei limiti del display. Usa la ricerca congiunta della 2.1 con un massimo di 8 candidati e conferma il miglioramento.
-2. Ogni passata RB riparte dall’ultimo centro misurato e usa le sensibilità della prima ricerca. Gain G e Offset G restano fermi. I quattro comandi R e B possono variare di una tacca in entrambe le direzioni. Uno solo può arrivare a due. ADIO simula fino a 296 mosse e misura la migliore previsione utile. Per avanzare serve una seconda lettura che confermi il vantaggio oltre il rumore. Se manca il vantaggio, ripristina il centro e chiude le passate RB.
+2. Ogni passata RB riparte dall’ultimo centro misurato e usa le sensibilità della prima ricerca. Gain G e Offset G restano fermi. I quattro comandi R e B possono variare di una tacca in entrambe le direzioni. Uno solo può arrivare a due. Se la prima mappa segnala curvatura anche a un solo livello, quel controllo resta limitato a una tacca nelle passate RB. ADIO simula fino a 296 mosse e misura la migliore previsione utile. Per avanzare serve una seconda lettura che confermi il vantaggio oltre il rumore. Se manca il vantaggio, ripristina il centro e chiude le passate RB.
 3. Anche con 0 passate RB, ADIO acquisisce una seconda mappa completa fino a ±2. Ora il verde torna disponibile. La rifinitura ammette al massimo una tacca per controllo, fino a 728 combinazioni simulate. Un tentativo respinto lascia attiva la configurazione precedente per la verifica indipendente.
 
 Il limite di ricerca è 120 minuti. Servono almeno 30 prove disponibili. La ricerca locale confronta le curve rispetto al bianco al 100% di ciascuna configurazione. La verifica indipendente conserva i riferimenti e i criteri di sicurezza ordinari. Durante RB e rifinitura gli scostamenti fotometrici locali vengono segnalati. Una mappa può essere usata con un solo livello fuori tolleranza Y tra 1,5% e 3%, se le verifiche cromatiche sono valide. Una previsione RB imprecisa resta segnalata e non aggiorna le sensibilità. Il passaggio successivo richiede comunque un miglioramento misurato e riconfermato.
@@ -67,7 +65,7 @@ Il report indica obiettivo raggiunto, assenza di mosse utili, rumore, stagnazion
 
 ## WB2 + CMS in SDR con ADIO v2.1
 
-Per la prima prova scegli **WB2 + CMS e luce**, **Mantieni il bianco misurato** e **Ripristina sempre (Dry-Run)**. In **Impostazioni avanzate** usa **ADIO v2.1 · congiunto**. Puoi provare un solo passaggio WB2 per misurare il costo della sessione. Il limite **Passaggi WB2** riguarda solo il bianco. Lascia **Max prove Auto** a 180 in Targets. La soglia minima per questo percorso è 72, di cui 42 riservate al primo passaggio CMS. Una prova indica una configurazione, che può comportare più scritture e letture.
+Per la prima prova scegli **WB2 + CMS** e **Ripristina sempre (Dry-Run)**. In **Impostazioni avanzate** usa **ADIO v2.1 · congiunto**. Puoi provare un solo passaggio WB2 per misurare il costo della sessione. Il limite **Passaggi WB2** riguarda solo il bianco. Lascia **Max prove Auto** a 180 in Targets. La soglia minima per questo percorso è 72, di cui 42 riservate al primo passaggio CMS. Una prova indica una configurazione, che può comportare più scritture e letture.
 
 Anche **Solo CMS** consente la ricerca ADIO. Se scegli il motore classico, v1.2 per il WB2 oppure HDR10, il CMS resta classico. Con ADIO 2.1 servono almeno 42 prove per il solo CMS, 72 con WB2 e 77 con WB2 e mappa gamma. La verifica del neutro viene eseguita anche entrando direttamente dal CMS.
 
@@ -81,7 +79,7 @@ Anche **Solo CMS** consente la ricerca ADIO. Se scegli il motore classico, v1.2 
 
 ### Come leggere il collaudo
 
-Le misure aggiuntive allungano la sessione. **Minuti ricerca** include il CMS nel ciclo in nit ed esclude le serie indipendenti e il ripristino. In Dry-Run confronta **Prima** con **Candidata** per giudicare la correzione. **Finale** segue il ripristino. Controlla sempre `FullCertified` in `restore-verification.json` sulla TV prima di riprovare.
+Le misure aggiuntive allungano la sessione. **Minuti ricerca** include il CMS nei percorsi combinati ed esclude le serie indipendenti e il ripristino. In Dry-Run confronta **Prima** con **Candidata** per giudicare la correzione. **Finale** segue il ripristino. Controlla sempre `FullCertified` in `restore-verification.json` sulla TV prima di riprovare.
 
 In `report.html` cerca **ADIO v2.1 · CMS**. In `adio-cms.json` le voci `Limits`, `StopReason` e `Fits[].Attempts` documentano limiti, motivi e singoli tentativi. Trovi i registri iniziali, le pendenze XYZ, gli ID delle letture, le previsioni, i valori misurati e i motivi delle decisioni. `Fits[].Selected` indica una scelta locale. `SelectedPass` indica il passaggio confermato sulla griglia di lavoro, con 0 per il centro iniziale. `Accepted` e `Restored` descrivono l’esito della sessione. Conserva l’intera cartella della prova.
 
@@ -113,19 +111,19 @@ Confronta l'effetto con il rumore delle repliche, la deriva al ritorno e l'error
 
 ## AutoCal con ADIO v2.1
 
-Per la ricerca congiunta senza target in nit seleziona **ADIO v2.1 · congiunto** nelle impostazioni avanzate e scegli **Lascia fissa la luce** oppure **Luce congiunta ±1** su hardware reale. Per l’ottimizzazione iterativa con controllo in nit vedi [Target SDR in nit](#target-sdr-in-nit).
+Imposta la retroilluminazione prima del WB2. AutoCal la lascia fissa anche nei percorsi combinati. Se vuoi regolarla separatamente, usa [Solo luminosità](#target-sdr-in-nit). La prova temporanea ±1 è disponibile soltanto nella mappa separata.
 
 Il comando di mappatura separata è facoltativo. Con ADIO v2.1 il motore acquisisce la risposta nella fase WB2, dopo eventuali regolazioni EOTF. Può riutilizzare l'ultima mappa separata completata e ripristinata nella stessa istanza dell'app se corrispondono identità del backup, contesto, impostazioni di acquisizione, livelli, registri e passi. Una nuova misura di tutti i livelli controlla la deriva prima del riuso. Una variazione di EOTF o delle altre regolazioni rispetto al backup impedisce il riuso. Alla chiusura dell'app la cache viene persa. I file JSON sono diagnostici.
 
 ### Scelta e conferma
 
 1. Il motore controlla la deriva al ritorno e l'errore della prova combinata. I limiti sperimentali sono 1,5 m-u′v′ e 1,5% di Y a ogni livello. Se la verifica fallisce, il motore può rimappare a ±1 se rimangono passaggi e prove. Una previsione errata su una candidata restringe la rimappatura ai comandi coinvolti e alla coppia di controllo Gain B e Offset B.
-2. Enumera le regolazioni entro i passi caratterizzati. Con tutti i sei registri RGB a ±2 e la retroilluminazione a ±1 ci sono 46.875 configurazioni incluso il centro. Le previsioni devono migliorare sia il ΔE00 RMS sia la distanza RMS da D65 in u′v′ e rispettare le guardie fotometriche. Il punteggio è la radice della media di ΔE00² + 0,25 × (1000 Δu′v′)². In previsione si aggiungono una penalità per l'incertezza e una per il numero di controlli modificati.
+2. Enumera le regolazioni entro i passi caratterizzati. Con tutti i sei registri RGB a ±2 ci sono 15.625 configurazioni incluso il centro. Le previsioni devono migliorare sia il ΔE00 RMS sia la distanza RMS da D65 in u′v′ e rispettare le guardie fotometriche. Il punteggio è la radice della media di ΔE00² + 0,25 × (1000 Δu′v′)². In previsione si aggiungono una penalità per l'incertezza e una per il numero di controlli modificati.
 3. Confronta XYZ misurato e previsto. Un errore superiore a 2 millesimi in u′v′ o al 2% in Y rende inaffidabile la previsione. La misura resta candidata se migliora realmente e rispetta i vincoli. Il modello si aggiorna solo con previsioni attendibili.
 4. Confronta le configurazioni osservate nella mappa corrente e le proposte successive. Può esplorare mosse vicine alla migliore misura quando il modello esaurisce le proposte utili. Rimisura la vincitrice su tutta la griglia. Se la conferma fallisce, torna al centro. Con tempo e prove disponibili riparte da una correzione confermata anche interna alla mappa. ADIO v1.2 resta selezionabile a mano. Errori di comunicazione, misure invalide e cancellazione attivano il recupero.
 5. Il motore completa gli eventuali altri stadi selezionati. Le due serie di verifica indipendenti e il nuovo controllo del bianco rimangono decisivi. I valori scelti localmente possono essere scartati in questa fase.
 
-La mappa WB2 di AutoCal richiede fino a 45 patch di base o 96 estese, compreso il controllo intermedio di deriva nella seconda. L’opzione luce congiunta ±1 aggiunge due scansioni alla prima mappa. In combinazione con CMS si aggiungono misure a 75/75 sul rosso nella base e su RGB nell’estesa, rispettivamente 14 e 42 patch con i soli sei registri WB2. Le sensibilità colore contribuiscono a ordinare proposte WB2 di qualità simile. La ricerca rimane locale e per stadi. Le interazioni fra i sei colori si verificano a ogni passaggio CMS. Il motore esclude il riuso della mappa separata nei percorsi con target in nit o CMS congiunto.
+La mappa WB2 di AutoCal richiede fino a 45 patch di base o 96 estese, compreso il controllo intermedio di deriva nella seconda. In combinazione con CMS si aggiungono misure a 75/75 sul rosso nella base e su RGB nell’estesa, rispettivamente 14 e 42 patch con i soli sei registri WB2. Le sensibilità colore contribuiscono a ordinare proposte WB2 di qualità simile. La ricerca rimane locale e per stadi. Le interazioni fra i sei colori si verificano a ogni passaggio CMS. Il motore esclude il riuso della mappa separata nei percorsi con target in nit o CMS congiunto.
 
 Il report HTML e `adio-joint.json` mostrano sorgente della mappa, configurazioni, previsioni e misure. Le variazioni sono relative al centro di ogni mappa. Senza ciclo in nit, `Earlier` contiene i passaggi precedenti. `Winner` identifica la provenienza della scelta locale, `StopReason` il motivo di arresto. In caso di riuso gli identificatori nella mappa si riferiscono alla sessione originale.
 
@@ -139,13 +137,26 @@ In AutoCal su TV Samsung, un’interruzione può lasciare uno stato diverso dal 
 
 Conserva la cartella intera, in particolare `adio-session.json`. In `Samples` trovi stato e XYZ durante la ricerca, in `Effects` le differenze per tacca fra letture compatibili, in `Tone` la mappa gamma e in `Checks` gli avvisi sulle verifiche. Le misure indipendenti restano escluse dall’apprendimento. I tempi di attesa su hardware possono aumentare fino a 1,5 s oltre il ritardo impostato sulle transizioni e nelle ombre.
 
-Per ciascuna patch di verifica, un aumento ΔE00 oltre il maggiore fra 0,20 e due volte il rumore combinato genera un avviso. Oltre il maggiore fra 0,50 e tre volte il rumore blocca il mantenimento. Per i sei colori di verifica gli obiettivi sperimentali di media e massimo sono 1,5 e 3, con limiti di avviso 2,5 e 4. Per il WB2 senza obiettivo in nit sono 1 e 2, con limiti 2 e 3. Gli avvisi richiedono le altre verifiche e una scelta esplicita per mantenere la calibrazione.
+### Verifica del WB2 a luce fissa in ADIO 2.1 e 2.2
+
+In **Mantieni se conforme** un avviso consente di conservare il risultato dopo la seconda verifica. **Chiedi sui compromessi** richiede una sola decisione se una delle due verifiche genera avvisi. **Chiedi sempre** richiede conferma anche in assenza di avvisi. Un limite superato impone il ripristino in tutte le modalità. In Dry-Run la TV viene sempre ripristinata.
+
+| Misura indipendente | Avviso | Ripristino |
+|---|---|---|
+| Variazione assoluta di W100 rispetto al bianco iniziale | oltre 2% | oltre 5% |
+| Aumento dell’errore medio assoluto Y fisico | oltre 0,5 punti percentuali | oltre 2 punti |
+| Aumento dell’errore medio assoluto EOTF | oltre 0,5 punti percentuali | oltre 1,5 punti |
+| Grigi, ΔE00 medio o massimo | media oltre 2 o massimo oltre 3 | valgono anche le verifiche di regressione |
+| Aumento ΔE00 di una patch | oltre 0,50 e oltre 3 volte il rumore combinato | oltre 2 e oltre 3 volte il rumore combinato |
+
+Le due verifiche devono confermare il miglioramento dei grigi e la tenuta dei colori. Un aumento del ΔE00 RMS complessivo oltre il maggiore tra 0,05 e il rumore combinato RMS blocca il mantenimento. Restano obbligatori i controlli su completezza delle misure, segnale, LUT e stato della TV. Il CMS mantiene i controlli separati sui gruppi Gamut e ColorChecker, anche per il massimo del gruppo. Gli avvisi compaiono nel rapporto e nel campo `warnings` dei file di verifica, separati dai motivi di ripristino.
+
+Per **Solo CMS** e **Solo luminosità** restano le regole precedenti. Su ogni patch un aumento ΔE00 oltre il maggiore tra 0,20 e due volte il rumore combinato genera un avviso, oltre il maggiore tra 0,50 e tre volte il rumore blocca il mantenimento. Gli avvisi richiedono le altre verifiche e una scelta esplicita. Per il gamut gli obiettivi di media e massimo sono 1,5 e 3, con limiti di avviso 2,5 e 4.
 
 ## Target SDR in nit
 
-In SDR Relative Y il motore ADIO v2.1 offre tre obiettivi in nit. Il controllo dedicato della luce è incluso in queste tre scelte. Prima di confermare la TV controlla la voce **luce ±6 tacche** nel piano.
+In SDR Relative Y scegli **Solo luminosità**. Il motore mantiene fissi WB e CMS. Prima di confermare la TV controlla la voce **luce ±6 tacche** nel piano.
 
-- **Mantieni il bianco misurato** è la scelta iniziale. Il motore usa il bianco al 100% appena misurato dopo il backup. Lo congela per tutti i passaggi della sessione. Una misura precedente in Targets viene ignorata.
 - **Imposta un valore** mostra il campo Bianco (nit). Il valore iniziale modificabile è 120 nit.
 - **Intervallo** mostra Min e Max (inizialmente 110–130 nit). Se il bianco è nella fascia il motore lascia la luce invariata. Fuori fascia cerca il limite più vicino. L’avviso è misurato dal bordo superato. I tentativi sono valutati al rispettivo bianco entro i limiti. Prima della verifica una nuova misura al 100% determina il riferimento comune, limitato alla fascia. La serie iniziale viene ricalcolata con lo stesso riferimento, usando le repliche originali a parità di codici e sfondo. Il CSV conserva i valori al momento dell’acquisizione.
 
@@ -155,22 +166,17 @@ Il simulatore usa una variazione del 4% del bianco iniziale per tacca. Il driver
 
 | Misura sulla verifica indipendente | Obiettivo | Limite per proporre un avviso |
 |---|---:|---:|
-| Bianco al 100% | Bianco iniziale o manuale ±2 nit, oppure intervallo | 5 nit oltre il riferimento o il bordo |
+| Bianco al 100% | Bianco manuale ±2 nit, oppure intervallo | 5 nit oltre il riferimento o il bordo |
 | ΔE00 medio dei grigi | ≤ 1 | ≤ 2 |
 | ΔE00 massimo dei grigi | ≤ 2 | ≤ 3 |
 | Errore medio assoluto EOTF dei grigi | ≤ 2% | ≤ 5% |
 
-I valori sono sperimentali. Imposta il bianco desiderato entro l’intervallo della sonda prima dell’avvio. Nelle modalità misurata e manuale il target resta fisso nel calcolo di ΔE00 e Y durante l’intera calibrazione. La forma della curva viene verificata usando il bianco fisico di ciascuna serie e il nero di riferimento, eventualmente rimisurato se richiesto. Una variazione intenzionale del bianco rispetto alla partenza può quindi essere accettata.
+I valori sono sperimentali. Imposta il bianco desiderato entro l’intervallo della sonda prima dell’avvio. Nella modalità manuale il target resta fisso nel calcolo di ΔE00 e Y durante l’intera calibrazione. La forma della curva viene verificata usando il bianco fisico di ciascuna serie e il nero di riferimento, eventualmente rimisurato se richiesto. Una variazione intenzionale del bianco rispetto alla partenza può quindi essere accettata.
 
 ### Sequenza e limiti
 
 1. Il motore conserva un unico backup iniziale, misura gli ancoraggi e la serie di controllo indipendente. Porta il bianco verso il target una tacca per volta, entro i limiti del driver e al massimo sei tacche in entrambe le direzioni rispetto al backup. Misura il bianco a ogni passo. Si ferma entro la tolleranza, al superamento del target o al primo passo senza miglioramento. In quest’ultimo caso torna alla tacca precedente.
-2. Esegue la mappa reversibile gamma e ombre se richiesta. Per ogni passaggio WB2 acquisisce una nuova mappa RGB. Confronta i grigi normalizzati al bianco della prova. Permette una variazione temporanea del bianco fino al 15% rispetto all’inizio del passaggio. Le verifiche della previsione usano XYZ fisico.
-3. Rimisura la regolazione RGB scelta, recupera il bianco con la luce e ricontrolla i livelli della mappa. Una variazione oltre 0,75 m-u′v′ o 1,5% di Y normalizzata fa ripetere la caratterizzazione se rimangono tempo e prove. Il motore può affinare ulteriormente un risultato ancora lontano dagli obiettivi.
-4. Tra le configurazioni locali misurate privilegia quelle entro gli obiettivi, poi quelle entro i limiti di avviso. A parità di fascia usa il ΔE00 RMS sulla griglia, con margine di 0,05. Se deve tornare a un passaggio precedente, ripristina i suoi valori di luce, WB2, gamma e ombre e li rimisura. Il WB20 opzionale segue questa scelta. Se è previsto anche il CMS ADIO v2.1, la regolazione della luce termina prima della mappa CMS. La serie indipendente resta esclusa dall’ottimizzazione.
-5. Il motore verifica la candidata e, prima di mantenerla, ripete la serie indipendente e il bianco. Restano attive le verifiche di miglioramento dei grigi, non regressione dei colori, Y ed EOTF. Sul limite di regressione Y si aggiunge il solo scostamento percentuale del bianco misurato entro la tolleranza. La guardia di forma EOTF rimane attiva anche se il bianco è perfetto.
-
-La ricerca consente da 1 a 5 passaggi e da 1 a 180 minuti (valori iniziali 3 e 90). Il limite globale delle prove può ridurre i passaggi. Il tempo è controllato tra le operazioni, dalla prima regolazione della luce fino alla fine degli stadi. Backup, misure iniziali, verifica indipendente finale e ripristino sono esclusi. Un timeout causa il ripristino, come un errore di comunicazione o un’interruzione.
+2. Rimisura il bianco e verifica la serie indipendente prima di mantenere il risultato. Una variazione di luminosità richiesta dall’operatore viene valutata rispetto all’obiettivo in nit. La forma della curva viene verificata separatamente.
 
 **Chiedi sui compromessi** consente la conferma manuale solo entro i limiti di avviso e con due serie complete. Sono inoltre necessari il superamento delle guardie sui grigi, sui colori e sulla forma EOTF, un ΔE00 RMS complessivo migliore, colori senza aumento di RMS e regressione Y entro 2 punti percentuali più lo scarto percentuale del bianco dal target. La conferma è facoltativa e viene registrata separatamente. Se manca o se una misura supera i limiti il motore ripristina il backup. In Dry-Run verifica la candidata, ripristina e misura lo stato ripristinato.
 
@@ -180,7 +186,7 @@ Nel report HTML consulta **Target SDR**. Il file `adio-nits.json` contiene le so
 
 Le normali sessioni registrano in `wb2-samples.json` anche le misure valide delle prove scartate, le letture incrociate e W100. L'ordine dei sei registri è Gain R, G, B seguito da Offset R, G, B. `ReadingId` collega le repliche ai CSV. `candidate-verification.json` conserva la valutazione prima della conferma o del ripristino. La valutazione effettiva del motore resta in `domain-verification.json`.
 
-**Chiedi sui compromessi** è facoltativo e disattivato all'avvio. Vale per ADIO WB2 SDR Relative Y con criteri predefiniti. Le guardie locali del solver restano attive. Nella verifica finale, un avviso fotometrico può arrivare all'operatore solo dopo una seconda serie con nuova misura del bianco. Servono verifiche complete, grigi migliorati oltre il margine di rumore, colori senza aumento di ΔE00 RMS e miglioramento complessivo per la serie che genera l'avviso. L'altra serie deve superare la verifica standard o rientrare anch'essa nella fascia di avviso.
+Per **ADIO v1.2** in SDR Relative Y con criteri predefiniti, **Chiedi sui compromessi** è facoltativo e disattivato all’avvio. Le guardie locali del solver restano attive. Nella verifica finale, un avviso fotometrico può arrivare all'operatore solo dopo una seconda serie con nuova misura del bianco. Servono verifiche complete, grigi migliorati oltre il margine di rumore, colori senza aumento di ΔE00 RMS e miglioramento complessivo per la serie che genera l'avviso. L'altra serie deve superare la verifica standard o rientrare anch'essa nella fascia di avviso.
 
 I limiti sperimentali per chiedere una decisione sono |ΔW| ≤ 5%, peggioramento medio Y ≤ 2 punti percentuali ed EOTF ≤ 1,5 punti. Il messaggio mostra i risultati e gli errori per livello. **No** è la scelta predefinita e ripristina il backup. L'eventuale accettazione manuale è registrata separatamente e non trasforma in superata una verifica fallita. In dry-run il ripristino resta obbligatorio.
 

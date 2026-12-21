@@ -121,34 +121,55 @@ namespace D65Cal {
             List<Reading> after, string phase, bool previousWarning) {
             if (!opts.JointSession) return previousWarning;
             Learning.ValidationReads += after.Count;
+            bool fixedWb = opts.FixedWbPolicy;
             bool hard = false, warning = false;
             Action<string,bool> report = (message,fatal) => {
                 if (fatal) hard = true; else warning = true;
                 string detail = phase + (fatal ? " · limite · " : " · avviso · ") + message;
-                gate.RejectionReasons.Add(detail);
+                if (fixedWb && !fatal) gate.Warnings.Add(detail);
+                else gate.RejectionReasons.Add(detail);
                 Learning.Checks.Add(detail);
                 if (Log != null) Log(detail);
             };
-            if (before.Count != after.Count || gate.GrayCount + gate.ColorCount != after.Count ||
+            if (before.Count == 0 || before.Count != after.Count || gate.GrayCount + gate.ColorCount != after.Count ||
                 !before.Select(r => Metrics.PatchKey(r.P)).SequenceEqual(after.Select(r => Metrics.PatchKey(r.P)))) {
                 report("Serie non confrontabili",true);
             } else {
+                if (fixedWb) {
+                    var p = gate.Photometry;
+                    if (p == null || !p.HasData || p.LevelCount != gate.GrayCount || p.Levels.Count != gate.GrayCount ||
+                        gate.GrayCount == 0 || gate.ColorCount == 0) {
+                        report("Verifica indipendente incompleta", true);
+                    } else {
+                        var strict = DomainGateCriteria.AdioSdrV1PreRegistered();
+                        if (gate.PassDeltaWhite && Math.Abs(p.DeltaWhitePct) > strict.MaxWhiteLossPct)
+                            report(string.Format(CultureInfo.InvariantCulture, "Bianco {0:+0.00;-0.00;0}%", p.DeltaWhitePct), false);
+                        if (gate.PassTotalY && p.DeltaTotalMeanAbsYPct > strict.MaxTotalYRegressionPp)
+                            report(string.Format(CultureInfo.InvariantCulture, "MAPE Y +{0:F2} pp", p.DeltaTotalMeanAbsYPct), false);
+                        if (gate.PassPureEotf && p.DeltaPureEotfMeanAbsYPct > strict.MaxPureEotfRegressionPp)
+                            report(string.Format(CultureInfo.InvariantCulture, "MAPE EOTF +{0:F2} pp", p.DeltaPureEotfMeanAbsYPct), false);
+                    }
+                    double noise = Math.Sqrt(before.Zip(after, (a,b) => a.Noise*a.Noise + b.Noise*b.Noise).Average());
+                    if (!(gate.PostOverallRmsDe <= gate.PreOverallRmsDe + AdaptiveSearch.Margin(noise)))
+                        report("Regressione del ΔE00 RMS complessivo oltre il rumore", true);
+                }
                 for (int i = 0; i < before.Count; i++) {
                     var a = before[i]; var b = after[i];
                     double uncertainty = Math.Sqrt(a.Noise*a.Noise + b.Noise*b.Noise);
                     double loss = b.Delta-a.Delta;
-                    if (loss > Math.Max(0.20,2*uncertainty))
+                    if (loss > (fixedWb ? Math.Max(0.50,3*uncertainty) : Math.Max(0.20,2*uncertainty)))
                         report(string.Format(CultureInfo.InvariantCulture,"{0} · ΔE00 {1:F2} → {2:F2} (rumore {3:F2})",
-                            a.P.Name,a.Delta,b.Delta,uncertainty), loss > Math.Max(0.50,3*uncertainty));
+                            a.P.Name,a.Delta,b.Delta,uncertainty), loss > Math.Max(fixedWb ? 2.0 : 0.50,3*uncertainty));
                 }
                 var bands = opts.Nits ?? new NitGoal();
                 var gray = after.Where(r => r.P.Grey).ToList();
                 var gamut = after.Where(r => !r.P.Grey && r.P.Color >= 0).ToList();
                 if (opts.RunWb2 && opts.Nits == null && gray.Count > 0) {
                     double mean = gray.Average(r => r.Delta), max = gray.Max(r => r.Delta);
-                    if (mean > bands.MeanDe || max > bands.MaxDe)
+                    bool exceeds = mean > bands.WarnMeanDe || max > bands.WarnMaxDe;
+                    if (fixedWb ? exceeds : mean > bands.MeanDe || max > bands.MaxDe)
                         report(string.Format(CultureInfo.InvariantCulture,"Grigi ΔE00 medio {0:F2}, massimo {1:F2}",mean,max),
-                            mean > bands.WarnMeanDe || max > bands.WarnMaxDe);
+                            !fixedWb && exceeds);
                 }
                 if (opts.JointColor && gamut.Count == 6) {
                     double mean = gamut.Average(r => r.Delta), max = gamut.Max(r => r.Delta);
@@ -159,6 +180,11 @@ namespace D65Cal {
                         AdaptiveSearch.Margin(Math.Max(gate.PreColorNoise,gate.PostColorNoise)) >= gate.PreColorRmsDe))
                         report("Solo CMS · vantaggio non confermato",true);
                 }
+            }
+            // Both independent series must pass. Review is optional and cannot override a veto.
+            if (fixedWb) {
+                if (hard) gate.Passed = false;
+                return gate.Passed && warning;
             }
             bool eligible = gate.Passed || previousWarning;
             if (hard || warning) gate.Passed = false;

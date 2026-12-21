@@ -20,9 +20,9 @@ namespace D65Cal {
             c.PatternOnly = false;
             var opts = form.Build(c);
             Assert(opts.UseJointWb2 && opts.RunWb2 && opts.DryRun && !opts.RunCms && !opts.RunWb20 && !opts.RunEotf &&
-                opts.Nits.Mode == WhiteMode.Measured, "AutoCal · impostazioni iniziali");
-            Assert(form.Summary(c, opts).Contains("bianco iniziale") && !form.Summary(c, opts).Contains("120") &&
-                form.Summary(c, opts).Contains("ripristino"), "AutoCal · anteprima del bianco sconosciuto");
+                opts.Nits == null && !opts.MapPanelLight, "AutoCal · impostazioni iniziali");
+            Assert(form.Summary(c, opts).Contains("retroilluminazione fissa") && !form.Summary(c, opts).Contains("120") &&
+                form.Summary(c, opts).Contains("ripristino"), "AutoCal · anteprima WB2 a luce fissa");
             form.Profile = CalProfile.Quick;
             opts = form.Build(c);
             Assert(opts.UseAdioWb2 && !opts.UseJointWb2 && !opts.RunCms && !opts.RunEotf && opts.Nits == null, "Profilo rapido");
@@ -52,12 +52,16 @@ namespace D65Cal {
             form.Cms = true;
             Assert(form.Build(c).Nits == null && !form.Build(c).UseJointWb2, "Solo CMS");
             form.Wb2 = true;
-            form.Light = LightChoice.Probe;
-            Assert(form.Build(c).MapPanelLight && form.Build(c).Nits == null, "Sonda luce ±1");
-            form.Light = LightChoice.Fixed;
-            Assert(!form.Build(c).MapPanelLight && form.Build(c).Nits == null, "Luce fissa");
-            form.Light = LightChoice.Manual;
-            Assert(form.Build(c).Nits.Target == 120 && form.Build(c).Nits.Mode == WhiteMode.Manual, "Manuale");
+            foreach (CalProfile profile in Enum.GetValues(typeof(CalProfile))) {
+                foreach (LightChoice choice in Enum.GetValues(typeof(LightChoice))) {
+                    var p = new AutoCalPlan { Profile = profile, Light = choice, Extended = true, ProbeMap = true };
+                    var x = p.Build(c);
+                    Assert((x.Nits != null) == x.LightOnly && x.MapPanelLight == p.Map, "Luce isolata " + profile);
+                    if (x.UseJointWb2) Assert(x.FixedWbPolicy, "WB2 senza scritture luce " + profile);
+                    if (x.LightOnly) Assert(x.Nits.Mode == (choice == LightChoice.Range ? WhiteMode.Range : WhiteMode.Manual),
+                        "Luce autonoma " + choice);
+                }
+            }
             form.Solver = CalEngine.Legacy;
             Assert(!form.Build(c).UseAdioWb2 && form.Build(c).Nits == null, "Classico");
             form.Solver = CalEngine.Adaptive;
@@ -90,7 +94,7 @@ namespace D65Cal {
                     }};
                     var plan = new AutoCalPlan { Result = mode == "dry" ? CalResult.Restore : CalResult.Ask,
                         Light = mode == "manual" ? LightChoice.Manual :
-                            mode == "range" || mode == "unreachable" ? LightChoice.Range : LightChoice.Measured,
+                            mode == "range" || mode == "unreachable" ? LightChoice.Range : LightChoice.Manual,
                         Goal = new NitGoal { Low = mode == "unreachable" ? 170 : 115, High = mode == "unreachable" ? 180 : 140,
                             Tolerance = mode == "warning" ? 0.5 : 2 } };
                     int questions = 0, warnings = 0;
@@ -102,6 +106,10 @@ namespace D65Cal {
                         ReviewWarning = message => { warnings++; return true; },
                         OnRebased = rows => { rebased = rows; rep.RebasePre(rows); } };
                     var request = plan.Build(cfg);
+                    // Preserve coverage of explicit legacy nit requests outside the AutoCal UI.
+                    request.Nits = plan.Goal.Copy();
+                    request.Nits.Mode = mode == "manual" ? WhiteMode.Manual :
+                        plan.Light == LightChoice.Range ? WhiteMode.Range : WhiteMode.Measured;
                     e.Auto(tv, rep.FileName("backup.json"), request);
                     var n = e.LastNitRun;
                     bool keep = mode == "measured" || mode == "manual" || mode == "range" || mode == "warning";
