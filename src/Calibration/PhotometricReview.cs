@@ -6,25 +6,35 @@ using System.Linq;
 namespace D65Cal {
     // Opt-in SDR experiment. Keep the original result intact even when the operator accepts.
     internal static class PhotometricReview {
-        internal const double WhiteLimit = 5, TotalYLimit = 2, EotfLimit = 1.5;
+        internal const double WhiteLimit = 5, PassiveWhiteLossLimit = 10, TotalYLimit = 2, EotfLimit = 1.5;
 
-        internal static DomainGateCriteria FixedWbCriteria() {
+        internal static DomainGateCriteria FixedWbCriteria(bool passiveGainAttenuation = false) {
             var criteria = DomainGateCriteria.AdioSdrV1PreRegistered();
-            criteria.MaxWhiteLossPct = WhiteLimit;
-            criteria.SymmetricWhiteLimit = true;
+            if (passiveGainAttenuation) {
+                criteria.MaxWhiteLossPct = PassiveWhiteLossLimit;
+                criteria.MaxWhiteRisePct = WhiteLimit;
+                criteria.SymmetricWhiteLimit = false;
+                criteria.AllowPassiveWhiteOffset = true;
+            } else {
+                criteria.MaxWhiteLossPct = WhiteLimit;
+                criteria.SymmetricWhiteLimit = true;
+            }
             criteria.MaxTotalYRegressionPp = TotalYLimit;
             criteria.MaxPureEotfRegressionPp = EotfLimit;
             return criteria;
         }
 
-        public static bool Eligible(DomainVerificationResult d, int expectedCount) {
+        public static bool Eligible(DomainVerificationResult d, int expectedCount, bool passiveGainAttenuation = false) {
             if (d == null || d.Passed || !d.PassGrayDomain || !d.PassColorDomain ||
                 (d.PassDeltaWhite && d.PassTotalY && d.PassPureEotf) ||
                 d.GrayCount <= 0 || d.ColorCount <= 0 || d.GrayCount + d.ColorCount != expectedCount)
                 return false;
             var p = d.Photometry;
+            double minWhite = passiveGainAttenuation ? -PassiveWhiteLossLimit : -WhiteLimit;
+            double maxTotalY = TotalYLimit + (passiveGainAttenuation && p != null && p.DeltaWhitePct < 0.0 ? -p.DeltaWhitePct : 0.0);
             return p != null && p.LevelCount == d.GrayCount && p.Levels.Count == d.GrayCount &&
-                Math.Abs(p.DeltaWhitePct) <= WhiteLimit && p.DeltaTotalMeanAbsYPct <= TotalYLimit &&
+                p.DeltaWhitePct >= minWhite && p.DeltaWhitePct <= WhiteLimit &&
+                p.DeltaTotalMeanAbsYPct <= maxTotalY &&
                 p.DeltaPureEotfMeanAbsYPct <= EotfLimit &&
                 d.PostGrayRmsDe + Math.Max(0.015, 0.55 * Math.Max(d.PreGrayNoise, d.PostGrayNoise)) < d.PreGrayRmsDe &&
                 d.PostColorRmsDe <= d.PreColorRmsDe && d.PostOverallRmsDe < d.PreOverallRmsDe;

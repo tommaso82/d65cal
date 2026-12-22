@@ -803,6 +803,8 @@ namespace D65Cal {
 
     public sealed class DomainGateCriteria {
         public double MaxWhiteLossPct = 2.0;
+        public double MaxWhiteRisePct = double.NaN;
+        public bool AllowPassiveWhiteOffset;
         internal bool SymmetricWhiteLimit;
         public double MaxTotalYRegressionPp = 0.5;
         public double MaxPureEotfRegressionPp = 0.5;
@@ -1138,26 +1140,33 @@ namespace D65Cal {
                 res.PassTotalY = true;
                 res.PassPureEotf = true;
             } else {
+                double riseLimit = !double.IsNaN(crit.MaxWhiteRisePct) ? crit.MaxWhiteRisePct : crit.MaxWhiteLossPct;
+                bool checkUpper = crit.SymmetricWhiteLimit || !double.IsNaN(crit.MaxWhiteRisePct);
                 res.PassDeltaWhite = !double.IsNaN(res.Photometry.DeltaWhitePct)
                     && res.Photometry.DeltaWhitePct >= -crit.MaxWhiteLossPct - 1e-9
-                    && (!crit.SymmetricWhiteLimit || res.Photometry.DeltaWhitePct <= crit.MaxWhiteLossPct + 1e-9);
+                    && (!checkUpper || res.Photometry.DeltaWhitePct <= riseLimit + 1e-9);
                 if (baseSetup.ActiveGoal != null)
                     res.PassDeltaWhite = postAnchor != null && baseSetup.ActiveGoal.Contains(postAnchor.White);
                 if (!res.PassDeltaWhite && baseSetup.ActiveGoal != null) {
                     res.RejectionReasons.Add("Bianco fuori obiettivo · " + baseSetup.ActiveGoal.Description());
                 } else if (!res.PassDeltaWhite) {
                     res.RejectionReasons.Add(string.Format(inv,
-                        crit.SymmetricWhiteLimit ? "ΔW = {0:+0.00;-0.00;0.00}% (limite ±{1:0.0}%)" :
-                            "Guardia δ_W violata: ΔW = {0:+0.00;-0.00;0.00}% (limite minimo -{1:0.0}%)",
-                        res.Photometry.DeltaWhitePct, crit.MaxWhiteLossPct));
+                        !double.IsNaN(crit.MaxWhiteRisePct)
+                            ? "ΔW = {0:+0.00;-0.00;0.00}% (intervallo ammesso -{1:0.0}%..+{2:0.0}%)"
+                            : crit.SymmetricWhiteLimit ? "ΔW = {0:+0.00;-0.00;0.00}% (limite ±{1:0.0}%)" :
+                                "Guardia δ_W violata: ΔW = {0:+0.00;-0.00;0.00}% (limite minimo -{1:0.0}%)",
+                        res.Photometry.DeltaWhitePct, crit.MaxWhiteLossPct, riseLimit));
                 }
 
-                // Only the measured uniform white offset within the operator's tolerance is
-                // allowed on top of the original Y budget. Shape still has its own strict gate.
+                // Only the measured uniform white offset within the operator's tolerance (or passive
+                // RGB Gain attenuation needed to reach D65 without raising panel light) is allowed on
+                // top of the original Y budget. Pure EOTF curve shape still has its own strict gate.
                 double totalLimit = crit.MaxTotalYRegressionPp;
                 if (baseSetup.ActiveGoal != null && postAnchor != null) {
                     var g = baseSetup.ActiveGoal;
                     totalLimit += 100 * Math.Min(g.Tolerance, Math.Abs(postAnchor.White - g.Target)) / g.Target;
+                } else if (crit.AllowPassiveWhiteOffset && !double.IsNaN(res.Photometry.DeltaWhitePct) && res.Photometry.DeltaWhitePct < 0.0) {
+                    totalLimit += -res.Photometry.DeltaWhitePct;
                 }
                 res.PassTotalY = res.Photometry.HasData
                     && !double.IsNaN(res.Photometry.DeltaTotalMeanAbsYPct)

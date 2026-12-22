@@ -285,13 +285,19 @@ namespace D65Cal {
             if (Joint != null) {
                 var j = Joint;
                 var history = (j.Earlier ?? new List<JointRun>()).Concat(new[] {j}).ToList();
-                b.Append("<div class='card'><h2>ADIO 2.2 · selezione WB2</h2>");
-                b.Append("<p>Valori assoluti in ordine Gain R/G/B e Offset R/G/B. La conferma confronta due misure della stessa configurazione.</p>");
-                b.AppendFormat(inv, "<p>Luce fissa · iterazioni RB {0}/{1} · verde fisso solo durante RB</p>",
-                    history.Count(h => h.Experimental.RbIndex > 0), j.Experimental.RbLimit);
+                b.Append("<div class='card'><h2>ADIO · selezione WB2 Multi-Scala</h2>");
+                b.Append("<p>Valori assoluti in ordine Gain R/G/B e Offset R/G/B. Sonde direzionali su 30/80/100% e verifica di curva sui 6 livelli.</p>");
+                b.AppendFormat(inv, "<p>Luce fissa · ricentraggi eseguiti {0}/{1} · conferme dirette {2}</p>",
+                    history.Count(h => h.Experimental != null && h.Experimental.RbIndex > 0),
+                    j.Experimental != null ? j.Experimental.RbLimit : 0,
+                    history.Count(h => h.DirectSelection));
                 foreach (var h in history) {
-                    b.AppendFormat(inv, "<p>{0} · {1:F0} s · {2} combinazioni · {3} · {4}</p>",
-                        Html(h.Experimental.Phase), h.Experimental.Seconds, h.Evaluated, Html(h.Reason), Html(h.Experimental.Warning ?? ""));
+                    string phaseLbl = h.Experimental != null ? h.Experimental.Phase : "WB2";
+                    double sec = h.Experimental != null ? h.Experimental.Seconds : 0.0;
+                    string warnLbl = h.Experimental != null ? (h.Experimental.Warning ?? "") : "";
+                    string trLbl = h.TrustRadius > 0 ? (" · raggio ±" + h.TrustRadius) : "";
+                    b.AppendFormat(inv, "<p>{0}{1} · {2:F0} s · {3} combinazioni · {4} · {5}</p>",
+                        Html(phaseLbl), Html(trLbl), sec, h.Evaluated, Html(h.Reason), Html(warnLbl));
                     foreach (var t in h.Trials.Where(x => x.Measurement != null))
                         b.AppendFormat(inv, "<p>{0} · {1} · ΔE00 RMS previsto {2}, misurato {3:F2} · {4} · {5}</p>",
                             Html(t.Source), string.Join(", ", h.Controls.Select(k => t.Measurement.State[k])),

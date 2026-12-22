@@ -229,11 +229,15 @@ namespace D65Cal {
         }
 
         V[] CaptureAdaptiveOrFixed(Patch p, string phase, AcquisitionStrategy strat, bool forceStrict,
-            Stopwatch patchWatch, int patchLimitMs, int retryIdx, int retryMax) {
+            Stopwatch patchWatch, int patchLimitMs, int retryIdx, int retryMax, bool fastBrightProbe = false) {
             var samples = new List<V>();
             int targetN = strat == AcquisitionStrategy.Fast1x ? 1
                 : (strat == AcquisitionStrategy.AdaptiveHcfr ? 1 : C.RepeatsFor(p.Target.Y));
-            if (forceStrict) targetN = Math.Max(2, C.RepeatsFor(p.Target.Y));
+            if (forceStrict) {
+                targetN = (fastBrightProbe && p != null && p.Grey && p.Ire >= 80.0 && p.Target.Y >= 20.0)
+                    ? 2
+                    : Math.Max(2, C.RepeatsFor(p.Target.Y));
+            }
 
             int patchIdx = CurrentPatchIndex > 0 ? CurrentPatchIndex : 1;
             int patchTot = TotalPatchCount > 0 ? TotalPatchCount : 1;
@@ -278,7 +282,7 @@ namespace D65Cal {
         }
 
         internal Reading SampleCore(Patch p, string phase, bool forceStrict, bool allowAnchorReuse,
-            bool allowOperatorPromptInStrict, bool allowCandidateDrop) {
+            bool allowOperatorPromptInStrict, bool allowCandidateDrop, bool fastBrightProbe = false) {
             Stop.ThrowIfCancellationRequested();
 
             CheckNitTime();
@@ -321,7 +325,7 @@ namespace D65Cal {
                     throw new TimeoutException("Timeout complessivo patch " + p.Name + " (" + C.PatchTimeoutSec + " s)");
                 }
                 if (Display != null) Display(p);
-                var raw = CaptureAdaptiveOrFixed(p, phase, strat, forceStrict, patchWatch, patchLimitMs, autoRetries, retryLimit);
+                var raw = CaptureAdaptiveOrFixed(p, phase, strat, forceStrict, patchWatch, patchLimitMs, autoRetries, retryLimit, fastBrightProbe);
                 Stop.ThrowIfCancellationRequested();
                 PatchReads++;
                 r = new Reading(C, p, raw, phase);
@@ -1264,9 +1268,14 @@ namespace D65Cal {
                     Stop.ThrowIfCancellationRequested();
 
                     PostAnchor = MeasurePostAnchor(PreAnchor, opts.MeasurePostBlack);
+                    bool passiveGain = opts.FixedWbPolicy && state.Length >= 3 && tx.Original.Length >= 3 &&
+                        state[0] <= Math.Max(0, tx.Original[0]) &&
+                        state[1] <= Math.Max(0, tx.Original[1]) &&
+                        state[2] <= Math.Max(0, tx.Original[2]) &&
+                        (state[0] < tx.Original[0] || state[1] < tx.Original[1] || state[2] < tx.Original[2]);
                     bool useDomainGate = opts.EnforceDomainGate || opts.DomainGate != null || opts.JointSession;
                     var gateCriteria = opts.DomainGate ?? (opts.AdioGuards != null ? opts.AdioGuards.ToDomainGateCriteria() : DomainGateCriteria.AdioSdrV1PreRegistered());
-                    if (opts.FixedWbPolicy) gateCriteria = PhotometricReview.FixedWbCriteria();
+                    if (opts.FixedWbPolicy) gateCriteria = PhotometricReview.FixedWbCriteria(passiveGain);
                     if ((opts.JointCmsOnly || opts.LightOnly) && opts.DomainGate == null && opts.AdioGuards == null)
                         gateCriteria.RequireGrayImprovement = false;
                     LastDomainVerification = cms22 ? Metrics.MeasureDomains(C,PreAnchor,PostAnchor,preIndep,candIndep) :
@@ -1286,10 +1295,10 @@ namespace D65Cal {
 
                     bool review = !opts.DryRun && !C.Hdr && C.RelativeSdr && opts.JointSession &&
                         ReviewWarning != null && opts.DomainGate == null && opts.AdioGuards == null;
-                    bool candidateWarning = opts.Nits == null ? PhotometricReview.Eligible(CandidateGate, independent.Count)
+                    bool candidateWarning = opts.Nits == null ? PhotometricReview.Eligible(CandidateGate, independent.Count, passiveGain)
                         : CheckNitGate(CandidateGate, candIndep, independent.Count, "Candidata");
                     candidateWarning = cms22 ? CheckCms22(CandidateGate,preIndep,candIndep,"Candidata") :
-                        CheckSessionQuality(opts,CandidateGate,preIndep,candIndep,"Candidata",candidateWarning);
+                        CheckSessionQuality(opts,CandidateGate,preIndep,candIndep,"Candidata",candidateWarning,passiveGain);
                     if (recoverWb && !CandidateGate.Passed) {
                         RestorePreCms(tx,state,"Veto CMS sulla candidata");
                         continue;
@@ -1334,10 +1343,10 @@ namespace D65Cal {
                                 Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, finalIndep, gateCriteria);
                             LastDomainVerification = finalGate;
                             LastPhotometricDecomposition = finalGate.Photometry;
-                            bool finalWarning = opts.Nits == null ? PhotometricReview.Eligible(finalGate, independent.Count)
+                            bool finalWarning = opts.Nits == null ? PhotometricReview.Eligible(finalGate, independent.Count, passiveGain)
                                 : CheckNitGate(finalGate, finalIndep, independent.Count, "Conferma");
                             finalWarning = cms22 ? CheckCms22(finalGate,preIndep,finalIndep,"Conferma") :
-                                CheckSessionQuality(opts,finalGate,preIndep,finalIndep,"Conferma",finalWarning);
+                                CheckSessionQuality(opts,finalGate,preIndep,finalIndep,"Conferma",finalWarning,passiveGain);
                             if (recoverWb && !finalGate.Passed) {
                                 RestorePreCms(tx,state,"Veto CMS alla conferma");
                                 continue;

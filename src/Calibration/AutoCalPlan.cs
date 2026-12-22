@@ -83,15 +83,16 @@ namespace D65Cal {
             var g = o.Nits;
             if (g != null) steps.Add("luce ±" + NitGoal.Travel + " tacche");
             if (o.RunEotf) steps.Add(o.ProbeCurve ? "mappa gamma e ombre con rientro" : "gamma e ombre");
-            if (o.MapResponse || o.UseJointWb2) {
+            if (o.MapResponse) {
                 steps.Add("mappa " + (o.MapExtended ? "20/30/50/80/90/100%" : "30/80/100%"));
                 if (o.MapPanelLight) steps.Add("luce ±1 se disponibile");
+            } else if (o.UseJointWb2) {
+                steps.Add("mappa direzionale rapida 30/80/100%");
             }
             if (o.RbIterations.HasValue) {
-                steps.Add("ADIO 2.2 · WB2 RGB");
-                if (o.RbIterations > 0) steps.Add("fino a " + o.RbIterations + " iterazioni RB a verde fisso");
-                steps.Add("nuova mappa RGB ±2");
-                steps.Add("rifinitura RGB ±1");
+                steps.Add("ADIO Multi-Scala · avvicinamento rapido WB2");
+                if (o.RbIterations > 0) steps.Add("fino a " + o.RbIterations + " ricentraggi con Broyden");
+                steps.Add("checkpoint 6 livelli e rifinitura RGB ±1");
             } else if (!Map && o.RunWb2) steps.Add("WB2 classico");
             if (o.UseJointWb2) steps.Add("retroilluminazione fissa");
             if (o.RunWb20) steps.Add("WB20");
@@ -101,7 +102,7 @@ namespace D65Cal {
             var details = new List<string>();
             if (g != null) details.Add(g.Description());
             if (Map) details.Add("Fino a " + (15 + (o.MapPanelLight ? 2 : 0)) * (o.MapExtended ? 6 : 3) + " patch");
-            if (o.UseJointWb2) details.Add("Due mappe RGB ±2 · fino a 96 patch ciascuna");
+            if (o.UseJointWb2) details.Add("Sonde direzionali 30/80/100% · checkpoint 20/30/50/80/90/100%");
             if (o.Cms22 != null) {
                 details.Add("CMS OFAT ±3");
                 if (!o.Cms22.Rules.Any(o.Cms22.Blocks)) details.Add("veto CMS non bloccanti");

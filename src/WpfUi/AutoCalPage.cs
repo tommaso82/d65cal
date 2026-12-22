@@ -305,7 +305,7 @@ namespace D65Cal {
 
             var advanced = new StackPanel();
             var choices = new WrapPanel();
-            calRb = Choice(choices,"Iterazioni RB",110,"0","1","2","3","4");
+            calRb = Choice(choices,"Ricentraggi WB2",126,"0","1","2","3","4");
             calRb.SelectedIndex = 2;
             hdrTone = ToggleField(choices,"Gamma e ombre HDR");
             hdrFine = ToggleField(choices,"WB20 dopo il WB2");

@@ -7,14 +7,21 @@ using System.Linq;
 namespace D65Cal {
     public sealed class Wb22Step {
         public string Phase, Warning;
-        public int RbLimit, RbIndex;
-        public bool FinalRgb;
+        public int RbLimit, RbIndex, TrustRadius;
+        public bool FinalRgb, LockGreenOffset;
         public double Seconds;
         public List<JointTrial> Shortlist = new List<JointTrial>();
         internal bool Restricted { get { return RbIndex > 0 || FinalRgb; } }
 
         internal bool Allows(int[] delta) {
             // Native order: Gain RGB, Offset RGB. The origin is handled separately.
+            if (LockGreenOffset && delta.Length > 4 && delta[4] != 0) return false;
+            if (TrustRadius > 0) {
+                int cap = FinalRgb ? 1 : TrustRadius;
+                for (int i = 0; i < delta.Length; i++)
+                    if (Math.Abs(delta[i]) > cap) return false;
+                return true;
+            }
             if (!Restricted) return true;
             if (RbIndex > 0 && (delta[1] != 0 || delta[4] != 0)) return false;
             int doubles = 0;
@@ -25,12 +32,29 @@ namespace D65Cal {
             return true;
         }
 
-        // Permit one moderately displaced Y level across both centre checks and
-        // the combined probe. Never forgive chromatic errors or missing checks.
+        // Permit one moderately displaced Y level across return/validation checks.
+        // Never forgive chromatic errors or missing checks.
         internal bool Usable(DisplayResponse m, int[] levels) {
             if (JointWb2.Reliable(m, levels)) return true;
-            if (m == null || !m.Complete || m.Scans.Count < 2 || m.Validation.Count != levels.Length ||
+            if (m == null || !m.Complete || m.Scans.Count < 2 ||
                 !(m.MaxReturnUvMilli <= 1.5 && m.MaxReturnYPct <= 3)) return false;
+            if (m.Validation.Count == 0) {
+                var baseScan = m.Scans[0];
+                var retScan = m.Scans[m.Scans.Count - 1];
+                int displaced = 0;
+                int displacedLevel = 0;
+                foreach (int l in levels) {
+                    double duv = 1000.0 * (Science.UV(retScan.At(l).Vector()) - Science.UV(baseScan.At(l).Vector())).Norm;
+                    double dy = Math.Abs(100.0 * (retScan.At(l).Y / baseScan.At(l).Y - 1.0));
+                    if (!(duv <= 1.5 && dy <= 3.0)) return false;
+                    if (dy > 1.5) { displaced++; displacedLevel = l; }
+                }
+                if (displaced > 1) return false;
+                if (displaced == 1)
+                    Warning = "Scostamento Y isolato al " + displacedLevel + "% · solo ricerca locale";
+                return true;
+            }
+            if (m.Validation.Count != levels.Length) return false;
             var affected = new HashSet<int>();
             foreach (int l in levels) {
                 var checks = m.Validation.Where(p => p.Level == l).ToList();
@@ -48,31 +72,68 @@ namespace D65Cal {
     }
 
     public partial class Engine {
+        static readonly int[] FastWb2ProbeLevels = { 30, 80, 100 };
+        static readonly int[] FullWb2EvalLevels = { 20, 30, 50, 80, 90, 100 };
+
         void RunWb22(IControls tv, Transaction tx, CalibrationOptions opts, int[] state, string context,
             int limit, int stage, int stages, List<JointRun> history) {
             int rb = opts.RbIterations.Value;
-            // Keep the second full scan and a confirmed unit-step move in reserve.
-            const int reserve = 15;
-            Func<int,bool,bool> execute = (index, final) => {
-                var step = new Wb22Step { RbLimit = rb, RbIndex = index, FinalRgb = final,
-                    Phase = final ? "RGB finale ±1" : index == 0 ? "RGB iniziale" : "RB " + index + "/" + rb };
-                var watch = Stopwatch.StartNew();
-                if (Log != null) Log("ADIO 2.2 · " + step.Phase);
-                try {
-                    return RunJoint(tv, tx, opts, state, context, final ? limit : limit - reserve,
-                        stage, stages, history, step);
-                } finally { step.Seconds = watch.Elapsed.TotalSeconds; }
+            int[] initialNative = (int[])state.Take(6).ToArray();
+            // Keep enough reserve for local refresh (<= 6 moves) and final +-1 Vernier verification.
+            const int reserve = 8;
+
+            // Phase 1: Self-calibrating directional 30/80/100% map + coarse trust-region jump
+            var coarseStep = new Wb22Step {
+                RbLimit = rb, RbIndex = 0, FinalRgb = false,
+                LockGreenOffset = true, Phase = "Avvicinamento rapido 30/80/100%"
             };
-            execute(0, false);
-            for (int i = 1; i <= rb; i++) {
-                // A poor RB prediction cannot update the slopes. A repeatable measured
-                // improvement can still serve as the next centre on the original fit.
-                if ((i == 1 && LastJoint.Unreliable) ||
-                    LastJoint.AtTarget || LastJoint.Baseline == null ||
-                    limit - Trials < reserve + 2 || DecisionLimit(opts) - history.Sum(h => h.DecisionReads) < 24) break;
-                if (!execute(i, false)) break;
+            ResponseScan initial6Scan;
+            var watch1 = Stopwatch.StartNew();
+            if (Log != null) Log("ADIO · " + coarseStep.Phase);
+            bool moved1;
+            try {
+                moved1 = RunMultiScaleCoarse(tv, tx, opts, state, initialNative, context,
+                    Math.Max(Trials + 8, limit - reserve), stage, stages, history, coarseStep, out initial6Scan);
+            } finally { coarseStep.Seconds = watch1.Elapsed.TotalSeconds; }
+
+            // Phase 2: Up to `rb` trust-region recentering jumps on {30, 80, 100%} reusing Broyden-updated slopes
+            if (moved1 && !LastJoint.AtTarget && !LastJoint.Unreliable) {
+                for (int i = 1; i <= rb; i++) {
+                    if (LastJoint.AtTarget || LastJoint.Baseline == null || limit - Trials < reserve + 1) break;
+                    double maxUv3 = FastWb2ProbeLevels.Max(l =>
+                        1000.0 * (Science.UV(LastJoint.Trials.Last().Measurement.At(l).Vector()) -
+                                  Science.UV(Patterns.Gray(C, l).Target)).Norm);
+                    if (maxUv3 <= 1.25) break;
+
+                    var recStep = new Wb22Step {
+                        RbLimit = rb, RbIndex = i, FinalRgb = false,
+                        TrustRadius = Math.Max(3, LastJoint.TrustRadius),
+                        LockGreenOffset = true,
+                        Phase = "Ricentraggio " + i + "/" + rb
+                    };
+                    var wRec = Stopwatch.StartNew();
+                    if (Log != null) Log("ADIO · " + recStep.Phase);
+                    bool recMoved;
+                    try {
+                        recMoved = RunMultiScaleRecenter(tv, tx, opts, state, initialNative, context,
+                            limit - reserve, stage, stages, history, recStep);
+                    } finally { recStep.Seconds = wRec.Elapsed.TotalSeconds; }
+                    if (!recMoved || LastJoint.Unreliable) break;
+                }
             }
-            execute(0, true);
+
+            // Phase 3: Full 6-level {20, 30, 50, 80, 90, 100%} checkpoint, conditional local refresh, and +-1 Vernier polish
+            var finalStep = new Wb22Step {
+                RbLimit = rb, RbIndex = 0, FinalRgb = true,
+                TrustRadius = 1, LockGreenOffset = false,
+                Phase = "Rifinitura 6 livelli ±1"
+            };
+            var watch3 = Stopwatch.StartNew();
+            if (Log != null) Log("ADIO · " + finalStep.Phase);
+            try {
+                RunMultiScalePolish(tv, tx, opts, state, initialNative, context, limit,
+                    stage, stages, history, finalStep, initial6Scan);
+            } finally { finalStep.Seconds = watch3.Elapsed.TotalSeconds; }
         }
     }
 }

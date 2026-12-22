@@ -19,13 +19,13 @@ Read the [consolidation audit and Q90T test procedure](docs/AUDIT-2026-12-18.md)
 
 In SDR choose **Solo WB2**, **Solo CMS** or **WB2 + CMS**. All three keep panel light fixed. Start with **Ripristina (Dry-Run)** and check the independent verification and certified restore before keeping changes. Hardware validation is pending.
 
-WB2 requires SDR Relative Y. It runs two fresh six-level RGB maps with up to 0–4 red/blue passes between them (default 2). RB keeps both green controls fixed and reuses the fitted slopes from the initial search. The final RGB search allows one step per control. See [the WB2 test procedure](docs/MAPPA-SDR.md#prova-di-adio-22-sul-wb2) and `adio-2.2.json`.
+WB2 requires SDR Relative Y and uses a Multi-Scale Coarse-to-Fine solver: self-calibrating directional probes on fast bright anchors (`30/80/100%`), up to 0–4 Broyden trust-region recentering jumps (default 2, reaching ±30+ ticks in one session with passive `Gains ≤ 0` headroom tracking), a six-level checkpoint (`20/30/50/80/90/100%`), conditional local refresh and ±1 RGB Vernier refinement with model-consistent direct confirmation. See `adio-2.2.json`.
 
 **Strumenti separati** offers a manual or range luminance target, two diagnostics with mandatory restore (WB2 map and gamma/shadow map), and WB20. Only the standalone WB2 map offers an optional ±1 panel-light probe. HDR10 automatically uses the classic path with optional tone and WB20 stages.
 
 ### ADIO 2.2 · SDR CMS
 
-Select **Solo CMS** or **WB2 + CMS**. In SDR Relative Y the latter runs the two WB2 2.2 maps and optional RB passes before the six-axis CMS. The CMS measures one RGB control at a time at ±3, widens weak probes to ±5 and narrows curved ones to ±2 or ±1. It reuses reliable slopes at a freshly measured centre across passes. Each pass checks all six colours and three grays. Independent verification includes 24 ColorChecker patches.
+Select **Solo CMS** or **WB2 + CMS**. In SDR Relative Y the latter runs Multi-Scale WB2 before the six-axis CMS. The CMS measures one RGB control at a time at ±3, widens weak probes to ±5 and narrows curved ones to ±2 or ±1. It reuses reliable slopes at a freshly measured centre across passes. Each pass checks all six colours and three grays. Independent verification includes 24 ColorChecker patches.
 
 **Impostazioni avanzate → CMS 2.2 · soglie e veto** sets thresholds and chooses off, warning or blocking for each quality check. Only the colour RMS gain blocks by default. Technical checks remain mandatory. A rejected CMS can leave independently verified WB settings in place. Start with **Ripristina (Dry-Run)**. See [the operator guide](docs/MAPPA-SDR.md#cms-22-in-sdr) and `adio-cms.json` for measurements, policy and recovery. Hardware validation is pending.
 

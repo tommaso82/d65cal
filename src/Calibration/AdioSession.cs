@@ -110,7 +110,7 @@ namespace D65Cal {
         // Separate absolute quality from regression. A warning cannot waive a
         // signal, restoration, incomplete series, or cross-domain failure.
         bool CheckSessionQuality(CalibrationOptions opts, DomainVerificationResult gate, List<Reading> before,
-            List<Reading> after, string phase, bool previousWarning) {
+            List<Reading> after, string phase, bool previousWarning, bool passiveGain = false) {
             if (!opts.JointSession) return previousWarning;
             Learning.ValidationReads += after.Count;
             bool fixedWb = opts.FixedWbPolicy;
@@ -127,6 +127,7 @@ namespace D65Cal {
                 !before.Select(r => Metrics.PatchKey(r.P)).SequenceEqual(after.Select(r => Metrics.PatchKey(r.P)))) {
                 report("Serie non confrontabili",true);
             } else {
+                double passiveScale = 1.0;
                 if (fixedWb) {
                     var p = gate.Photometry;
                     if (p == null || !p.HasData || p.LevelCount != gate.GrayCount || p.Levels.Count != gate.GrayCount ||
@@ -134,8 +135,13 @@ namespace D65Cal {
                         report("Verifica indipendente incompleta", true);
                     } else {
                         var strict = DomainGateCriteria.AdioSdrV1PreRegistered();
+                        if (passiveGain && p.PreAnchor != null && p.PostAnchor != null && p.PostAnchor.White > 0 && p.DeltaWhitePct < -strict.MaxWhiteLossPct)
+                            passiveScale = p.PreAnchor.White / p.PostAnchor.White;
                         if (gate.PassDeltaWhite && Math.Abs(p.DeltaWhitePct) > strict.MaxWhiteLossPct)
-                            report(string.Format(CultureInfo.InvariantCulture, "Bianco {0:+0.00;-0.00;0}%", p.DeltaWhitePct), false);
+                            report(string.Format(CultureInfo.InvariantCulture,
+                                passiveGain && p.DeltaWhitePct < 0
+                                    ? "Bianco {0:+0.00;-0.00;0}% (attenuazione passiva verso D65 a luce fissa)"
+                                    : "Bianco {0:+0.00;-0.00;0}%", p.DeltaWhitePct), false);
                         if (gate.PassTotalY && p.DeltaTotalMeanAbsYPct > strict.MaxTotalYRegressionPp)
                             report(string.Format(CultureInfo.InvariantCulture, "MAPE Y +{0:F2} pp", p.DeltaTotalMeanAbsYPct), false);
                         if (gate.PassPureEotf && p.DeltaPureEotfMeanAbsYPct > strict.MaxPureEotfRegressionPp)
@@ -149,9 +155,13 @@ namespace D65Cal {
                     var a = before[i]; var b = after[i];
                     double uncertainty = Math.Sqrt(a.Noise*a.Noise + b.Noise*b.Noise);
                     double loss = b.Delta-a.Delta;
-                    if (loss > (fixedWb ? Math.Max(0.50,3*uncertainty) : Math.Max(0.20,2*uncertainty)))
+                    if (loss > (fixedWb ? Math.Max(0.50,3*uncertainty) : Math.Max(0.20,2*uncertainty))) {
+                        double effectiveLoss = loss;
+                        if (fixedWb && passiveScale > 1.0 && Reading.ValidXYZ(b.XYZ) && b.XYZ.Y > 0)
+                            effectiveLoss = Math.Min(loss, C.Delta(b.XYZ * passiveScale, b.P.Target) - a.Delta);
                         report(string.Format(CultureInfo.InvariantCulture,"{0} · ΔE00 {1:F2} → {2:F2} (rumore {3:F2})",
-                            a.P.Name,a.Delta,b.Delta,uncertainty), loss > Math.Max(fixedWb ? 2.0 : 0.50,3*uncertainty));
+                            a.P.Name,a.Delta,b.Delta,uncertainty), effectiveLoss > Math.Max(fixedWb ? 2.0 : 0.50,3*uncertainty));
+                    }
                 }
                 var bands = opts.Nits ?? new NitGoal();
                 var gray = after.Where(r => r.P.Grey).ToList();

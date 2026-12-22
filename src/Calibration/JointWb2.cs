@@ -1,6 +1,7 @@
 // D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: GPL-3.0-or-later
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 
@@ -18,10 +19,11 @@ namespace D65Cal {
 
     public sealed class JointRun {
         public Wb22Step Experimental;
-        internal V[][] FittedSlopes;
+        internal V[][] FittedSlopes, MinusSlopes, PlusSlopes;
         public string[] Controls;
         public DisplayResponse Profile;
-        public bool Reused, Selected, Unreliable, AtTarget;
+        public bool Reused, Selected, Unreliable, AtTarget, DirectSelection;
+        public int TrustRadius;
         public string StopReason = "Interrotta";
         public int CandidateLimit, Updates;
         public AdioIterations Limits;
@@ -36,25 +38,27 @@ namespace D65Cal {
         public int[] SelectedDelta;
     }
 
-    // One local, discrete search. The supplied response is never modified, including during updates.
+    // One local, discrete search. Supports both exact small-box enumeration and
+    // multi-scale trust-region Gauss-Newton with directional slopes.
     internal sealed class JointWb2 {
         readonly Setup setup;
         readonly AdioGuards guards;
         readonly ResponseAxis[] axes;
         readonly int[] levels;
         readonly V[] targets, origin;
-        readonly V[][] slopes;
+        readonly V[][] slopes, minusSlopes, plusSlopes;
         readonly double[,] noise;
         readonly double margin;
         readonly int whiteIndex;
         readonly JointRun run;
         readonly CancellationToken stop;
-        readonly HashSet<int> visited = new HashSet<int>();
-        readonly int[] actual, support;
-        readonly int combinations;
+        readonly HashSet<string> visited = new HashSet<string>(StringComparer.Ordinal);
+        readonly int[] actual, lo, hi, initialNative;
+        readonly long combinations;
         readonly Score initial;
         readonly double startingLoss;
-        readonly bool restricted;
+        readonly bool restricted, multiScale, allowDirect;
+
         struct Score {
             public double Loss, De, Uv;
             public bool Allowed;
@@ -62,48 +66,105 @@ namespace D65Cal {
         }
 
         internal static bool Reliable(DisplayResponse m, int[] levels) {
-            if (m == null || !m.Complete || m.Scans.Count < 2 || m.Validation.Count != levels.Length ||
+            if (m == null || !m.Complete || m.Scans.Count < 2 ||
                 !(m.MaxReturnUvMilli <= 1.5 && m.MaxReturnYPct <= 1.5)) return false;
+            if (m.Validation.Count == 0) return true;
+            if (m.Validation.Count != levels.Length) return false;
             return levels.All(l => m.Validation.Count(x => x.Level == l && x.ErrorUvMilli >= 0 &&
                 x.ErrorUvMilli <= 1.5 && Math.Abs(x.ErrorYPct) <= 1.5) == 1);
         }
 
+        static string Key(int[] d) {
+            return string.Join(",", d);
+        }
+
         public JointWb2(Setup cfg, AdioGuards limits, ResponseAxis[] controls, int[] grid,
             JointRun trace, CancellationToken token, ResponseScan previousBest = null,
-            V[][] fitted = null) {
-            restricted = trace.Experimental.Restricted;
+            V[][] fitted = null, V[][] fittedMinus = null, V[][] fittedPlus = null,
+            int[] initialState = null, bool allowDirectSelection = false) {
+            restricted = trace.Experimental != null && trace.Experimental.Restricted;
+            int trust = trace.Experimental != null ? trace.Experimental.TrustRadius : 0;
+            multiScale = trust > 0;
+            allowDirect = allowDirectSelection;
             setup = cfg; guards = limits; axes = controls; levels = grid; run = trace; stop = token;
+            run.TrustRadius = trust;
+            initialNative = initialState;
             whiteIndex = Array.IndexOf(levels, 100);
+            if (whiteIndex < 0) whiteIndex = levels.Length - 1;
             actual = new int[axes.Length];
-            support = axes.Select(a => a.Radius).ToArray();
+            lo = new int[axes.Length];
+            hi = new int[axes.Length];
             targets = levels.Select(l => Patterns.Gray(cfg, l).Target).ToArray();
             origin = levels.Select(l => run.Baseline.At(l).Vector()).ToArray();
             slopes = levels.Select(l => new V[axes.Length]).ToArray();
+            minusSlopes = levels.Select(l => new V[axes.Length]).ToArray();
+            plusSlopes = levels.Select(l => new V[axes.Length]).ToArray();
             noise = new double[levels.Length, axes.Length];
             combinations = 1;
+
             for (int j = 0; j < axes.Length; j++) {
-                if (axes[j].Radius == 0) continue;
-                combinations = checked(combinations * (2 * axes[j].Radius + 1));
+                bool anyResolved = false;
+                bool anyCurved = false;
+                int minStep = int.MaxValue;
                 for (int i = 0; i < levels.Length; i++) {
-                    var c = run.Profile.Jacobian.Single(x => x.Control == axes[j].Id && x.Level == levels[i]);
+                    var c = run.Profile.Jacobian.SingleOrDefault(x => x.Control == axes[j].Id && x.Level == levels[i]);
                     if (fitted != null) {
-                        support[j] = Math.Min(support[j], c.Step);
                         slopes[i][j] = fitted[i][j];
+                        minusSlopes[i][j] = fittedMinus != null ? fittedMinus[i][j] : fitted[i][j];
+                        plusSlopes[i][j] = fittedPlus != null ? fittedPlus[i][j] : fitted[i][j];
+                        if (c != null) {
+                            minStep = Math.Min(minStep, c.Step);
+                            anyCurved |= c.Curved;
+                            noise[i, j] = c.SigmaUvMilli * c.SigmaUvMilli;
+                            anyResolved |= !c.Unresolved || slopes[i][j].Norm > 0;
+                        } else {
+                            anyResolved |= slopes[i][j].Norm > 0 || minusSlopes[i][j].Norm > 0 || plusSlopes[i][j].Norm > 0;
+                        }
                     } else {
-                        if (c.Step != axes[j].Radius) throw new InvalidOperationException("Passo diverso dalla mappa.");
-                        slopes[i][j] = c.Unresolved ? new V() : new V(c.DX, c.DY, c.DZ);
+                        if (c == null) throw new InvalidOperationException("Colonna Jacobiana mancante per " + axes[j].Id);
+                        if (!multiScale && axes[j].Radius > 0 && c.Step != axes[j].Radius)
+                            throw new InvalidOperationException("Passo diverso dalla mappa.");
+                        V sym = c.Unresolved ? new V() : new V(c.DX, c.DY, c.DZ);
+                        slopes[i][j] = sym;
+                        minusSlopes[i][j] = c.ForDelta(-1);
+                        plusSlopes[i][j] = c.ForDelta(1);
+                        minStep = Math.Min(minStep, c.Step);
+                        anyCurved |= c.Curved;
+                        anyResolved |= !c.Unresolved;
+                        noise[i, j] = c.SigmaUvMilli * c.SigmaUvMilli;
                     }
-                    // A fitted slope does not extend the measured linear range.
-                    if (c.Curved) support[j] = Math.Min(support[j], 1);
-                    noise[i,j] = c.SigmaUvMilli * c.SigmaUvMilli;
                 }
+                if (multiScale) {
+                    int box = (trace.Experimental != null && trace.Experimental.FinalRgb) ? 1 : trust;
+                    if (anyCurved && box > 2) box = Math.Max(2, box / 2);
+                    if (!anyResolved && fitted == null) {
+                        lo[j] = 0; hi[j] = 0;
+                    } else {
+                        lo[j] = Math.Max(axes[j].Min - axes[j].Center, -box);
+                        int maxHi = axes[j].Max - axes[j].Center;
+                        if (setup.Hardware && initialNative != null && j < 3 && j < initialNative.Length)
+                            maxHi = Math.Min(maxHi, Math.Max(0, initialNative[j]) - axes[j].Center);
+                        hi[j] = Math.Min(maxHi, box);
+                    }
+                } else {
+                    int sup = axes[j].Radius;
+                    if (fitted != null && minStep < int.MaxValue) sup = Math.Min(sup, minStep);
+                    if (anyCurved) sup = Math.Min(sup, 1);
+                    lo[j] = -sup;
+                    hi[j] = sup;
+                }
+                long span = (long)hi[j] - lo[j] + 1;
+                combinations = combinations > 1000000 ? combinations : combinations * Math.Max(1L, span);
             }
-            if (!restricted) run.FittedSlopes = slopes;
+
+            run.FittedSlopes = slopes;
+            run.MinusSlopes = minusSlopes;
+            run.PlusSlopes = plusSlopes;
             margin = Math.Max(0.05, 0.5 * Math.Sqrt(run.Baseline.Points.Average(p => p.SigmaUvMilli * p.SigmaUvMilli)));
-            initial = Evaluate(origin);
-            // Recentring must improve the previous measured checkpoint as well as today's local centre.
-            startingLoss = previousBest == null ? initial.Loss :
-                Math.Min(initial.Loss, Evaluate(levels.Select(l => previousBest.At(l).Vector()).ToArray()).Loss);
+            initial = Evaluate(origin, null);
+            startingLoss = previousBest == null || previousBest.Points.Count < levels.Length
+                ? initial.Loss
+                : Math.Min(initial.Loss, Evaluate(levels.Select(l => previousBest.At(l).Vector()).ToArray(), null).Loss);
             run.InitialScore = initial.Loss; run.InitialDe = initial.De; run.InitialUv = initial.Uv;
         }
 
@@ -112,13 +173,43 @@ namespace D65Cal {
             return Math.Max(0.08, 50 * point.SigmaY / point.Y);
         }
 
+        bool IsPassiveGain(int[] delta) {
+            if (initialNative == null || axes.Length < 3) return false;
+            bool anyReduced = false;
+            for (int k = 0; k < 3; k++) {
+                int v = axes[k].Center + (delta == null ? 0 : delta[k]);
+                int cap = Math.Max(0, initialNative[k]);
+                if (v > cap) return false;
+                if (v < initialNative[k]) anyReduced = true;
+            }
+            return anyReduced;
+        }
+
+        V PredictPoint(int levelIdx, int[] delta, out double stepVariance) {
+            V p = origin[levelIdx];
+            stepVariance = 0.0;
+            for (int j = 0; j < axes.Length; j++) {
+                int d = delta[j];
+                if (d == 0) continue;
+                V sl = d < 0 ? minusSlopes[levelIdx][j] : plusSlopes[levelIdx][j];
+                p = p + sl * d;
+                stepVariance += noise[levelIdx, j] * d * d;
+            }
+            return p;
+        }
+
         // No independent verification samples enter the local objective.
-        Score Evaluate(V[] values, ResponseScan scan = null) {
+        Score Evaluate(V[] values, int[] delta, ResponseScan scan = null) {
             var s = new Score { Allowed = true };
             double de2 = 0, uv2 = 0;
-            // Compare shape at a common W100. Raw XYZ drives residuals and independent verification.
             double w = values[whiteIndex].Y, start = origin[whiteIndex].Y;
             if (!(w > 5) || Math.Abs(w / start - 1) > 0.15) return new Score();
+            double dwW0Pct = 100.0 * (w / setup.EffectiveWhite - 1.0);
+            if (multiScale) {
+                bool passive = IsPassiveGain(delta);
+                double minW = passive ? -9.8 : -4.8;
+                if (dwW0Pct < minW || dwW0Pct > 4.5) return new Score();
+            }
             for (int i = 0; i < levels.Length; i++) {
                 V v = values[i];
                 if (!Reading.ValidXYZ(v) || !(v.Y > 0) || v.Y >= setup.Ceiling) return new Score();
@@ -132,59 +223,54 @@ namespace D65Cal {
                 if (levels[i] == 30 || levels[i] == 80) {
                     bool high = levels[i] == 80;
                     double limit = high ? guards.MaxLocalY80DriftPct : guards.MaxLocalY30DriftPct;
-                    // Predictions get no tolerance. Apply the noise margin only to measurements.
                     double pad = scan == null ? 0 : NoisePadPct(scan.At(levels[i]));
                     pass = guards.EvaluateLocalPhotometry(err, drift, pre, limit, high, true, pad).StrictAcceptable;
-                } else if (levels[i] != 100) pass = Math.Abs(err) <= Math.Abs(pre) + 1.25;
+                } else if (levels[i] != 100) {
+                    pass = Math.Abs(err) <= Math.Abs(pre) + 1.25;
+                }
                 if (!pass) {
-                    if (!restricted) s.Allowed = false;
-                    if (scan != null) s.Detail = (s.Detail == null || !restricted ? "" : s.Detail + " · ") + string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                        "{0}% · errore Y {1:+0.00;-0.00;0}% → {2:+0.00;-0.00;0}% · deriva {3:+0.00;-0.00;0}%", levels[i], pre, err, drift);
+                    if (!restricted || multiScale) s.Allowed = false;
+                    if (scan != null) s.Detail = (s.Detail == null || (!restricted && !multiScale) ? "" : s.Detail + " · ") +
+                        string.Format(CultureInfo.InvariantCulture,
+                            "{0}% · errore Y {1:+0.00;-0.00;0}% → {2:+0.00;-0.00;0}% · deriva {3:+0.00;-0.00;0}%",
+                            levels[i], pre, err, drift);
                 }
                 double de = setup.Delta(v, targets[i]);
                 double uv = 1000 * (Science.UV(v) - Science.UV(targets[i])).Norm;
-                de2 += de * de; uv2 += uv * uv;
+                double uvWeight = (multiScale && levels[i] <= 20) ? 0.12 : 0.25;
+                de2 += de * de;
+                uv2 += (uvWeight / 0.25) * uv * uv;
             }
             s.De = Math.Sqrt(de2 / levels.Length);
             s.Uv = Math.Sqrt(uv2 / levels.Length);
-            s.Loss = Math.Sqrt((de2 + 0.25 * uv2) / levels.Length);
+            double whiteReg = multiScale ? (0.020 * Math.Abs(dwW0Pct) + 0.035 * Math.Max(0.0, dwW0Pct)) : 0.0;
+            s.Loss = Math.Sqrt((de2 + 0.25 * uv2) / levels.Length) + whiteReg;
             return s;
         }
 
-        // Mixed-radix enumeration of native, bounded steps. Noise and write cost break close ties.
-        JointTrial Next(double best) {
-            int bestCode = -1;
-            var delta = new int[axes.Length];
-            var pred = new V[levels.Length];
-            JointTrial result = null;
-            double rank = best - margin;
-            for (int code = 0; code < combinations; code++) {
-                if ((code & 255) == 0) stop.ThrowIfCancellationRequested();
-                if (visited.Contains(code)) continue;
-                int value = code, changed = 0;
+        double CandidateCost(Score score, int[] delta, double variance, int changed) {
+            double reg = 0.20 * Math.Sqrt(variance / levels.Length) + 0.01 * changed;
+            if (multiScale && initialNative != null) {
+                int posGain = 0, l1 = 0;
                 for (int j = 0; j < axes.Length; j++) {
-                    int r = axes[j].Radius, radix = 2 * r + 1;
-                    delta[j] = value % radix - r;
-                    value /= radix;
-                    if (Math.Abs(delta[j]) > support[j]) { changed = -1; break; }
-                    if (delta[j] != 0) changed++;
-                }
-                if (changed <= 0 || (restricted && !run.Experimental.Allows(delta))) continue;
-                run.Evaluated++;
-                double variance = 0;
-                for (int i = 0; i < levels.Length; i++) {
-                    pred[i] = origin[i];
-                    for (int j = 0; j < axes.Length; j++) {
-                        int d = delta[j];
-                        pred[i] = pred[i] + slopes[i][j] * d;
-                        variance += noise[i,j] * d * d;
+                    int tot = axes[j].Center + delta[j];
+                    l1 += Math.Abs(tot - initialNative[j]);
+                    if (j < 3) {
+                        int cap = Math.Max(0, initialNative[j]);
+                        if (tot > cap) posGain += (tot - cap);
                     }
                 }
-                var score = Evaluate(pred);
-                if (!score.Allowed || !(score.De < initial.De && score.Uv < initial.Uv)) continue;
-                double cost = score.Loss + 0.20 * Math.Sqrt(variance / levels.Length) + 0.01 * changed;
-                if (restricted && cost < best - margin) {
-                    var top = run.Experimental.Shortlist;
+                reg += 0.012 * posGain + 0.0012 * l1;
+            }
+            return score.Loss + reg;
+        }
+
+        void ConsiderCandidate(int[] delta, V[] pred, Score score, double cost, double best,
+            ref double rank, ref JointTrial winner) {
+            if (restricted && cost < best - margin && run.Experimental != null) {
+                var top = run.Experimental.Shortlist;
+                string k = Key(delta);
+                if (!top.Any(t => Key(t.Delta) == k)) {
                     int pos = top.FindIndex(t => t.RankedCost > cost);
                     if (pos < 0) pos = top.Count;
                     if (pos < 3) {
@@ -193,14 +279,236 @@ namespace D65Cal {
                         if (top.Count > 3) top.RemoveAt(3);
                     }
                 }
-                if (!(cost < rank)) continue;
-                bestCode = code; rank = cost;
-                result = new JointTrial { Source = "Modello", Delta = (int[])delta.Clone(), PredictedScore = score.Loss,
-                    RankedCost = cost, PredictedDe = score.De, PredictedUv = score.Uv };
-                for (int i = 0; i < levels.Length; i++)
-                    result.Predictions.Add(new PredictionCheck { Level = levels[i], X = pred[i].X, Y = pred[i].Y, Z = pred[i].Z });
             }
-            if (result != null) visited.Add(bestCode);
+            if (!(cost < rank)) return;
+            rank = cost;
+            winner = new JointTrial { Source = "Modello", Delta = (int[])delta.Clone(), PredictedScore = score.Loss,
+                RankedCost = cost, PredictedDe = score.De, PredictedUv = score.Uv };
+            for (int i = 0; i < levels.Length; i++)
+                winner.Predictions.Add(new PredictionCheck { Level = levels[i], X = pred[i].X, Y = pred[i].Y, Z = pred[i].Z });
+        }
+
+        static double[] SolveLinear6(double[,] A, double[] b, int n) {
+            var M = new double[n, n + 1];
+            for (int i = 0; i < n; i++) {
+                for (int j = 0; j < n; j++) M[i, j] = A[i, j];
+                M[i, n] = b[i];
+            }
+            for (int i = 0; i < n; i++) {
+                int piv = i;
+                for (int r = i + 1; r < n; r++)
+                    if (Math.Abs(M[r, i]) > Math.Abs(M[piv, i])) piv = r;
+                if (Math.Abs(M[piv, i]) < 1e-12) continue;
+                if (piv != i) {
+                    for (int c = i; c <= n; c++) {
+                        double tmp = M[i, c]; M[i, c] = M[piv, c]; M[piv, c] = tmp;
+                    }
+                }
+                for (int r = i + 1; r < n; r++) {
+                    double f = M[r, i] / M[i, i];
+                    for (int c = i; c <= n; c++) M[r, c] -= f * M[i, c];
+                }
+            }
+            var x = new double[n];
+            for (int i = n - 1; i >= 0; i--) {
+                if (Math.Abs(M[i, i]) < 1e-12) { x[i] = 0.0; continue; }
+                double s = M[i, n];
+                for (int c = i + 1; c < n; c++) s -= M[i, c] * x[c];
+                x[i] = s / M[i, i];
+            }
+            return x;
+        }
+
+        List<int[]> BuildTrustRegionSeeds() {
+            int n = axes.Length;
+            var seeds = new List<int[]> { new int[n] };
+            var seen = new HashSet<string>(StringComparer.Ordinal) { Key(new int[n]) };
+            Action<int[]> addSeed = s => {
+                var cl = new int[n];
+                for (int j = 0; j < n; j++) cl[j] = (int)Science.Clamp(s[j], lo[j], hi[j]);
+                if (seen.Add(Key(cl))) seeds.Add(cl);
+            };
+
+            double wRatio = origin[whiteIndex].Y / setup.EffectiveWhite;
+            foreach (double cScale in new[] { 1.00, 0.98, 0.96, 0.94, 0.92, 0.905 }) {
+                foreach (double damp in new[] { 0.015, 0.20 }) {
+                    var ATA = new double[n, n];
+                    var ATb = new double[n];
+                    for (int j = 0; j < n; j++) ATA[j, j] = damp;
+                    for (int i = 0; i < levels.Length; i++) {
+                        V tgt = targets[i] * (wRatio * cScale);
+                        double ws = (levels[i] == 100 ? 1.5 : 1.0) / Math.Max(0.5, tgt.Y);
+                        double[] diff = { (tgt.X - origin[i].X) * ws, (tgt.Y - origin[i].Y) * ws, (tgt.Z - origin[i].Z) * ws };
+                        for (int c = 0; c < 3; c++) {
+                            for (int j = 0; j < n; j++) {
+                                V sj = (minusSlopes[i][j] + plusSlopes[i][j]) * 0.5;
+                                double aij = (c == 0 ? sj.X : c == 1 ? sj.Y : sj.Z) * ws;
+                                ATb[j] += aij * diff[c];
+                                for (int k = 0; k < n; k++) {
+                                    V sk = (minusSlopes[i][k] + plusSlopes[i][k]) * 0.5;
+                                    double aik = (c == 0 ? sk.X : c == 1 ? sk.Y : sk.Z) * ws;
+                                    ATA[j, k] += aij * aik;
+                                }
+                            }
+                        }
+                    }
+                    var sol = SolveLinear6(ATA, ATb, n);
+                    var raw = sol.Select(v => (int)Math.Round(Science.Clamp(v, -50, 50))).ToArray();
+                    addSeed(raw);
+                    if (initialNative != null && n >= 3) {
+                        var passive = (int[])raw.Clone();
+                        int maxExcess = 0;
+                        for (int k = 0; k < 3; k++)
+                            maxExcess = Math.Max(maxExcess, axes[k].Center + passive[k] - Math.Max(0, initialNative[k]));
+                        if (maxExcess > 0) {
+                            for (int k = 0; k < 3; k++) passive[k] -= maxExcess;
+                            addSeed(passive);
+                        }
+                        var zeroClamped = (int[])raw.Clone();
+                        for (int k = 0; k < 3; k++) {
+                            int cap = Math.Max(0, initialNative[k]) - axes[k].Center;
+                            if (zeroClamped[k] > cap) zeroClamped[k] = cap;
+                        }
+                        addSeed(zeroClamped);
+                    }
+                }
+            }
+            for (int j = 0; j < n; j++) {
+                if (lo[j] < 0) { var s = new int[n]; s[j] = Math.Max(lo[j], -2); addSeed(s); }
+                if (hi[j] > 0) { var s = new int[n]; s[j] = Math.Min(hi[j], 2); addSeed(s); }
+            }
+            return seeds;
+        }
+
+        JointTrial SearchTrustRegion(double best) {
+            int n = axes.Length;
+            var pred = new V[levels.Length];
+            var evalCache = new Dictionary<string, Tuple<Score, double, V[]>>(StringComparer.Ordinal);
+            double rank = best - margin;
+            JointTrial result = null;
+
+            Func<int[], double> evalPoint = d => {
+                if (restricted && run.Experimental != null && !run.Experimental.Allows(d)) return 1e9;
+                int changed = 0;
+                for (int j = 0; j < n; j++) {
+                    if (d[j] < lo[j] || d[j] > hi[j]) return 1e9;
+                    if (d[j] != 0) changed++;
+                }
+                if (changed <= 0) return 1e9;
+                string key = Key(d);
+                Tuple<Score, double, V[]> cached;
+                if (!evalCache.TryGetValue(key, out cached)) {
+                    run.Evaluated++;
+                    double variance = 0.0;
+                    var pArr = new V[levels.Length];
+                    for (int i = 0; i < levels.Length; i++) {
+                        double sv;
+                        pArr[i] = PredictPoint(i, d, out sv);
+                        variance += sv;
+                    }
+                    var sc = Evaluate(pArr, d);
+                    double c = (!sc.Allowed || !(sc.De < initial.De && sc.Uv < initial.Uv))
+                        ? 1e9
+                        : CandidateCost(sc, d, variance, changed);
+                    cached = Tuple.Create(sc, c, pArr);
+                    evalCache[key] = cached;
+                }
+                if (cached.Item2 < 1e8 && !visited.Contains(key)) {
+                    ConsiderCandidate(d, cached.Item3, cached.Item1, cached.Item2, best, ref rank, ref result);
+                }
+                return cached.Item2;
+            };
+
+            var seeds = BuildTrustRegionSeeds();
+            int[] steps1D = { -4, -2, -1, 1, 2, 4 };
+            int[] steps2D = { -2, -1, 1, 2 };
+
+            foreach (var seed in seeds) {
+                stop.ThrowIfCancellationRequested();
+                var cur = (int[])seed.Clone();
+                double curCost = cur.All(v => v == 0) ? initial.Loss : evalPoint(cur);
+                for (int iter = 0; iter < 8; iter++) {
+                    bool moved = false;
+                    int[] bestNext = null;
+                    double bestNextCost = curCost;
+                    for (int j = 0; j < n; j++) {
+                        foreach (int st in steps1D) {
+                            int nv = cur[j] + st;
+                            if (nv < lo[j] || nv > hi[j]) continue;
+                            var cand = (int[])cur.Clone();
+                            cand[j] = nv;
+                            double cc = evalPoint(cand);
+                            if (cc + 1e-6 < bestNextCost) {
+                                bestNextCost = cc;
+                                bestNext = cand;
+                                moved = true;
+                            }
+                        }
+                    }
+                    for (int j = 0; j < n; j++) {
+                        for (int k = j + 1; k < n; k++) {
+                            foreach (int sj in steps2D) {
+                                int vj = cur[j] + sj;
+                                if (vj < lo[j] || vj > hi[j]) continue;
+                                foreach (int sk in steps2D) {
+                                    int vk = cur[k] + sk;
+                                    if (vk < lo[k] || vk > hi[k]) continue;
+                                    var cand = (int[])cur.Clone();
+                                    cand[j] = vj; cand[k] = vk;
+                                    double cc = evalPoint(cand);
+                                    if (cc + 1e-6 < bestNextCost) {
+                                        bestNextCost = cc;
+                                        bestNext = cand;
+                                        moved = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!moved) break;
+                    cur = bestNext;
+                    curCost = bestNextCost;
+                }
+            }
+            if (result != null) visited.Add(Key(result.Delta));
+            return result;
+        }
+
+        // Exact mixed-radix enumeration for local boxes (<= 15,625 points), switching
+        // automatically to Gauss-Newton + discrete lattice polish on wide trust regions.
+        JointTrial Next(double best) {
+            if (combinations > 20000) return SearchTrustRegion(best);
+
+            var delta = new int[axes.Length];
+            var pred = new V[levels.Length];
+            JointTrial result = null;
+            double rank = best - margin;
+            int total = (int)combinations;
+            for (int code = 0; code < total; code++) {
+                if ((code & 255) == 0) stop.ThrowIfCancellationRequested();
+                int value = code, changed = 0;
+                for (int j = 0; j < axes.Length; j++) {
+                    int span = hi[j] - lo[j] + 1;
+                    if (span <= 1) { delta[j] = lo[j]; }
+                    else { delta[j] = (value % span) + lo[j]; value /= span; }
+                    if (delta[j] != 0) changed++;
+                }
+                if (changed <= 0 || (restricted && run.Experimental != null && !run.Experimental.Allows(delta))) continue;
+                string key = Key(delta);
+                if (visited.Contains(key)) continue;
+                run.Evaluated++;
+                double variance = 0;
+                for (int i = 0; i < levels.Length; i++) {
+                    double sv;
+                    pred[i] = PredictPoint(i, delta, out sv);
+                    variance += sv;
+                }
+                var score = Evaluate(pred, delta);
+                if (!score.Allowed || !(score.De < initial.De && score.Uv < initial.Uv)) continue;
+                double cost = CandidateCost(score, delta, variance, changed);
+                ConsiderCandidate(delta, pred, score, cost, best, ref rank, ref result);
+            }
+            if (result != null) visited.Add(Key(result.Delta));
             return result;
         }
 
@@ -213,16 +521,16 @@ namespace D65Cal {
             }
         }
 
-        // Damped secant correction on the measured direction, including cross responses.
+        // Damped secant correction on the measured direction, including directional slopes.
         // The fit remains local to this run. An outlier never updates the model.
         bool Observe(JointTrial trial, double best, bool update, bool confirming = false) {
             var scan = trial.Measurement;
             stop.ThrowIfCancellationRequested();
             var measured = levels.Select(l => scan.At(l).Vector()).ToArray();
-            var score = Evaluate(measured, scan);
+            var score = Evaluate(measured, trial.Delta, scan);
             trial.GuardDetail = score.Detail;
             trial.MeasuredScore = score.Loss; trial.MeasuredDe = score.De; trial.MeasuredUv = score.Uv;
-            trial.White = scan.At(100).Y;
+            trial.White = scan.At(levels[whiteIndex]).Y;
             var residual = new V[levels.Length];
             for (int i = 0; i < trial.Predictions.Count; i++) {
                 var p = trial.Predictions[i];
@@ -234,18 +542,29 @@ namespace D65Cal {
                 trial.MaxErrorUv = Math.Max(trial.MaxErrorUv, p.ErrorUvMilli);
                 trial.MaxErrorYPct = Math.Max(trial.MaxErrorYPct, Math.Abs(p.ErrorYPct));
             }
-            if (!(trial.MaxErrorUv <= 2 && trial.MaxErrorYPct <= 2)) {
+            double tol = multiScale && run.TrustRadius > 3 ? 2.8 : 2.0;
+            if (!(trial.MaxErrorUv <= tol && trial.MaxErrorYPct <= tol)) {
                 trial.PredictionFailed = true;
                 if (confirming) { trial.Outcome = "Misura non ripetibile"; return false; }
                 run.Unreliable = true;
                 update = false;
             }
             if (update && !trial.Empirical) {
-                for (int i = 0; i < levels.Length; i++)
+                int norm2 = trial.Delta.Sum(v => v * v);
+                for (int i = 0; i < levels.Length; i++) {
                     AdaptiveSearch.Update(slopes[i], trial.Delta, residual[i]);
+                    if (norm2 > 0) {
+                        for (int j = 0; j < trial.Delta.Length; j++) {
+                            if (trial.Delta[j] == 0) continue;
+                            V corr = residual[i] * (0.5 * trial.Delta[j] / norm2);
+                            if (trial.Delta[j] < 0) minusSlopes[i][j] = minusSlopes[i][j] + corr;
+                            else plusSlopes[i][j] = plusSlopes[i][j] + corr;
+                        }
+                    }
+                }
                 run.Updates++;
             }
-            double minGain = Math.Max(margin, 0.5 * Math.Sqrt(scan.Points.Average(p => p.SigmaUvMilli*p.SigmaUvMilli)));
+            double minGain = Math.Max(margin, 0.5 * Math.Sqrt(scan.Points.Average(p => p.SigmaUvMilli * p.SigmaUvMilli)));
             if (!score.Allowed) trial.Outcome = "Vincolo fotometrico · " + trial.GuardDetail;
             else if (!(score.De < initial.De && score.Uv < initial.Uv && score.Loss + minGain < best))
                 trial.Outcome = "Guadagno insufficiente";
@@ -253,40 +572,30 @@ namespace D65Cal {
             return false;
         }
 
-        bool AtTarget(ResponseScan scan) {
-            var s = Evaluate(levels.Select(l => scan.At(l).Vector()).ToArray(), scan);
+        internal bool AtTarget(ResponseScan scan) {
+            var s = Evaluate(levels.Select(l => scan.At(l).Vector()).ToArray(), null, scan);
             if (!s.Allowed || s.De > 1) return false;
             for (int i = 0; i < levels.Length; i++) {
                 V v = scan.At(levels[i]).Vector();
-                double tolerance = levels[i] == 30 ? guards.TargetUv30Milli : guards.TargetUv80Milli;
+                double tolerance = levels[i] <= 30 ? guards.TargetUv30Milli : guards.TargetUv80Milli;
                 if (1000 * (Science.UV(v) - Science.UV(targets[i])).Norm > tolerance) return false;
             }
             return true;
         }
 
-        int Code(int[] d) {
-            int code = 0;
-            for (int i = d.Length - 1; i >= 0; i--) {
-                int r = axes[i].Radius;
-                if (Math.Abs(d[i]) > r) return -1;
-                code = code * (2*r + 1) + d[i] + r;
-            }
-            return code;
-        }
-
         internal void Exclude(int[] native) {
-            if (native.Length == axes.Length)
-                visited.Add(Code(native.Select((v,i) => v - axes[i].Center).ToArray()));
+            if (native != null && native.Length == axes.Length)
+                visited.Add(Key(native.Select((v, i) => v - axes[i].Center).ToArray()));
         }
 
         JointTrial BestProbe() {
             JointTrial best = null;
-            // Reused slopes are a prior. Old readings never compete with live measurements.
             if (run.Reused) return null;
             foreach (var scan in run.Profile.Scans) {
+                if (scan.Points.Count < levels.Length || !levels.All(l => scan.Points.Any(p => p.Level == l))) continue;
                 var d = axes.Select(a => scan.State[a.Id] - a.Center).ToArray();
                 if (d.All(v => v == 0)) continue;
-                visited.Add(Code(d));
+                visited.Add(Key(d));
                 var probe = new JointTrial { Delta = d, Measurement = scan, Empirical = true, Source = scan.Name };
                 run.Probes.Add(probe);
                 if (Observe(probe, startingLoss, false) && (best == null || probe.MeasuredScore < best.MeasuredScore)) best = probe;
@@ -305,42 +614,58 @@ namespace D65Cal {
                 return false;
             }
             JointTrial best = restricted ? null : BestProbe();
-            int[] hi = support, lo = hi.Select(v => -v).ToArray();
+            JointTrial lastMeasured = null;
             for (int n = 1; n <= limit; n++) {
                 if (best != null && AtTarget(best.Measurement)) { run.StopReason = AdaptiveSearch.Target; break; }
                 double threshold = best == null ? startingLoss : best.MeasuredScore;
                 var trial = run.Unreliable ? null : Next(threshold);
                 if (trial == null) {
                     if (restricted) { run.StopReason = AdaptiveSearch.Exhausted; break; }
-                    // Confirm a trusted edge solution before moving the box.
-                    if (best != null && !run.Unreliable && best.Delta.Where((v,k) => hi[k] > 0 && Math.Abs(v) == hi[k]).Any()) {
+                    if (best != null && !run.Unreliable && best.Delta.Where((v, k) => (v == hi[k] && hi[k] > 0) || (v == lo[k] && lo[k] < 0)).Any()) {
                         run.StopReason = "Bordo della mappa"; break;
                     }
                     int[] d = AdaptiveSearch.Neighbor(best == null ? new int[axes.Length] : best.Delta,
-                        lo, hi, x => visited.Contains(Code(x)));
+                        lo, hi, x => visited.Contains(Key(x)));
                     if (d == null) { run.StopReason = AdaptiveSearch.Exhausted; break; }
-                    visited.Add(Code(d));
+                    visited.Add(Key(d));
                     trial = new JointTrial { Delta = d, Source = "Vicinato", Empirical = true };
                 }
                 run.Trials.Add(trial);
                 Apply(trial.Delta);
                 trial.Measurement = read((trial.Empirical ? "Prova empirica " : "Prova congiunta ") + n);
-                if (Observe(trial, threshold, !restricted)) {
+                lastMeasured = trial;
+                if (Observe(trial, threshold, !restricted || multiScale)) {
                     best = trial;
                     misses = 0;
                     if (AtTarget(trial.Measurement)) { run.StopReason = AdaptiveSearch.Target; break; }
-                } else if (restricted) {
+                } else if (restricted && !multiScale) {
                     run.StopReason = trial.Outcome;
                     break;
                 } else if (trial.PredictionFailed) {
                     misses = 0;
                     run.StopReason = AdaptiveSearch.Model;
+                    if (multiScale && restricted) break;
                 } else if (++misses >= AdaptiveSearch.MaxMisses) {
                     run.StopReason = AdaptiveSearch.Stalled;
                     break;
                 }
             }
             if (best != null) {
+                // Model-consistent DirectSelection: when the winner is the currently applied
+                // live trial and matched the independent model prediction within <= 1.2 m-u'v'
+                // and <= 1.2% Y, skip a duplicate local re-read (Stage 5 remains strict & blind).
+                if (allowDirect && ReferenceEquals(best, lastMeasured) && !best.Empirical &&
+                    !best.PredictionFailed && best.Predictions.Count == levels.Length &&
+                    best.MaxErrorUv <= 1.2 && best.MaxErrorYPct <= 1.2 && actual.SequenceEqual(best.Delta)) {
+                    run.DirectSelection = true;
+                    run.Winner = best.Source;
+                    run.SelectedDelta = (int[])best.Delta.Clone();
+                    run.AtTarget = AtTarget(best.Measurement);
+                    if (run.AtTarget) run.StopReason = AdaptiveSearch.Target;
+                    run.Reason = "Selezione diretta (concordanza modello-misura) · " + run.StopReason;
+                    return run.Selected = true;
+                }
+
                 Apply(best.Delta);
                 var confirm = new JointTrial { Source = "Conferma", Delta = best.Delta, PredictedScore = best.MeasuredScore,
                     PredictedDe = best.MeasuredDe, PredictedUv = best.MeasuredUv,

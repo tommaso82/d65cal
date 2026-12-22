@@ -49,9 +49,16 @@ namespace D65Cal {
 
     public sealed class ResponseSlope {
         public string Control;
-        public int Level, Step;
-        public bool Unresolved, Curved;
+        public int Level, Step, SignedStep;
+        public bool Unresolved, Curved, HasDirectional;
         public double DX, DY, DZ, DYPercent, DuMilli, DvMilli, SigmaUvMilli, SigmaY, MidpointErrorUvMilli;
+        public double MinusDX, MinusDY, MinusDZ, PlusDX, PlusDY, PlusDZ;
+
+        internal V ForDelta(int delta) {
+            if (Unresolved || delta == 0) return new V();
+            if (!HasDirectional) return new V(DX, DY, DZ);
+            return delta < 0 ? new V(MinusDX, MinusDY, MinusDZ) : new V(PlusDX, PlusDY, PlusDZ);
+        }
     }
 
     public sealed class ResponseScan {
@@ -85,7 +92,7 @@ namespace D65Cal {
                 var col = Jacobian.SingleOrDefault(x => x.Level == level && x.Control == kv.Key);
                 if (col == null || Math.Abs((long)kv.Value) > col.Step)
                     throw new ArgumentOutOfRangeException("delta", "Controllo o passo non caratterizzato.");
-                xyz = xyz + new V(col.DX, col.DY, col.DZ) * kv.Value;
+                xyz = xyz + col.ForDelta(kv.Value) * kv.Value;
             }
             if (!Reading.ValidXYZ(xyz) || xyz.Y <= 0) throw new InvalidDataException("Previsione XYZ non fisica.");
             return xyz;
@@ -96,19 +103,157 @@ namespace D65Cal {
                 var b = plus.At(a.Level);
                 var center = Scans[0].At(a.Level);
                 double k = 0.5 / axis.Radius;
+                double invR = 1.0 / axis.Radius;
                 V d = (b.Vector() - a.Vector()) * k;
+                V dMinus = (center.Vector() - a.Vector()) * invR;
+                V dPlus = (b.Vector() - center.Vector()) * invR;
                 V uv = (Science.UV(b.Vector()) - Science.UV(a.Vector())) * (1000 * k);
                 V mid = (a.Vector() + b.Vector()) * 0.5;
+                bool unresolved = (b.Vector()-a.Vector()).Norm <= 2*Math.Sqrt(a.SigmaY*a.SigmaY+b.SigmaY*b.SigmaY) &&
+                    1000*(Science.UV(b.Vector())-Science.UV(a.Vector())).Norm <= 2*Math.Sqrt(a.SigmaUvMilli*a.SigmaUvMilli+b.SigmaUvMilli*b.SigmaUvMilli);
+                bool minusFlat = (center.Vector()-a.Vector()).Norm <= 2*Math.Sqrt(a.SigmaY*a.SigmaY+center.SigmaY*center.SigmaY) &&
+                    1000*(Science.UV(center.Vector())-Science.UV(a.Vector())).Norm <= 2*Math.Sqrt(a.SigmaUvMilli*a.SigmaUvMilli+center.SigmaUvMilli*center.SigmaUvMilli);
+                bool plusFlat = (b.Vector()-center.Vector()).Norm <= 2*Math.Sqrt(b.SigmaY*b.SigmaY+center.SigmaY*center.SigmaY) &&
+                    1000*(Science.UV(b.Vector())-Science.UV(center.Vector())).Norm <= 2*Math.Sqrt(b.SigmaUvMilli*b.SigmaUvMilli+center.SigmaUvMilli*center.SigmaUvMilli);
+                if (minusFlat && !plusFlat) dMinus = new V();
+                if (plusFlat && !minusFlat) dPlus = new V();
                 Jacobian.Add(new ResponseSlope { Control = axis.Id, Level = a.Level, Step = axis.Radius,
-                    Unresolved = (b.Vector()-a.Vector()).Norm <= 2*Math.Sqrt(a.SigmaY*a.SigmaY+b.SigmaY*b.SigmaY) &&
-                        1000*(Science.UV(b.Vector())-Science.UV(a.Vector())).Norm <= 2*Math.Sqrt(a.SigmaUvMilli*a.SigmaUvMilli+b.SigmaUvMilli*b.SigmaUvMilli),
+                    Unresolved = unresolved && minusFlat && plusFlat,
+                    HasDirectional = !(unresolved && minusFlat && plusFlat),
                     Curved = Math.Abs(mid.Y-center.Y) > Math.Max(center.Y*0.015,3*center.SigmaY) ||
                         1000*(Science.UV(mid)-Science.UV(center.Vector())).Norm > Math.Max(1.5,3*center.SigmaUvMilli),
-                    DX = d.X, DY = d.Y, DZ = d.Z, DYPercent = 100 * d.Y / center.Y,
+                    DX = d.X, DY = d.Y, DZ = d.Z,
+                    MinusDX = dMinus.X, MinusDY = dMinus.Y, MinusDZ = dMinus.Z,
+                    PlusDX = dPlus.X, PlusDY = dPlus.Y, PlusDZ = dPlus.Z,
+                    DYPercent = 100 * d.Y / center.Y,
                     DuMilli = uv.X, DvMilli = uv.Y, SigmaY = k * Math.Sqrt(a.SigmaY*a.SigmaY + b.SigmaY*b.SigmaY),
                     SigmaUvMilli = k * Math.Sqrt(a.SigmaUvMilli*a.SigmaUvMilli + b.SigmaUvMilli*b.SigmaUvMilli),
                     MidpointErrorUvMilli = 1000 * (Science.UV(mid) - Science.UV(center.Vector())).Norm });
             }
+        }
+
+        // Fast one-sided directional characterization on bright anchor levels, with automatic
+        // opposite-direction fallback when a probed direction is clipped or unresolved.
+        internal void AcquireDirectional(IList<ResponseAxis> axes, Func<int, ResponseSlope[], int> chooseStep,
+            int[] levels, ResponseScan existingBaseline, Func<string, int, ResponsePoint> read,
+            Action<int, int, string> progress, CancellationToken stop) {
+            if (Scans.Count != 0 || axes == null || axes.Count == 0 || chooseStep == null ||
+                levels == null || levels.Length == 0)
+                throw new ArgumentException("Piano direzionale non valido.");
+            var state = axes.ToDictionary(a => a.Id, a => a.Center);
+            Action<ResponseAxis, int> move = (axis, delta) => {
+                stop.ThrowIfCancellationRequested();
+                int target = checked(axis.Center + delta);
+                axis.Set(target);
+                state[axis.Id] = target;
+            };
+            int estimatedScans = (existingBaseline == null ? 1 : 0) + axes.Count + 1;
+            int total = estimatedScans * levels.Length;
+            int done = 0;
+            Func<string, ResponseScan> scan = name => {
+                var run = new ResponseScan { Name = name, State = new Dictionary<string, int>(state) };
+                Scans.Add(run);
+                foreach (int l in levels) {
+                    stop.ThrowIfCancellationRequested();
+                    if (progress != null) progress(Math.Min(++done, total), total, name + " · " + l + "%");
+                    var p = read(name, l);
+                    if (p == null || p.Level != l || p.Replicas < 2 || !Reading.ValidXYZ(p.Vector()) || p.Y <= 0)
+                        throw new InvalidDataException("Campione direzionale non valido al " + l + "%.");
+                    run.Points.Add(p);
+                }
+                return run;
+            };
+
+            ResponseScan baseline;
+            if (existingBaseline != null) {
+                baseline = new ResponseScan { Name = "Base", State = new Dictionary<string, int>(state) };
+                foreach (int l in levels) baseline.Points.Add(existingBaseline.At(l));
+                Scans.Add(baseline);
+            } else {
+                baseline = scan("Base");
+            }
+
+            int probedAxes = 0;
+            for (int idx = 0; idx < axes.Count; idx++) {
+                var a = axes[idx];
+                int step = chooseStep(idx, Jacobian.ToArray());
+                int minDelta = a.Min - a.Center, maxDelta = a.Max - a.Center;
+                if (minDelta == 0 && maxDelta == 0) { Skipped.Add(a.Id); continue; }
+                int d1 = step < 0 ? Math.Max(minDelta, step) : Math.Min(maxDelta, step);
+                if (d1 == 0) d1 = step < 0 ? Math.Min(maxDelta, -step) : Math.Max(minDelta, -step);
+                if (d1 == 0) { Skipped.Add(a.Id); continue; }
+
+                probedAxes++;
+                move(a, d1);
+                var s1 = scan(a.Id + (d1 > 0 ? " +" : " ") + d1);
+                move(a, 0);
+
+                bool resolved1 = levels.Any(l => {
+                    var p = s1.At(l); var c0 = baseline.At(l);
+                    return (p.Vector() - c0.Vector()).Norm > 2 * Math.Sqrt(p.SigmaY * p.SigmaY + c0.SigmaY * c0.SigmaY) ||
+                        1000 * (Science.UV(p.Vector()) - Science.UV(c0.Vector())).Norm >
+                            2 * Math.Sqrt(p.SigmaUvMilli * p.SigmaUvMilli + c0.SigmaUvMilli * c0.SigmaUvMilli);
+                });
+
+                ResponseScan s2 = null;
+                int d2 = 0;
+                if (!resolved1) {
+                    int opp = -step;
+                    d2 = opp < 0 ? Math.Max(minDelta, opp) : Math.Min(maxDelta, opp);
+                    if (d2 != 0 && Math.Sign(d2) != Math.Sign(d1)) {
+                        total += levels.Length;
+                        move(a, d2);
+                        s2 = scan(a.Id + (d2 > 0 ? " +" : " ") + d2);
+                        move(a, 0);
+                    }
+                }
+
+                foreach (int l in levels) {
+                    var c0 = baseline.At(l);
+                    var p1 = s1.At(l);
+                    V sl1 = resolved1 ? (p1.Vector() - c0.Vector()) * (1.0 / d1) : new V();
+                    double k1 = 1.0 / Math.Abs(d1);
+                    double sigY = k1 * Math.Sqrt(p1.SigmaY * p1.SigmaY + c0.SigmaY * c0.SigmaY);
+                    double sigUv = k1 * Math.Sqrt(p1.SigmaUvMilli * p1.SigmaUvMilli + c0.SigmaUvMilli * c0.SigmaUvMilli);
+                    V slMinus = sl1, slPlus = sl1;
+                    bool unresolved = !resolved1;
+                    int effStep = Math.Abs(d1);
+
+                    if (s2 != null) {
+                        var p2 = s2.At(l);
+                        bool res2 = (p2.Vector() - c0.Vector()).Norm > 2 * Math.Sqrt(p2.SigmaY * p2.SigmaY + c0.SigmaY * c0.SigmaY) ||
+                            1000 * (Science.UV(p2.Vector()) - Science.UV(c0.Vector())).Norm >
+                                2 * Math.Sqrt(p2.SigmaUvMilli * p2.SigmaUvMilli + c0.SigmaUvMilli * c0.SigmaUvMilli);
+                        V sl2 = res2 ? (p2.Vector() - c0.Vector()) * (1.0 / d2) : new V();
+                        if (d1 < 0) { slMinus = sl1; slPlus = sl2; }
+                        else { slPlus = sl1; slMinus = sl2; }
+                        unresolved = !resolved1 && !res2;
+                        if (res2) {
+                            effStep = Math.Abs(d2);
+                            double k2 = 1.0 / Math.Abs(d2);
+                            sigY = k2 * Math.Sqrt(p2.SigmaY * p2.SigmaY + c0.SigmaY * c0.SigmaY);
+                            sigUv = k2 * Math.Sqrt(p2.SigmaUvMilli * p2.SigmaUvMilli + c0.SigmaUvMilli * c0.SigmaUvMilli);
+                        }
+                    }
+
+                    V sym = s2 != null ? (slMinus + slPlus) * 0.5 : sl1;
+                    V uvShift = (Science.UV(c0.Vector() + sym) - Science.UV(c0.Vector())) * 1000.0;
+                    Jacobian.Add(new ResponseSlope {
+                        Control = a.Id, Level = l, Step = effStep, SignedStep = s2 != null && !resolved1 ? d2 : d1,
+                        Unresolved = unresolved, HasDirectional = !unresolved, Curved = false,
+                        DX = sym.X, DY = sym.Y, DZ = sym.Z,
+                        MinusDX = slMinus.X, MinusDY = slMinus.Y, MinusDZ = slMinus.Z,
+                        PlusDX = slPlus.X, PlusDY = slPlus.Y, PlusDZ = slPlus.Z,
+                        DYPercent = 100.0 * sym.Y / c0.Y,
+                        DuMilli = uvShift.X, DvMilli = uvShift.Y,
+                        SigmaY = sigY, SigmaUvMilli = sigUv, MidpointErrorUvMilli = 0.0
+                    });
+                }
+            }
+            if (probedAxes == 0) throw new InvalidOperationException("Nessuna perturbazione direzionale disponibile.");
+            CompareCenter(baseline, scan("Ritorno"));
+            stop.ThrowIfCancellationRequested();
+            Complete = true;
         }
 
         // Every trial is relative to the same operating point. The caller must restore in finally.
