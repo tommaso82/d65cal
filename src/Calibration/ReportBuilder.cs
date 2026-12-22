@@ -195,15 +195,17 @@ namespace D65Cal {
             b.Append("<div class='card'><span class='badge'>" + Html(status) + "</span><h1>D65Cal · " + Html(Name) + "</h1>");
             b.Append("<p style='color:#95aac0;margin:6px 0'>" + Html(c.Context + " · " + (c.Panel == "" ? "Simulatore" : c.Panel) + " · " + c.Meter + (string.IsNullOrWhiteSpace(c.Notes) ? "" : " · " + c.Notes)) + "</p>");
             string modeSummary = c.Hdr
-                ? string.Format(inv, "BT.2020 PQ (Absolute Y) · ΔE ITP · Bianco diffuso {0:0} nit ({1})", c.HdrDiffuseWhite, Math.Abs(c.HdrDiffuseWhite - 203.0) < 1.0 ? "BT.2408" : "Spyder5")
+                ? string.Format(inv, "BT.2020 PQ (Absolute Y) · ΔE ITP · Bianco diffuso {0:0} nit ({1})", c.HdrDiffuseWhite, Math.Abs(c.HdrDiffuseWhite - 203.0) < 1.0 ? "BT.2408" : "conservativo")
                 : string.Format(inv, "Rec.709 · ΔE2000 · {0} · {1} (W={2:F1} nit, B={3:F4} nit)",
                     c.GammaShortLabel,
                     NitRun != null ? "Target SDR" : c.RelativeSdr ? "Relative Y" : "Absolute Y", NitRun != null ? NitRun.Goal.Target : c.EffectiveWhite, c.EffectiveBlack);
-            b.AppendFormat(inv, "<p style='color:#7d93aa;font-size:12.5px;margin:0'>{0} · {1} · strategia {2} · repliche {3} chiaro / {4} scuro (&lt;{5:0.#} nit) · attesa {6} ms · timeout patch {7} s · intervallo prudenziale {8}–{9} cd/m² · CCSS {10}</p>",
+            b.AppendFormat(inv, "<p style='color:#7d93aa;font-size:12.5px;margin:0'>{0} · {1} · strategia {2} · repliche {3} chiaro / {4} scuro (&lt;{5:0.#} nit) · attesa {6} ms · timeout patch {7} s · intervallo prudenziale {8}–{9} cd/m² · correzione {10}</p>",
                 modeSummary,
                 c.Limited ? (c.LimitedPassthrough ? "Limited (passthrough)" : "Limited (Studio)") : "Full",
                 Html(c.StrategyLabel),
                 c.Repeat, c.DarkRepeat, c.DarkThreshold, c.Delay, c.PatchTimeoutSec, c.Floor, c.Ceiling, string.IsNullOrEmpty(c.Correction) ? "assente" : Html(c.ReportCopy().Correction));
+            if (!string.IsNullOrEmpty(c.DisplayTechnology))
+                b.Append("<p>Tecnologia display · " + Html(c.DisplayTechnologyLabel) + "</p>");
             if (!c.Hdr && c.RelativeSdr) {
                 b.Append("<p>Riferimento nero SDR · " + Html(c.BlackReferenceLabel) + "</p>");
             }

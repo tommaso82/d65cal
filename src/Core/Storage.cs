@@ -16,6 +16,8 @@ namespace D65Cal {
         public const string GammaModePower = "Power";
         public string TvIp = "192.168.1.100";
         public string CorrectionPath = "";
+        public string Spyder2024CorrectionPath = "";
+        public string Spyder2024Technology = "l";
         public string SdrGammaMode = "";
         public double SdrGammaValue = Setup.DefaultCustomGamma;
 
@@ -45,7 +47,7 @@ namespace D65Cal {
                     if (!string.IsNullOrEmpty(storedPref) && string.Equals(f, storedPref, StringComparison.OrdinalIgnoreCase)) {
                         return i + 1;
                     }
-                    if (q90Fallback < 0 && Path.GetFileName(f).IndexOf("Q90T", StringComparison.OrdinalIgnoreCase) >= 0) {
+                    if (q90Fallback < 0 && !Ccmx.IsMatrix(f) && Path.GetFileName(f).IndexOf("Q90T", StringComparison.OrdinalIgnoreCase) >= 0) {
                         q90Fallback = i + 1;
                     }
                 }
@@ -80,6 +82,13 @@ namespace D65Cal {
         public static void SaveCorrection(string path, string customPath = null) {
             var p = Load(customPath);
             p.CorrectionPath = string.IsNullOrWhiteSpace(path) ? NoneCorrectionSentinel : path.Trim();
+            p.Save(customPath);
+        }
+
+        internal static void SaveSpyder2024(string technology, string path, string customPath = null) {
+            var p = Load(customPath);
+            p.Spyder2024Technology = technology;
+            p.Spyder2024CorrectionPath = path ?? "";
             p.Save(customPath);
         }
 
@@ -291,11 +300,12 @@ namespace D65Cal {
             return name;
         }
 
-        public static List<string> DiscoverCcssFiles() {
+        public static List<string> DiscoverCorrectionFiles() {
             var found = new List<string>();
             var dirs = new List<string> {
                 Local.Root,
                 Path.Combine(Local.Root, "ccss"),
+                Path.Combine(Local.Root, "ccmx"),
                 Path.Combine(Local.Root, @"argyll\data")
             };
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
@@ -308,7 +318,7 @@ namespace D65Cal {
                     if (!Directory.Exists(d)) continue;
                     var opt = string.Equals(d, Local.Root, StringComparison.OrdinalIgnoreCase)
                         ? SearchOption.TopDirectoryOnly : SearchOption.AllDirectories;
-                    foreach (string f in Directory.GetFiles(d, "*.ccss", opt)) {
+                    foreach (string f in Directory.GetFiles(d, "*.ccss", opt).Concat(Directory.GetFiles(d, "*.ccmx", opt))) {
                         if (!found.Contains(f, StringComparer.OrdinalIgnoreCase)) found.Add(f);
                     }
                 } catch { }
@@ -317,7 +327,7 @@ namespace D65Cal {
             string csvDir = Path.Combine(Local.Root, "spectral-csv");
             try {
                 if (Directory.Exists(csvDir)) {
-                    var existingNames = new HashSet<string>(found.Select(p => Path.GetFileNameWithoutExtension(p)), StringComparer.OrdinalIgnoreCase);
+                    var existingNames = new HashSet<string>(found.Where(f => !Ccmx.IsMatrix(f)).Select(p => Path.GetFileNameWithoutExtension(p)), StringComparer.OrdinalIgnoreCase);
                     foreach (string f in Directory.GetFiles(csvDir, "*.csv", SearchOption.AllDirectories).OrderBy(x => x, StringComparer.OrdinalIgnoreCase)) {
                         if (!existingNames.Contains(Path.GetFileNameWithoutExtension(f))) {
                             found.Add(f);

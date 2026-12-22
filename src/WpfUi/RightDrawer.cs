@@ -23,6 +23,8 @@ namespace D65Cal {
         public Action OnSetupChanged, OnAnchorReset;
         public Action<double, double> OnSdrGammaChanged;
         public Action OnProbeMeter;
+        public Action<MeterDevice> OnMeterSelected;
+        public Action<string> OnTechnologySelected;
         public Action OnBrowseCcss;
         public Action<string> OnSelectSpectral;
         public Action OnRefreshDisplays;
@@ -47,6 +49,10 @@ namespace D65Cal {
 
         // Bound controls
         public RadioButton RbSim, RbHw, RbPattern;
+        public ComboBox CbTechnology;
+        public StackPanel TechnologyPanel;
+        public TextBlock OemTitle;
+        public Button BrowseCorrection;
         public ComboBox CbMeter, CbCcss, CbSignal, CbDisplay, CbRange, CbGamma, CbHdrDiffuse, CbStrategy;
         public ComboBox CbDdcWb20Interval, CbDdcCmsAxis;
         public CheckBox ChkPersistent, ChkConstApl, ChkRelativeSdr, ChkManualBlack, ChkRetryInstable, ChkTempLinearLut;
@@ -157,23 +163,33 @@ namespace D65Cal {
             DockPanel.SetDock(bProbe, Dock.Right);
             row.Children.Add(bProbe);
             CbMeter = new ComboBox();
-            CbMeter.Items.Add("Auto (prima sonda)");
+            CbMeter.Items.Add(new ComboBoxItem { Content = "Auto (una sola sonda)" });
             CbMeter.SelectedIndex = 0;
             CbMeter.SelectionChanged += (s, e) => {
                 var item = CbMeter.SelectedItem as ComboBoxItem;
-                if (suppressingEvents || !CbMeter.IsEnabled || item == null || !(item.Tag is int)) return;
-                cfg.MeterPort = (int)item.Tag;
-                if (OnSetupChanged != null) OnSetupChanged();
+                if (suppressingEvents || !CbMeter.IsEnabled || item == null) return;
+                if (OnMeterSelected != null) OnMeterSelected(item.Tag as MeterDevice);
             };
             row.Children.Add(CbMeter);
             sp.Children.Add(row);
+
+            TechnologyPanel = new StackPanel { Visibility = Visibility.Collapsed };
+            TechnologyPanel.Children.Add(Sec("Tecnologia display · Spyder 2024"));
+            CbTechnology = new ComboBox();
+            CbTechnology.SelectionChanged += (s,e) => {
+                var item = CbTechnology.SelectedItem as ComboBoxItem;
+                if (suppressingEvents || !CbTechnology.IsEnabled || item == null) return;
+                if (OnTechnologySelected != null) OnTechnologySelected((string)item.Tag);
+            };
+            TechnologyPanel.Children.Add(CbTechnology);
+            sp.Children.Add(TechnologyPanel);
 
             ChkPersistent = new CheckBox { Content = "spotread persistente (veloce / Lettura Continua)", IsChecked = true, Margin = new Thickness(0, 8, 0, 4) };
             ChkPersistent.Checked += (s, e) => { cfg.PersistentMeter = true; };
             ChkPersistent.Unchecked += (s, e) => { cfg.PersistentMeter = false; };
             sp.Children.Add(ChkPersistent);
 
-            sp.Children.Add(Sec("Correzione Spettrale (Display)"));
+            sp.Children.Add(Sec("Correzione display"));
             CbCcss = new ComboBox();
             CbCcss.SelectionChanged += (s, e) => {
                 if (suppressingEvents) return;
@@ -187,11 +203,12 @@ namespace D65Cal {
             TxtCcssStatus.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
             sp.Children.Add(TxtCcssStatus);
 
-            var bBr = new Button { Content = "Carica file (.ccss / .csv)…", Margin = new Thickness(0, 6, 0, 0), HorizontalAlignment = HorizontalAlignment.Left, ToolTip = "Seleziona un file .ccss ArgyllCMS oppure un .csv spettrale a 401 bande (convertito automaticamente in .ccss)." };
-            bBr.Click += (s, e) => { if (OnBrowseCcss != null) OnBrowseCcss(); };
-            sp.Children.Add(bBr);
+            BrowseCorrection = new Button { Content = "Carica CCSS, CSV o CCMX…", Margin = new Thickness(0, 6, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
+            BrowseCorrection.Click += (s, e) => { if (OnBrowseCcss != null) OnBrowseCcss(); };
+            sp.Children.Add(BrowseCorrection);
 
-            sp.Children.Add(Sec("Dati OEM Spyder4/5"));
+            OemTitle = Sec("Dati OEM Spyder4/5");
+            sp.Children.Add(OemTitle);
             TxtOem = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 11.5 };
             sp.Children.Add(TxtOem);
 
@@ -199,6 +216,29 @@ namespace D65Cal {
             bReset.Click += (s, e) => { if (OnResetSim != null) OnResetSim(); };
             sp.Children.Add(bReset);
             return sp;
+        }
+
+        internal void ShowTechnology(MeterDevice device, string code, bool matrix) {
+            bool spyder = device != null && device.IsSpyder2024;
+            suppressingEvents = true;
+            try {
+                OemTitle.Visibility = TxtOem.Visibility = spyder ? Visibility.Collapsed : Visibility.Visible;
+                BrowseCorrection.Content = spyder ? "Carica matrice CCMX…" : "Carica CCSS, CSV o CCMX…";
+                TechnologyPanel.Visibility = spyder ? Visibility.Visible : Visibility.Collapsed;
+                CbTechnology.Items.Clear();
+                if (!spyder) return;
+                CbTechnology.IsEnabled = !matrix;
+                if (matrix) {
+                    CbTechnology.Items.Add("General (CB1) + CCMX");
+                    CbTechnology.SelectedIndex = 0;
+                    return;
+                }
+                foreach (char selector in device.TechnologyCodes) {
+                    var item = new ComboBoxItem { Content = Spyder2024.Label(selector.ToString()), Tag = selector.ToString() };
+                    CbTechnology.Items.Add(item);
+                    if (code == selector.ToString()) CbTechnology.SelectedItem = item;
+                }
+            } finally { suppressingEvents = false; }
         }
 
         UIElement BuildSourcePanel() {
@@ -599,6 +639,7 @@ namespace D65Cal {
             TbDarkThreshold = AddNum(g3, 1, 1, "Soglia scuro (nit)", "5");
             TbFloor = AddNum(g3, 2, 0, "Soglia bassa", "0.1");
             TbCeiling = AddNum(g3, 2, 1, "Soglia alta", "200");
+            TbCeiling.ToolTip = "Limite esclusivo per replica in nit. Con Spyder 2024 in HDR il valore automatico è 3000. Una modifica manuale vale anche cambiando modalità.";
             TbLimit = AddNum(g3, 3, 0, "Max prove Auto", "180");
             TbPatchTimeout = AddNum(g3, 3, 1, "Timeout patch (s)", "90");
             TbDarkRepeat.ToolTip = "Low Light Handler: numero di repliche mediate automaticamente in XYZ sui patch scuri in modalità Rigorosa e nell'ancoraggio Nero 0%.";
@@ -826,7 +867,8 @@ namespace D65Cal {
             cfg.DarkThreshold = PD(TbDarkThreshold.Text, cfg.DarkThreshold, 0, 20);
             cfg.Floor = PD(TbFloor.Text, cfg.Floor, 0.001, 20);
             UpdateAnchorLabel();
-            cfg.Ceiling = PD(TbCeiling.Text, cfg.Ceiling, 10, 10000);
+            double ceiling = PD(TbCeiling.Text, cfg.Ceiling, 10, 10000);
+            if (ceiling != cfg.Ceiling) cfg.Ceiling = ceiling;
             cfg.Limit = PI(TbLimit.Text, cfg.Limit, 20, 600);
             cfg.PatchTimeoutSec = PI(TbPatchTimeout.Text, cfg.PatchTimeoutSec, 15, 600);
             cfg.RetryOnInstability = ChkRetryInstable.IsChecked == true;

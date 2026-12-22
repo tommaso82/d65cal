@@ -59,7 +59,7 @@ Advanced settings expose RB iterations, candidate limits, CMS passes and refinem
 
 ### Hardware Integration (`src/Hardware/`)
 - **DirectX 11 / DXGI Pattern Generator (`VideoDx11.cs` & `SignalAudit.cs`):** True 8-bit SDR and 10-bit HDR10 (`R10G10B10A2_UNORM`) output with SMPTE ST.2086 metadata, RGB Full / Limited Passthrough / Limited Studio range modes, multi-monitor targeting, DPI-locked physical bounds, TopMost dialog safety (`SuspendForDialog`/`ResumeAfterDialog`), built-in **Windows Signal Integrity Check** (RGB 4:4:4 vs YCbCr, bpc, HDR/ACM Win11 V2, Windows Night Light, GPU LUT/VCGT linearity via `GetDeviceGammaRamp`, Windows WCS Calibration Management state, binary ICC `vcgt`/`MHC2`/`MS00`/`cicp` tag parser, and suspect background LUT-tool detection cleanly separated from confirmed runtime interference), crash-safe SDR **per-replica GPU LUT protection** (fail-closed temporary 1:1 enforcement OR baseline stability monitoring of non-linear system LUTs before/after every single probe replica, invalidating corrupted readings, triggering safe TV rollback on mid-AutoCal interference, and finalizing reports only after verified LUT readback restoration), and bit-exact 1-pixel **Chroma 4:4:4** & **Clipping (0–255)** DX11 visual patterns.
-- **ArgyllCMS Meter Driver (`ArgyllMeter.cs`):** Native `ARGYLL_NOT_INTERACTIVE=1` persistent `spotread.exe` session with raw byte-stream IPC, atomic triggers, stale-result protection, USB shutdown sequence (`Q\r\n`), automatic multi-meter detection (Spyder5, i1Display Pro, ColorMunki, etc.), transparent `.ccss`/401-band `.csv` spectral correction handling, and Spyder4/5 OEM `spyd4cal.bin` verification.
+- **ArgyllCMS Meter Driver (`ArgyllMeter.cs`):** Native `ARGYLL_NOT_INTERACTIVE=1` persistent `spotread.exe` session with raw byte-stream IPC, atomic triggers, stale-result protection, USB shutdown sequence (`Q\r\n`), automatic multi-meter detection (Spyder 2024, Spyder5, i1Display Pro, ColorMunki, etc.), transparent `.ccss`/401-band `.csv` spectral correction handling, CCMX matrix import, and Spyder4/5 OEM `spyd4cal.bin` verification.
 - **Acquisition Strategies & Low-Light Metrology (`StagedOptimizer.cs` & `Models.cs`):** Selectable **Adaptive HCFR+** (default, 1–5 reads driven by real measured `Y`), **Fast 1:1**, and **Strict / Lab** strategies, separated photometric vs chromatic validity (`StableAverage`, `SingleValid`, `DarkChromaUncertain`), experimental 3-tier low-light thresholds, safe physical-`PatchKey` SDR anchor reuse, live per-replica telemetry, overall per-patch timeout, and strictly enforced multi-sample AutoCal verification.
 - **Samsung IP Remote (`SamsungClient.cs` & `SamsungProtocol.cs`):**
   - Direct TLS pairing on LAN port `1516` with explicit first-time SHA-256 certificate verification and persistent local certificate pinning (`certs\tv-pins.ini`, excluded from Git, atomic writes, fail-closed on corruption or certificate mismatch, explicit rotation dialog showing old vs new fingerprint). *Trust model note:* certificate fingerprints are public metadata, not secrets; local pinning eliminates repeated TOFU across restarts and blocks LAN MITM substitution, but does not defend against a compromised process already running under the same Windows user account.
@@ -73,7 +73,9 @@ Advanced settings expose RB iterations, candidate limits, CMS passes and refinem
 ## Requirements & Setup
 
 - **OS:** Windows 10 / 11 x64 with `.NET Framework 4.8` (built into Windows).
-- **Colorimeter / Spectrophotometer (for real hardware):** Download [ArgyllCMS](https://www.argyllcms.com/) Windows x64 binaries and place `spotread.exe` inside `argyll\bin\spotread.exe` (or in your `PATH`).
+- **Colorimeter / Spectrophotometer (for real hardware):** Download [ArgyllCMS](https://www.argyllcms.com/) Windows x64 binaries and place `spotread.exe` at `argyll\bin\spotread.exe` under the application folder.
+  - **Datacolor Spyder (2024)** requires ArgyllCMS 3.4.0 or later. We recommend 3.5.0 or newer for its Spyder 2024 driver fix. Open **Meter → Find Meter** and select the port if multiple meters are connected. Choose a built-in display technology (default **General**). D65Cal stores this selection separately from Spyder5 preferences. The automatic upper measurement limit is 3000 nits in HDR and 200 in SDR. A manual override persists across mode changes. Physical validation is pending.
+  - **Optional external correction for Spyder 2024** — import a `.ccmx` made for your meter and display via **Carica matrice CCMX** or place it in `ccmx` and select it. Argyll uses General (CB1) as the base. D65Cal checks the instrument and base ID. Verify the display match yourself. CCSS and spectral CSV are unavailable for this meter.
   - *Datacolor Spyder4/5 users:* Install OEM calibration data (`spyd4cal.bin`) into `%APPDATA%\ArgyllCMS\` or `argyll\data\ArgyllCMS\`.
   - *Spectral corrections (`.ccss`):* Place any `.ccss` file in the project root, `argyll\data\`, `%APPDATA%\ArgyllCMS\`, or `%APPDATA%\DisplayCAL\storage\`.
 - **Offline Mode:** Works out-of-the-box with no probe or TV attached via the built-in `VirtualTv` simulator.
@@ -110,7 +112,6 @@ Test.exe --render
 
 ## Roadmap
 
-- `.ccmx` matrix correction import alongside `.ccss`
 - External network pattern generators (`madTPG` / `PGenerator`)
 - Customizable black frame insertion (BFI) for OLED ABL stabilization
 - Additional TV / display DDC backends (LG, Sony, DDC/CI monitors)

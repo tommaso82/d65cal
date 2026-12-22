@@ -106,6 +106,7 @@ namespace D65Cal {
         string preConditions, setupConditions;
         Setup preSetup, postSetup, activeSessionSetup;
         bool lastHdr, lastMultipoint;
+        double lastCeiling = double.NaN;
 
         void ClearPair() {
             preConditions = null;
@@ -118,6 +119,10 @@ namespace D65Cal {
             string key = setup.AcquisitionKey();
             if (drawer == null || setupConditions == key && lastMultipoint == setup.Multipoint) return;
             setupConditions = key;
+            if (lastCeiling != setup.Ceiling) {
+                lastCeiling = setup.Ceiling;
+                drawer.TbCeiling.Text = lastCeiling.ToString(CultureInfo.InvariantCulture);
+            }
             if (lastHdr != setup.Hdr || lastMultipoint != setup.Multipoint) {
                 lastHdr = setup.Hdr; lastMultipoint = setup.Multipoint;
                 sim = new VirtualTv(setup);
@@ -259,7 +264,7 @@ namespace D65Cal {
             UpdateWorkflowSdrLabel();
             WireDrawer();
             RefreshDisplays();
-            RefreshCcssList();
+            RefreshCorrectionList();
             CheckConditions();
             RefreshOemStatus();
             UpdateHardwareLeds();
@@ -1070,8 +1075,18 @@ namespace D65Cal {
                 RefreshAllCharts();
             };
             drawer.OnProbeMeter = ProbeMetersAsync;
-            drawer.OnBrowseCcss = BrowseSpectralFile;
-            drawer.OnSelectSpectral = path => ActivateSpectralProfile(path, true);
+            drawer.OnMeterSelected = SelectMeter;
+            drawer.OnTechnologySelected = code => {
+                if (running != null || !UsingSpyder2024 || Ccmx.IsMatrix(setup.Correction)) return;
+                preferredTechnology = setup.DisplayTechnology = code;
+                LocalPrefs.SaveSpyder2024(code, setup.Correction);
+                CheckConditions();
+                UpdateSpectralStatus(false);
+                UpdatePlan();
+                RefreshAllCharts();
+            };
+            drawer.OnBrowseCcss = BrowseCorrectionFile;
+            drawer.OnSelectSpectral = ActivateCorrection;
             drawer.OnAnchorReset = () => { ClearPair(); RebuildActivePatch(); RefreshAllCharts(); };
             drawer.OnRefreshDisplays = RefreshDisplays;
             drawer.OnManualRgb = rgb => RunSinglePatchAsync(new Patch(setup, "RGB " + rgb.X + "/" + rgb.Y + "/" + rgb.Z, rgb, rgb.Min == rgb.Max));
@@ -1279,53 +1294,91 @@ namespace D65Cal {
             if (drawer.CbDisplay.Items.Count > 0) drawer.CbDisplay.SelectedIndex = sel;
         }
 
-        void UpdateSpectralStatus() {
+        MeterDevice selectedMeter;
+        string preferredTechnology = "l";
+        bool UsingSpyder2024 { get { return selectedMeter != null && selectedMeter.IsSpyder2024; } }
+
+        void SelectMeter(MeterDevice device) {
+            bool changed = device != null && device.Name != setup.SelectedMeterName;
+            selectedMeter = device;
+            setup.MeterPort = device == null ? 0 : device.Port;
+            setup.SelectedMeterName = device == null ? null : device.Name;
+            setup.Meter = device == null ? "" : device.Name + " · porta " + device.Port;
+            if (changed) setup.HdrDiffuseWhite = device.IsSpyder5 ? 100.0 : 203.0;
+            if (UsingSpyder2024) {
+                string saved = LocalPrefs.Load().Spyder2024Technology;
+                preferredTechnology = saved != null && saved.Length == 1 && device.TechnologyCodes.Contains(saved)
+                    ? saved : device.TechnologyCodes.Substring(0,1);
+            }
+            RefreshCorrectionList();
+            drawer.SyncFromSetup();
+            CheckConditions();
+            UpdatePlan();
+            RefreshAllCharts();
+        }
+
+        string ValidateCorrection(string path) {
+            if (string.IsNullOrEmpty(path)) return "";
+            if (Ccmx.IsMatrix(path)) {
+                Ccmx.Validate(File.ReadAllText(path), setup.SelectedMeterName);
+                return path;
+            }
+            if (UsingSpyder2024) throw new FormatException("Spyder 2024 accetta solo matrici CCMX o tecnologie interne.");
+            return Spectrum.EnsureCcss(path);
+        }
+
+        void UpdateSpectralStatus(bool rebuild = true) {
             if (drawer.TxtCcssStatus == null) return;
+            bool matrix = Ccmx.IsMatrix(setup.Correction);
+            setup.DisplayTechnology = UsingSpyder2024 ? (matrix ? "l" : preferredTechnology) : "";
+            if (rebuild) drawer.ShowTechnology(selectedMeter, setup.DisplayTechnology, matrix);
             if (string.IsNullOrEmpty(setup.Correction)) {
-                drawer.TxtCcssStatus.Text = "Nessuna correzione (matrice interna sonda)";
+                drawer.TxtCcssStatus.Text = UsingSpyder2024 ? "Matrice interna · " + setup.DisplayTechnologyLabel +
+                    ". CCSS e CSV non supportati." : "Nessuna correzione (matrice interna sonda)";
                 drawer.TxtCcssStatus.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
             } else {
-                drawer.TxtCcssStatus.Text = "✓ Attiva: " + Spectrum.DescribeCcss(setup.Correction);
+                drawer.TxtCcssStatus.Text = matrix ? "CCMX · " + Path.GetFileName(setup.Correction) :
+                    "CCSS · " + Spectrum.DescribeCcss(setup.Correction);
                 drawer.TxtCcssStatus.Foreground = StudioTheme.Good;
             }
         }
 
-        void RefreshCcssList(string preferPath = null) {
-            string target = preferPath != null ? preferPath : LocalPrefs.Load().CorrectionPath;
-            bool explicitNone = LocalPrefs.IsExplicitNoneCorrection(target);
+        void RefreshCorrectionList(string preferPath = null) {
+            var prefs = LocalPrefs.Load();
+            string target = preferPath ?? (UsingSpyder2024 ? prefs.Spyder2024CorrectionPath : prefs.CorrectionPath);
             var prevHandler = drawer.OnSelectSpectral;
             drawer.OnSelectSpectral = null;
             try {
-                drawer.CbCcss.Items.Clear();
-                drawer.CbCcss.Items.Add(new ComboBoxItem { Content = "Nessuna correzione (matrice interna)", Tag = "" });
-                var discovered = Spectrum.DiscoverCcssFiles();
-                foreach (string f in discovered) {
-                    bool isCsv = string.Equals(Path.GetExtension(f), ".csv", StringComparison.OrdinalIgnoreCase);
-                    string label = Path.GetFileNameWithoutExtension(f) + (isCsv ? "  [CSV → auto CCSS]" : "  [.ccss]");
-                    drawer.CbCcss.Items.Add(new ComboBoxItem { Content = label, Tag = f, ToolTip = f });
+                var combo = drawer.CbCcss;
+                combo.Items.Clear();
+                combo.Items.Add(new ComboBoxItem { Content = "Nessuna correzione (matrice interna)", Tag = "" });
+                var files = Spectrum.DiscoverCorrectionFiles().Where(f => !UsingSpyder2024 || Ccmx.IsMatrix(f)).ToList();
+                if (!string.IsNullOrEmpty(target) && !LocalPrefs.IsExplicitNoneCorrection(target) &&
+                    (!UsingSpyder2024 || Ccmx.IsMatrix(target)) && (File.Exists(target) || Ccmx.IsMatrix(target)) &&
+                    !files.Contains(target, StringComparer.OrdinalIgnoreCase)) files.Add(target);
+                foreach (string file in files) {
+                    var ext = Path.GetExtension(file);
+                    var label = Path.GetFileNameWithoutExtension(file) + (ext.Equals(".csv", StringComparison.OrdinalIgnoreCase)
+                        ? "  [CSV → CCSS]" : "  [" + ext + "]");
+                    combo.Items.Add(new ComboBoxItem { Content = label, Tag = file, ToolTip = file });
                 }
-                int sel = LocalPrefs.ResolveInitialCorrectionIndex(target, discovered, preferPath == null);
-                if (sel == 0 && !explicitNone && !string.IsNullOrEmpty(target) && File.Exists(target)) {
-                    drawer.CbCcss.Items.Add(new ComboBoxItem { Content = Path.GetFileNameWithoutExtension(target) + "  [.ccss]", Tag = target, ToolTip = target });
-                    sel = drawer.CbCcss.Items.Count - 1;
+                int sel = LocalPrefs.ResolveInitialCorrectionIndex(target,files,preferPath == null && !UsingSpyder2024);
+                combo.SelectedIndex = sel;
+                var item = (ComboBoxItem)combo.SelectedItem;
+                string path = (string)item.Tag;
+                setup.CorrectionIdentity = "";
+                try {
+                    setup.Correction = ValidateCorrection(path);
+                    item.Tag = setup.Correction;
+                    UpdateSpectralStatus();
+                } catch (Exception ex) {
+                    // Keep the requested file so acquisition fails explicitly until it is fixed or deselected.
+                    setup.Correction = path;
+                    UpdateSpectralStatus();
+                    drawer.TxtCcssStatus.Text = "Correzione non valida · " + ex.Message;
+                    drawer.TxtCcssStatus.Foreground = StudioTheme.Warn;
                 }
-                drawer.CbCcss.SelectedIndex = sel;
-                var selItem = drawer.CbCcss.SelectedItem as ComboBoxItem;
-                string selPath = selItem != null && selItem.Tag is string ? (string)selItem.Tag : "";
-                if (!string.IsNullOrEmpty(selPath)) {
-                    try {
-                        setup.Correction = Spectrum.EnsureCcss(selPath);
-                        setup.CorrectionIdentity = "";
-                        if (selItem != null) selItem.Tag = setup.Correction;
-                    } catch { setup.Correction = ""; setup.CorrectionIdentity = ""; }
-                } else {
-                    setup.Correction = "";
-                    setup.CorrectionIdentity = "";
-                }
-                UpdateSpectralStatus();
-            } finally {
-                drawer.OnSelectSpectral = prevHandler;
-            }
+            } finally { drawer.OnSelectSpectral = prevHandler; }
         }
 
         void RefreshOemStatus() {
@@ -1334,47 +1387,35 @@ namespace D65Cal {
             drawer.TxtOem.Foreground = oem.Found ? StudioTheme.Good : StudioTheme.Warn;
         }
 
-        void ActivateSpectralProfile(string path, bool persist) {
+        void ActivateCorrection(string path) {
             try {
-                if (string.IsNullOrWhiteSpace(path)) {
-                    setup.Correction = "";
-                    setup.CorrectionIdentity = "";
-                    CheckConditions();
-                    if (persist) LocalPrefs.SaveCorrection("");
-                    UpdateSpectralStatus();
-                    AddLog("Correzione spettrale disattivata (matrice interna sonda).");
-                    return;
-                }
-                bool wasCsv = string.Equals(Path.GetExtension(path), ".csv", StringComparison.OrdinalIgnoreCase);
-                string activeCcss = Spectrum.EnsureCcss(path);
-                setup.Correction = activeCcss;
+                string active = ValidateCorrection(path);
+                setup.Correction = active;
                 setup.CorrectionIdentity = "";
+                if (UsingSpyder2024) LocalPrefs.SaveSpyder2024(preferredTechnology,active);
+                else LocalPrefs.SaveCorrection(active);
+                if (!string.Equals(path, active, StringComparison.OrdinalIgnoreCase)) RefreshCorrectionList(active);
+                else UpdateSpectralStatus();
                 CheckConditions();
-                if (persist) LocalPrefs.SaveCorrection(activeCcss);
-                UpdateSpectralStatus();
-                if (wasCsv) {
-                    RefreshCcssList(activeCcss);
-                    AddLog("CSV spettrale convertito e attivato automaticamente: " + Path.GetFileName(activeCcss));
-                } else {
-                    AddLog("Correzione spettrale attiva: " + Path.GetFileName(activeCcss));
-                }
+                UpdatePlan();
+                AddLog(string.IsNullOrEmpty(active) ? "Correzione esterna disattivata." :
+                    "Correzione attiva · " + Path.GetFileName(active));
             } catch (Exception ex) {
-                MessageBox.Show(this, ex.Message, "Profilo Spettrale");
-                RefreshCcssList(setup.Correction);
+                MessageBox.Show(this, ex.Message, "Correzione display");
+                RefreshCorrectionList(setup.Correction);
             }
         }
 
-        void BrowseSpectralFile() {
-            string initDir = Directory.Exists(Path.Combine(Local.Root, "spectral-csv"))
-                ? Path.Combine(Local.Root, "spectral-csv") : Local.Root;
+        void BrowseCorrectionFile() {
             var dlg = new OpenFileDialog {
-                Filter = "Profili spettrali (*.ccss;*.csv)|*.ccss;*.csv|ArgyllCMS CCSS (*.ccss)|*.ccss|CSV 401 bande (*.csv)|*.csv|Tutti (*.*)|*.*",
-                Title = "Seleziona profilo spettrale (.ccss o .csv 401 bande)",
-                InitialDirectory = initDir
+                Filter = UsingSpyder2024 ? "Matrice ArgyllCMS (*.ccmx)|*.ccmx" :
+                    "Correzioni display (*.ccss;*.csv;*.ccmx)|*.ccss;*.csv;*.ccmx|Matrice ArgyllCMS (*.ccmx)|*.ccmx|ArgyllCMS CCSS (*.ccss)|*.ccss|CSV 401 bande (*.csv)|*.csv",
+                Title = "Seleziona correzione display",
+                InitialDirectory = Local.Root
             };
             if (dlg.ShowDialog(this) != true) return;
-            ActivateSpectralProfile(dlg.FileName, true);
-            RefreshCcssList(setup.Correction);
+            ActivateCorrection(dlg.FileName);
+            RefreshCorrectionList(setup.Correction);
         }
 
         void ResetSimulator() {
@@ -1427,19 +1468,19 @@ namespace D65Cal {
             var ct = BeginOperation("Ricerca sonde ArgyllCMS…");
             try {
                 var devices = await Task.Run(() => Argyll.ProbeDevices(ct));
-                drawer.CbMeter.Items.Clear();
-                drawer.CbMeter.Items.Add(new ComboBoxItem { Content = "Auto (prima sonda)", Tag = 0 });
-                foreach (var d in devices) drawer.CbMeter.Items.Add(new ComboBoxItem { Content = "Porta " + d.Port + " · " + d.Name, Tag = d.Port });
-                drawer.CbMeter.SelectedIndex = devices.Count > 0 ? 1 : 0;
-                setup.MeterPort = 0;
-                if (devices.Count > 0) {
-                    setup.MeterPort = devices[0].Port;
-                    setup.HdrDiffuseWhite = devices[0].IsSpyder5 ? 100.0 : 203.0;
-                    drawer.SyncFromSetup();
-                }
-                CheckConditions();
+                var combo = drawer.CbMeter;
+                combo.Items.Clear();
+                combo.Items.Add(new ComboBoxItem { Content = "Auto (una sola sonda)" });
+                foreach (var d in devices)
+                    combo.Items.Add(new ComboBoxItem { Content = "Porta " + d.Port + " · " + d.Name, Tag = d });
+                var chosen = devices.Count == 1 ? devices[0] :
+                    devices.FirstOrDefault(d => d.Port == setup.MeterPort && d.Name == setup.SelectedMeterName);
+                combo.SelectedIndex = chosen == null ? 0 : devices.IndexOf(chosen) + 1;
+                SelectMeter(chosen);
                 RefreshOemStatus();
-                AddLog("Sonde Argyll rilevate: " + devices.Count + (devices.Count > 0 ? " · HDR diffuso = " + setup.HdrDiffuseWhite + " nit" : ""));
+                AddLog(devices.Count == 0 ? "Nessuna sonda. Per Spyder 2024 serve ArgyllCMS 3.4.0 o successivo." :
+                    chosen == null ? "Più sonde rilevate. Seleziona una porta in Meter." :
+                    "Sonda · " + setup.Meter + (UsingSpyder2024 ? " · " + setup.DisplayTechnologyLabel : ""));
             } catch (OperationCanceledException) { }
             catch (Exception ex) { if (ct.IsCancellationRequested) return; MessageBox.Show(this, ex.GetBaseException().Message, "Meter"); }
             finally { EndOperation(); }
@@ -1954,6 +1995,9 @@ namespace D65Cal {
         }
 
         IMeter AcquireMeter(Setup cfg, CancellationToken ct, out bool owns) {
+            if (!cfg.Hardware || cfg.PatternOnly) {
+                cfg.DisplayTechnology = cfg.Correction = cfg.CorrectionIdentity = "";
+            }
             if (!cfg.Hardware) { cfg.Meter = "VirtualTv"; owns = false; return sim; }
             if (cfg.PatternOnly) { cfg.Meter = "Solo Pattern"; owns = false; return null; }
             owns = true;
@@ -2239,7 +2283,7 @@ namespace D65Cal {
             bool realTv = cfg.Hardware;
             bool map = opts.MapResponse, dryRun = opts.DryRun;
             bool review = !dryRun && plan.CanReview(cfg) && opts.AskBeforeKeep;
-            if (!realTv) { cfg.Correction = ""; cfg.CorrectionIdentity = ""; }
+            if (!realTv) { cfg.DisplayTechnology = ""; cfg.Correction = ""; cfg.CorrectionIdentity = ""; }
             cfg.Strategy = AcquisitionStrategy.StrictLab;
             cfg.RetryOnInstability = true;
             if (opts.RunWb20) {

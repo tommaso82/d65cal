@@ -180,6 +180,7 @@ namespace D65Cal {
             var snap = tvClient == null ? null : tvClient.LastSnapshot;
             if (snap != null) tv += " · ultima lettura " + snap.InputSource + " / " + snap.PictureMode;
             return tv + " · " + (string.IsNullOrEmpty(setup.Meter) ? "Sonda automatica" : setup.Meter) +
+                (string.IsNullOrEmpty(setup.DisplayTechnology) ? "" : " · " + setup.DisplayTechnologyLabel) +
                 (string.IsNullOrEmpty(setup.Correction) ? "" : " · " + Path.GetFileName(setup.Correction));
         }
 

@@ -18,7 +18,9 @@ gpu-lut-recovery.json.prev
 # External binaries & user spectral files (licensed separately)
 argyll/
 ccss/
+ccmx/
 spectral-csv/
 *.csv
 *.ccss
+*.ccmx
 *.bin

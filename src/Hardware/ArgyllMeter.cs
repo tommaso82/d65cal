@@ -19,6 +19,8 @@ namespace D65Cal {
         public int Port;
         public string Name;
         public bool IsSpyder5;
+        public bool IsSpyder2024 { get { return Spyder2024.Matches(Name); } }
+        internal string TechnologyCodes = "";
     }
 
     public class OemDataStatus {
@@ -39,7 +41,7 @@ namespace D65Cal {
             }
             var m = Regex.Match(log, @"Result is XYZ\s*[:=]?\s*(" + Num + @")\s+(" + Num + @")\s+(" + Num + @")(?=[,\s]|$)", RegexOptions.IgnoreCase);
             if (!m.Success) {
-                throw new InvalidDataException("XYZ assente. Controllare driver USB, posizione sonda e compatibilità CCSS.");
+                throw new InvalidDataException("XYZ assente. Controllare driver USB, posizione sonda e correzione selezionata.");
             }
             var v = new V(
                 double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture),
@@ -63,6 +65,7 @@ namespace D65Cal {
                     list.Add(new MeterDevice {
                         Port = port,
                         Name = desc,
+                        TechnologyCodes = Spyder2024.Matches(desc) ? Spyder2024.Available(help) : "",
                         IsSpyder5 = Regex.IsMatch(desc, @"spyder\s*5\b", RegexOptions.IgnoreCase)
                     });
                 }
@@ -71,12 +74,7 @@ namespace D65Cal {
         }
 
         public static int Detect(string help) {
-            var all = DetectAll(help);
-            var spyder = all.Where(d => d.IsSpyder5).ToList();
-            if (spyder.Count == 1) return spyder[0].Port;
-            if (all.Count == 1) return all[0].Port;
-            if (all.Count > 1) throw new IOException("Rilevate più sonde (" + all.Count + "): selezionare la porta desiderata.");
-            throw new IOException("Nessuna sonda accessibile ad ArgyllCMS rilevata. Controllare cavo USB e driver.");
+            return SelectDevice(DetectAll(help), new Setup()).Port;
         }
 
         public static OemDataStatus CheckOemData() {
@@ -229,8 +227,8 @@ namespace D65Cal {
         internal static string ResolveCorrectionPath(string configured) {
             if (string.IsNullOrWhiteSpace(configured)) return null;
             string trimmed = configured.Trim();
-            if (!trimmed.EndsWith(".ccss", StringComparison.OrdinalIgnoreCase)) {
-                throw new IOException("Correzione spettrale non valida: '" + trimmed + "'. Atteso un file .ccss (nessun fallback implicito).");
+            if (!trimmed.EndsWith(".ccss", StringComparison.OrdinalIgnoreCase) && !Ccmx.IsMatrix(trimmed)) {
+                throw new IOException("Correzione non valida: '" + trimmed + "'. Atteso un file .ccss o .ccmx (nessun fallback implicito).");
             }
             return Path.IsPathRooted(trimmed) ? trimmed : Local.PathOf(trimmed);
         }
@@ -243,16 +241,21 @@ namespace D65Cal {
                 return new ResolvedCorrection();
             }
             if (!File.Exists(file)) {
-                throw new IOException("File correzione spettrale assente: " + Path.GetFileName(file));
+                throw new IOException("File di correzione assente: " + Path.GetFileName(file));
             }
-            // Single read eliminates TOCTOU between validation and SHA-256 identity hash.
+            // Validate and identify the same bytes. spotread opens the file by path.
             byte[] raw = File.ReadAllBytes(file);
             string text;
             using (var ms = new MemoryStream(raw, false))
             using (var sr = new StreamReader(ms, Encoding.UTF8, true)) {
                 text = sr.ReadToEnd();
             }
-            Spectrum.ValidateAnyCcss(text);
+            if (Ccmx.IsMatrix(file)) Ccmx.Validate(text, c.Meter);
+            else {
+                if (Spyder2024.Matches(c.Meter) || !string.IsNullOrEmpty(c.DisplayTechnology))
+                    throw new IOException("Spyder 2024 non supporta CCSS. In Meter usa Find Meter e scegli la tecnologia interna o una CCMX.");
+                Spectrum.ValidateAnyCcss(text);
+            }
 
             string fullPath = Path.GetFullPath(file);
             string hash = Local.Hash(raw).Substring(0, 12);
@@ -269,34 +272,48 @@ namespace D65Cal {
             };
         }
 
+        internal static MeterDevice SelectDevice(List<MeterDevice> devices, Setup c) {
+            if (c.MeterPort > 0) {
+                var selected = devices.FirstOrDefault(d => d.Port == c.MeterPort);
+                if (selected == null || (!string.IsNullOrEmpty(c.SelectedMeterName) && c.SelectedMeterName != selected.Name))
+                    throw new IOException("Sonda assente o cambiata sulla porta selezionata. Ripeti Find Meter.");
+                return selected;
+            }
+            if (devices.Count == 1) return devices[0];
+            throw new IOException(devices.Count == 0
+                ? "Nessuna sonda accessibile. Controlla USB e driver. Per Spyder 2024 serve ArgyllCMS 3.4.0 o successivo."
+                : "Più sonde rilevate. Seleziona la porta in Meter.");
+        }
+
+        internal static string MeasurementArgs(Setup c, MeterDevice chosen, out ResolvedCorrection corr) {
+            c.MeterPort = chosen.Port;
+            c.Meter = chosen.Name + " · porta " + chosen.Port;
+            string args = "-e -c " + chosen.Port;
+            if (chosen.IsSpyder2024) {
+                if (string.IsNullOrEmpty(c.DisplayTechnology) || Ccmx.IsMatrix(c.Correction))
+                    c.DisplayTechnology = "l";
+                Spyder2024.Label(c.DisplayTechnology);
+                if (!string.IsNullOrEmpty(chosen.TechnologyCodes) && !chosen.TechnologyCodes.Contains(c.DisplayTechnology))
+                    throw new IOException("Tecnologia non disponibile. Ripeti Find Meter.");
+                if (!Ccmx.IsMatrix(c.Correction)) args += " -y " + c.DisplayTechnology;
+            } else if (!string.IsNullOrEmpty(c.DisplayTechnology)) {
+                throw new IOException("Tecnologia Spyder 2024 selezionata con un’altra sonda. Ripeti Find Meter.");
+            }
+            corr = PrepareCorrection(c);
+            return args + corr.CliArg;
+        }
+
         public Argyll(Setup c, CancellationToken ct) {
             CorrectionPath = "";
             CorrectionHash = "";
             CorrectionLabel = "";
-            var devices = ProbeDevices(ct);
-            MeterDevice chosen = null;
-            if (c.MeterPort > 0) {
-                chosen = devices.FirstOrDefault(d => d.Port == c.MeterPort);
-                if (chosen == null) throw new IOException("Sonda selezionata assente. Ripetere la ricerca.");
-            }
-            if (chosen == null) {
-                if (devices.Count == 1) chosen = devices[0];
-                else chosen = devices.FirstOrDefault(d => d.IsSpyder5);
-            }
-            if (chosen == null) {
-                throw new IOException(devices.Count == 0
-                    ? "Nessuna sonda accessibile ad ArgyllCMS rilevata. Verificare USB e driver."
-                    : "Selezionare una delle " + devices.Count + " sonde rilevate.");
-            }
-            c.MeterPort = chosen.Port;
-            c.Meter = chosen.Name + " · porta " + chosen.Port;
+            var chosen = SelectDevice(ProbeDevices(ct), c);
+            ResolvedCorrection corr;
+            baseArgs = MeasurementArgs(c, chosen, out corr);
             persistent = c.PersistentMeter;
-
-            var corr = PrepareCorrection(c);
             CorrectionPath = corr.Path;
             CorrectionHash = corr.Hash;
             CorrectionLabel = corr.Label;
-            baseArgs = "-e -c " + chosen.Port + corr.CliArg;
 
             if (persistent) {
                 try {

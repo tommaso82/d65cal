@@ -4189,6 +4189,7 @@ namespace D65Cal {
                 Fix02MatrixInvertTests();
                 Fix03Bt1886Tests();
                 Fix04ArgyllTests();
+                Spyder2024Tests();
                 Fix05DigestV3Tests();
                 Fix06JournalTests();
                 Fix07IdentityTests();

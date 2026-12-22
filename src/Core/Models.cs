@@ -100,12 +100,25 @@ namespace D65Cal {
         public double Background;
         public double Apl;
         public double Floor;
-        public double Ceiling;
+        double? manualCeiling;
+        public double Ceiling {
+            get { return manualCeiling ?? (Hardware && !PatternOnly && Hdr && !string.IsNullOrEmpty(DisplayTechnology) ? 3000.0 : 200.0); }
+            set { manualCeiling = value; }
+        }
 
         public string Panel;
         public string Notes;
         public string Correction;
         public string Meter;
+        internal string SelectedMeterName;
+        public string DisplayTechnology = "";
+        public string DisplayTechnologyLabel {
+            get {
+                if (string.IsNullOrEmpty(DisplayTechnology)) return "";
+                // The sanitized report copy holds a file name followed by its content hash.
+                return string.IsNullOrEmpty(Correction) ? Spyder2024.Label(DisplayTechnology) : "General (CB1) + CCMX";
+            }
+        }
         public string Mode;
         public string Input;
         public string WorkflowId;
@@ -141,7 +154,6 @@ namespace D65Cal {
             Background = 0.0;
             Apl = 20.0;
             Floor = 0.1;
-            Ceiling = 200.0;
             Panel = "";
             Notes = "";
             Correction = "";
@@ -165,7 +177,7 @@ namespace D65Cal {
         public string AcquisitionKey() {
             var inv = System.Globalization.CultureInfo.InvariantCulture;
             object[] fields = { Hdr, Limited, Limited && LimitedPassthrough, Hardware, PatternOnly, Panel,
-                Input, Mode, MeterPort, Meter, Correction, CorrectionIdentity, SignalIdentity, PersistentMeter, Strategy,
+                Input, Mode, MeterPort, Meter, DisplayTechnology, Correction, CorrectionIdentity, SignalIdentity, PersistentMeter, Strategy,
                 Repeat, DarkRepeat, DarkThreshold, Delay, PatchTimeoutSec, RetryOnInstability, Floor, Ceiling,
                 Area, Background, Constant, Constant ? Apl : 0, CmsStimulus75,
                 Hdr ? Master : 0, Hdr ? CLL : 0, Hdr ? Fall : 0,
