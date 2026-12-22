@@ -15,20 +15,32 @@ namespace D65Cal {
         public bool RunCms;
         public CmsPolicy Cms22;
         public bool JointCmsOnly, LightOnly, ProbeCurve;
-        internal bool JointColor { get { return (UseJointWb2 || JointCmsOnly) && RunCms; } }
-        internal bool JointSession { get { return UseJointWb2 || JointCmsOnly || LightOnly || ProbeCurve; } }
-        internal bool FixedWbPolicy { get { return RunWb2 && UseJointWb2 && Nits == null && !MapPanelLight &&
+        internal bool JointColor { get { return (UseJointWb2 || UseJointWb20 || JointCmsOnly) && RunCms; } }
+        internal bool JointSession { get { return UseJointWb2 || UseJointWb20 || JointCmsOnly || LightOnly || ProbeCurve; } }
+        internal bool FixedWbPolicy { get { return ((RunWb2 && UseJointWb2) || (RunWb20 && UseJointWb20)) && Nits == null && !MapPanelLight &&
             DomainGate == null && AdioGuards == null && !EnforceDomainGate; } }
         internal bool CurveOnly { get { return ProbeCurve && !RunWb2 && !RunCms && !RunWb20; } }
-        internal int MinimumCmsTrials { get { return UseJointWb2 ? JointCms.MinimumTrials : JointCms.SweepBudget; } }
+        internal int MinimumCmsTrials { get {
+            if (UseJointWb2 && UseJointWb20) return JointCms.MinimumTrials + 8;
+            if (UseJointWb20) return JointCms.SweepBudget + 12;
+            return UseJointWb2 ? JointCms.MinimumTrials : JointCms.SweepBudget;
+        } }
         public bool DryRun;
-        public bool MapResponse, MapExtended, MapPanelLight, UseJointWb2;
+        public bool MapResponse, MapExtended, MapPanelLight, UseJointWb2, UseJointWb20, Wb20Include5Pct;
         // Only WB2 uses RB. Zero requests both maps without RB.
         public int? RbIterations;
         internal void ValidateWb22(Setup cfg) {
+            if (UseJointWb20) {
+                if (!RunWb20 || !cfg.RelativeSdr || cfg.Hdr || Nits != null || MapPanelLight || RunEotf ||
+                    (RunWb2 && !UseJointWb2) || (RunCms && Cms22 == null) || LightOnly || JointCmsOnly || ProbeCurve || MapResponse)
+                    throw new InvalidOperationException("WB20 ADIO 2.2 richiede SDR Relative Y a luce fissa.");
+                int minWb20 = (UseJointWb2 ? 30 : 0) + 12 + (RunCms ? JointCms.SweepBudget : 0);
+                if (cfg.Limit < minWb20)
+                    throw new InvalidOperationException("WB20 ADIO 2.2 richiede almeno " + minWb20 + " prove in Targets.");
+            }
             if (!UseJointWb2 && !RbIterations.HasValue) return;
             if (!RbIterations.HasValue || RbIterations < 0 || RbIterations > 4 || !UseJointWb2 || !MapExtended || !cfg.RelativeSdr ||
-                cfg.Hdr || Nits != null || MapPanelLight || RunEotf || RunWb20 || (RunCms && Cms22 == null) || LightOnly || JointCmsOnly || ProbeCurve)
+                cfg.Hdr || Nits != null || MapPanelLight || RunEotf || (RunWb20 && !UseJointWb20) || (RunCms && Cms22 == null) || LightOnly || JointCmsOnly || ProbeCurve)
                 throw new InvalidOperationException("ADIO 2.2 richiede WB2 SDR Relative Y, luce fissa, mappa estesa e 0–4 iterazioni RB.");
             if (cfg.Limit < 30) throw new InvalidOperationException("ADIO 2.2 richiede almeno 30 prove per due mappe WB2.");
         }
@@ -1028,6 +1040,7 @@ namespace D65Cal {
             LastDomainVerification = null;
             LastResponse = null;
             LastJoint = null;
+            LastWb20 = null;
             LastNitRun = null;
             LastCms = null;
             Learning = null;
@@ -1053,7 +1066,7 @@ namespace D65Cal {
             opts.ValidateWb22(C);
             if ((opts.JointSession && (C.Hdr || opts.MapResponse)) ||
                 (opts.LightOnly && (opts.RunWb2 || opts.RunCms || opts.RunEotf || opts.RunWb20 || opts.Nits == null)) ||
-                (opts.JointCmsOnly && (opts.RunWb2 || !opts.RunCms || opts.UseJointWb2 || opts.RunWb20 || opts.RunEotf)) ||
+                (opts.JointCmsOnly && (opts.RunWb2 || !opts.RunCms || opts.UseJointWb2 || opts.UseJointWb20 || opts.RunWb20 || opts.RunEotf)) ||
                 (opts.ProbeCurve && (!opts.RunEotf || !opts.CurveOnly || !opts.DryRun)) ||
                 (opts.MapPanelLight && !opts.MapResponse) || (opts.Nits != null && !opts.LightOnly))
                 throw new InvalidOperationException("Combinazione di stadi ADIO non valida.");
@@ -1093,10 +1106,12 @@ namespace D65Cal {
             C.ActiveGoal = opts.Nits;
             C.ValidateSdrReference();
             if (opts.JointSession) StartLearning(tx, opts, expectedContext);
-            var independent = Patterns.Fit(C, true);
+            var independent = Patterns.Fit(C, true, opts.UseJointWb20);
             if (opts.JointColor)
                 for (int i = 0; i < 24; i++) independent.Add(Patterns.ColorCheckerPatch(C, i, C.ColorReferenceLevel));
             int[] state = tv.Snapshot();
+            if (opts.UseJointWb20 && state.Length <= 26)
+                throw new InvalidOperationException("WB20 ADIO 2.2 richiede Multipoint attivo (86 controlli).");
             bool doWb20 = opts.RunWb20 && state.Length > 26;
             int totalStages = (opts.RunEotf ? 1 : 0) + (opts.RunWb2 ? 1 : 0) +
                               (opts.RunCms ? 1 : 0) + (doWb20 ? 1 : 0) + 1;
@@ -1110,8 +1125,11 @@ namespace D65Cal {
 
             if (opts.JointColor) {
                 int beforeCms = C.Limit - JointCms.SweepBudget;
-                capWb2 = beforeCms;
-                capWb20 = Math.Min(capWb20, beforeCms);
+                capWb2 = (doWb20 && opts.UseJointWb20 && opts.RunWb2) ? Math.Max(0, beforeCms - 8) : beforeCms;
+                capWb20 = doWb20 && opts.UseJointWb20 ? beforeCms : Math.Min(capWb20, beforeCms);
+            } else if (doWb20 && opts.UseJointWb20 && opts.RunWb2) {
+                capWb2 = Math.Max(22, C.Limit - 8);
+                capWb20 = C.Limit;
             }
             bool restoreFailedInTry = false;
             try {
@@ -1177,6 +1195,11 @@ namespace D65Cal {
 
                 // ── STAGE 3: 20-Point White Balance (Monotonic Sweep with Fresh Baseline, BEFORE CMS!) ──
                 if (doWb20 && Trials < C.Limit) {
+                    if (opts.UseJointWb20) {
+                        VerifySignalBetweenStages("WB 20 Punti ADIO 2.2");
+                        int lim = opts.RunCms ? capWb20 : C.Limit;
+                        RunJointWb20(tv, tx, opts, state, ++currentStage, totalStages, lim);
+                    } else {
                     VerifySignalBetweenStages("WB 20 Punti");
                     tx.PrepareStage(true, false);
                     state = tv.Snapshot();
@@ -1221,6 +1244,7 @@ namespace D65Cal {
                             if (state[26 + node * 3 + ch] != prevVal) stateMutatedSinceSurvey = true;
                         }
                     }
+                    }
                 }
 
                 int cmsLimit = C.Limit;
@@ -1258,10 +1282,10 @@ namespace D65Cal {
                 training = null;
                 bool noNetChanges = state != null && tx.Original != null &&
                     state.SequenceEqual(tx.Original) &&
-                    tx.Epoch == 0 &&
                     opts.Nits == null &&
                     !opts.CurveOnly &&
-                    LastCms == null;
+                    LastCms == null &&
+                    (tx.Epoch == 0 || (!opts.DryRun && !opts.RunWb2 && LastWb20 != null && LastWb20.PreWb20Restored));
                 if (noNetChanges) {
                     VerifySignalBetweenStages("Verifica Post-Calibrazione");
                     AssertLutClean("Verifica Post-Calibrazione");
@@ -1294,6 +1318,10 @@ namespace D65Cal {
                     After = Before;
                     Accepted = false;
                     NoChangesApplied = true;
+                    if (LastWb20 != null) {
+                        LastWb20.Accepted = false;
+                        LastWb20.Restored = opts.DryRun && tx.LastRestoreCertified;
+                    }
                     if (!opts.DryRun) {
                         ReviewDecision = "Nessuna modifica necessaria · stato originale verificato";
                     }
@@ -1313,8 +1341,10 @@ namespace D65Cal {
                 // A failed CMS quality check can be retried once with the verified
                 // pre-CMS settings. Reacquire both series before retaining WB alone.
                 while (true) {
-                    bool cms22 = opts.Cms22 != null && !LastCms.PreCmsRestored;
-                    bool recoverWb = cms22 && opts.RunWb2 && !opts.DryRun;
+                    bool cms22 = opts.Cms22 != null && LastCms != null && !LastCms.PreCmsRestored;
+                    bool wb20Active = opts.UseJointWb20 && LastWb20 != null && !LastWb20.PreWb20Restored;
+                    bool recoverWb = cms22 && (opts.RunWb2 || wb20Active) && !opts.DryRun;
+                    bool recoverWb20 = !cms22 && wb20Active && opts.RunWb2 && !opts.DryRun;
                     List<Reading> candIndep;
                     After = Score(independent, "Candidata", out candIndep);
                     double candFloor = floor;
@@ -1354,6 +1384,10 @@ namespace D65Cal {
                         CheckSessionQuality(opts,CandidateGate,preIndep,candIndep,"Candidata",candidateWarning,passiveGain);
                     if (recoverWb && !CandidateGate.Passed) {
                         RestorePreCms(tx,state,"Veto CMS sulla candidata");
+                        continue;
+                    }
+                    if (recoverWb20 && !CandidateGate.Passed) {
+                        RestorePreWb20(tx, state, "Veto WB20 sulla candidata");
                         continue;
                     }
                     bool pending = review && candidateWarning;
@@ -1402,6 +1436,10 @@ namespace D65Cal {
                                 CheckSessionQuality(opts,finalGate,preIndep,finalIndep,"Conferma",finalWarning,passiveGain);
                             if (recoverWb && !finalGate.Passed) {
                                 RestorePreCms(tx,state,"Veto CMS alla conferma");
+                                continue;
+                            }
+                            if (recoverWb20 && !finalGate.Passed) {
+                                RestorePreWb20(tx, state, "Veto WB20 alla conferma");
                                 continue;
                             }
                             confirmOk = finalGate.Passed;
@@ -1462,6 +1500,10 @@ namespace D65Cal {
                     }
                     After = finalScore;
                     Accepted = keep;
+                    if (LastWb20 != null) {
+                        LastWb20.Accepted = keep && !LastWb20.PreWb20Restored;
+                        LastWb20.Restored = !keep && tx.LastRestoreCertified;
+                    }
                     if (LastCms != null) {
                         LastCms.Accepted = keep && !LastCms.PreCmsRestored;
                         LastCms.Restored = !keep && tx.LastRestoreCertified;
@@ -1470,8 +1512,11 @@ namespace D65Cal {
                         LastNitRun.Accepted = keep;
                         LastNitRun.Restored = !keep && tx.LastRestoreCertified;
                     }
-                    string outcome = keep && LastCms != null && LastCms.PreCmsRestored ?
-                        "WB mantenuto · CMS non applicato" : keep ? "Calibrazione accettata" : "Stato originale ripristinato";
+                    string outcome = keep && LastWb20 != null && LastWb20.PreWb20Restored && (LastCms == null || LastCms.PreCmsRestored)
+                        ? "WB2 mantenuto · WB20 non applicato"
+                        : keep && LastCms != null && LastCms.PreCmsRestored
+                            ? "WB mantenuto · CMS non applicato"
+                            : keep ? "Calibrazione accettata" : "Stato originale ripristinato";
                     EmitProgress("Completata", outcome, totalStages, totalStages, keep ? finalScore : Before);
                     break;
                 }
@@ -1489,6 +1534,10 @@ namespace D65Cal {
                 if (LastNitRun != null) {
                     Accepted = LastNitRun.Accepted = false;
                     LastNitRun.Restored = tx.LastRestoreCertified;
+                }
+                if (LastWb20 != null) {
+                    LastWb20.Accepted = false;
+                    LastWb20.Restored = tx.LastRestoreCertified;
                 }
                 if (LastCms != null) {
                     LastCms.Accepted = false;

@@ -9,7 +9,7 @@ using System.Web.Script.Serialization;
 namespace D65Cal {
     internal interface ICalibrationContinuity { void FinishSession(); }
 
-    public sealed partial class SamsungTvControls : ICmsMode {
+    public sealed partial class SamsungTvControls : ICmsMode, IWb20Mode {
         void ICmsMode.RestoreColourMode() {
             if (verifiedPreCalBackup == null || string.IsNullOrEmpty(initialColorSpace))
                 throw new IOException("Modalità CMS iniziale sconosciuta.");
@@ -23,6 +23,25 @@ namespace D65Cal {
             }
             if (tv.ReadSingleValue("colorSpace",ct) != initialColorSpace)
                 throw new IOException("Modalità CMS non ripristinata.");
+        }
+
+        void IWb20Mode.RestoreWb20Mode() {
+            if (verifiedPreCalBackup == null || string.IsNullOrEmpty(initialWb20Mode))
+                throw new IOException("Modalità WB20 iniziale sconosciuta.");
+            if (!string.IsNullOrEmpty(initialWb20Interval) && SamsungProtocol.IsValidWb20Interval(initialWb20Interval) &&
+                activeWbInterval != initialWb20Interval) {
+                string liveMode = tv.ReadSingleValue("WB20PointMode", ct);
+                if (string.Equals(liveMode, "On", StringComparison.OrdinalIgnoreCase)) {
+                    tv.WriteVerified("WB20P.Interval", initialWb20Interval, tvContext, ct);
+                    activeWbInterval = initialWb20Interval;
+                }
+            }
+            if (wb20ModeActivated) {
+                tv.WriteVerified("WB20PointMode", initialWb20Mode, tvContext, ct);
+                wb20ModeActivated = false;
+            }
+            if (!string.Equals(tv.ReadSingleValue("WB20PointMode", ct), initialWb20Mode, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Modalità WB20 non ripristinata.");
         }
 
         string pendingSession;

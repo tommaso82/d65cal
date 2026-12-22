@@ -165,12 +165,16 @@ namespace D65Cal {
                 }
                 var bands = opts.Nits ?? new NitGoal();
                 var gray = after.Where(r => r.P.Grey).ToList();
-                if (opts.RunWb2 && opts.Nits == null && gray.Count > 0) {
+                if ((opts.RunWb2 || opts.UseJointWb20) && opts.Nits == null && gray.Count > 0) {
                     double mean = gray.Average(r => r.Delta), max = gray.Max(r => r.Delta);
                     bool exceeds = mean > bands.WarnMeanDe || max > bands.WarnMaxDe;
                     if (fixedWb ? exceeds : mean > bands.MeanDe || max > bands.MaxDe)
                         report(string.Format(CultureInfo.InvariantCulture,"Grigi ΔE00 medio {0:F2}, massimo {1:F2}",mean,max),
                             !fixedWb && exceeds);
+                }
+                if (opts.UseJointWb20 && LastWb20 != null && LastWb20.PreWb20Restored) {
+                    if (!opts.RunWb2 && !opts.RunCms) report("WB20 non applicato · " + LastWb20.StopReason, true);
+                    else report("WB20 scartato · " + LastWb20.StopReason, false);
                 }
                 if (opts.Cms22 != null && LastCms.PreCmsRestored) {
                     if (opts.JointCmsOnly) report("CMS non applicato · " + LastCms.StopReason,true);

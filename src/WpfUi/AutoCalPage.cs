@@ -9,7 +9,8 @@ using System.Windows.Controls;
 namespace D65Cal {
     public sealed partial class MainWindow {
         ComboBox calProfile, calTool, calLight, calResult, calGrid, calRb;
-        CheckBox useTools, hdrTone, hdrFine, probeMap, measureBlack;
+        CheckBox useTools, hdrTone, hdrFine, sdrWb20, adioWb20Tool, wb20Include5, probeMap, measureBlack;
+        string lastWb20MeterHint;
         TextBox nitWhite, nitLow, nitHigh, nitTol, nitWarn, nitMean, nitMeanWarn, nitMax, nitMaxWarn,
             nitShape, nitShapeWarn, wbMinutes, nitMinutes, calCandidates, calCmsPasses, calRefinements;
         WrapPanel nitLimits, iterationFields;
@@ -98,10 +99,17 @@ namespace D65Cal {
         AutoCalPlan ReadPlan() {
             var selection = useTools.IsChecked == true ? calTool : calProfile;
             var item = selection.SelectedItem as ComboBoxItem;
+            var prof = item == null || !(item.Tag is CalProfile) ? (CalProfile)(-1) : (CalProfile)item.Tag;
+            bool adio20 = !setup.Hdr && (
+                prof == CalProfile.OnlyWb20 || prof == CalProfile.Balance20 || prof == CalProfile.Balance20Cms ||
+                (prof == CalProfile.Wb20 && adioWb20Tool != null && adioWb20Tool.IsChecked == true) ||
+                ((prof == CalProfile.Balance || prof == CalProfile.BalanceCms) && sdrWb20 != null && sdrWb20.IsChecked == true));
             return new AutoCalPlan {
-                Profile = item == null || !(item.Tag is CalProfile) ? (CalProfile)(-1) : (CalProfile)item.Tag,
+                Profile = prof,
                 Light = (LightChoice)calLight.SelectedIndex, Result = (CalResult)calResult.SelectedIndex,
                 HdrTone = hdrTone.IsChecked == true, HdrFine = hdrFine.IsChecked == true,
+                AdioWb20 = adio20,
+                Wb20Include5Pct = wb20Include5 != null && wb20Include5.IsChecked == true,
                 RbIterations = calRb.SelectedIndex, Extended = calGrid.SelectedIndex == 0,
                 PostBlack = measureBlack.IsChecked == true, ProbeMap = probeMap.IsChecked == true
             };
@@ -159,7 +167,8 @@ namespace D65Cal {
         }
 
         CalibrationOptions OptionsFor(Setup cfg, AutoCalPlan plan) {
-            if (!cfg.Hdr && (plan.HasWb || plan.HasCms || plan.UsesGoal(cfg))) {
+            bool adio20 = plan.HasAdioWb20(cfg);
+            if (!cfg.Hdr && (plan.HasWb || adio20 || plan.HasCms || plan.UsesGoal(cfg))) {
                 var it = plan.Iterations = new AdioIterations();
                 if (plan.HasWb || plan.HasCms) it.Candidates = IterationValue(calCandidates,1,20);
                 if (plan.HasCms) {
@@ -167,7 +176,7 @@ namespace D65Cal {
                     it.Refinements = IterationValue(calRefinements,0,3);
                     plan.CmsSettings = ReadCmsControls();
                 }
-                it.Minutes = IterationValue(plan.Profile == CalProfile.Balance ? wbMinutes : nitMinutes,1,180);
+                it.Minutes = IterationValue(!plan.HasCms && !plan.UsesGoal(cfg) ? wbMinutes : nitMinutes,1,180);
             }
             if (plan.UsesGoal(cfg)) plan.Goal = ReadNitGoal(plan.Light);
             return plan.Build(cfg);
@@ -218,6 +227,11 @@ namespace D65Cal {
                     calResult.SelectedIndex = (int)CalResult.Restore;
                 }
                 if (setup.Hdr && !tools) calTool.SelectedIndex = calTool.Items.Count-1;
+                string curMeter = setup.Meter ?? "";
+                if (wb20Include5 != null && !string.Equals(lastWb20MeterHint, curMeter, StringComparison.Ordinal)) {
+                    lastWb20MeterHint = curMeter;
+                    wb20Include5.IsChecked = MeterGuidance.DefaultIncludeWb20Node5Pct(curMeter);
+                }
                 ShowField(calProfile,!tools);
                 ShowField(calTool,tools);
                 var plan = ReadPlan();
@@ -228,26 +242,31 @@ namespace D65Cal {
                 calResult.IsEnabled = !plan.Diagnostic;
                 bool light = plan.UsesGoal(setup);
                 bool wb = plan.HasWb && !setup.Hdr, cms = plan.HasCms && !setup.Hdr;
+                bool sdrToolWb20 = !setup.Hdr && plan.Profile == CalProfile.Wb20;
+                bool adio20 = plan.HasAdioWb20(setup);
                 ShowField(calLight,light);
                 ShowField(nitWhite,light && plan.Light == LightChoice.Manual);
                 ShowField(nitLow,light && plan.Light == LightChoice.Range);
                 ShowField(nitHigh,light && plan.Light == LightChoice.Range);
                 Visible(hdrTone,setup.Hdr && plan.HasWb);
-                Visible(hdrFine,setup.Hdr && plan.HasWb);
+                Visible(hdrFine,setup.Hdr && plan.HasWb && !plan.HasProfileWb20);
+                Visible(sdrWb20,wb && !plan.HasProfileWb20);
+                Visible(adioWb20Tool,sdrToolWb20);
+                Visible(wb20Include5,adio20);
                 ShowField(calRb,wb);
                 Visible(cmsAdvanced,cms);
                 ShowField(calGrid,plan.Map);
                 Visible(probeMap,plan.Map && setup.Hardware);
                 Visible(measureBlack,!plan.Diagnostic && !setup.Hdr && setup.RelativeSdr && !setup.OverrideSdrBlack);
-                Visible(iterationFields,wb || cms || light);
+                Visible(iterationFields,wb || adio20 || cms || light);
                 ShowField(calCandidates,wb || cms);
-                ShowField(wbMinutes,wb && !cms);
+                ShowField(wbMinutes,(wb || adio20) && !cms);
                 ShowField(nitMinutes,cms || light);
                 ShowField(calCmsPasses,cms);
                 ShowField(calRefinements,cms);
                 Visible(nitLimits,light);
                 ShowField(nitTol,plan.Light != LightChoice.Range);
-                Visible(advancedCal,wb || cms || light || plan.Map || (setup.Hdr && plan.HasWb) ||
+                Visible(advancedCal,wb || sdrToolWb20 || adio20 || cms || light || plan.Map || (setup.Hdr && plan.HasWb) ||
                     measureBlack.Visibility == Visibility.Visible);
                 destination.Text = CalDestination();
                 if (setup.Hardware && !setup.PatternOnly && CalBlock(setup) == null)
@@ -286,9 +305,9 @@ namespace D65Cal {
             top.Children.Add(header);
 
             var row = new WrapPanel();
-            calProfile = Choice(row,"Workflow",166,"Solo WB2","Solo CMS","WB2 + CMS");
-            calTool = Choice(row,"Strumento",214,"Solo luminosità","Mappa WB2 SDR","Mappa gamma e ombre","WB20");
-            var workflows = new[] { CalProfile.Balance, CalProfile.OnlyCms, CalProfile.BalanceCms };
+            calProfile = Choice(row,"Workflow",202,"Solo WB2","Solo WB20","WB2 + WB20","Solo CMS","WB2 + CMS","WB2 + WB20 + CMS");
+            calTool = Choice(row,"Strumento",214,"Solo luminosità","Mappa WB2 SDR","Mappa gamma e ombre","WB20 classico");
+            var workflows = new[] { CalProfile.Balance, CalProfile.OnlyWb20, CalProfile.Balance20, CalProfile.OnlyCms, CalProfile.BalanceCms, CalProfile.Balance20Cms };
             var tools = new[] { CalProfile.OnlyLight, CalProfile.Map, CalProfile.Gamma, CalProfile.Wb20 };
             for (int i = 0; i < workflows.Length; i++) ((ComboBoxItem)calProfile.Items[i]).Tag = workflows[i];
             for (int i = 0; i < tools.Length; i++) ((ComboBoxItem)calTool.Items[i]).Tag = tools[i];
@@ -307,6 +326,10 @@ namespace D65Cal {
             var choices = new WrapPanel();
             calRb = Choice(choices,"Ricentraggi WB2",126,"0","1","2","3","4");
             calRb.SelectedIndex = 2;
+            sdrWb20 = ToggleField(choices,"WB20 ADIO 2.2 dopo il WB2");
+            adioWb20Tool = ToggleField(choices,"Usa solver ADIO 2.2 (Tikhonov a banda)", false);
+            wb20Include5 = ToggleField(choices,"Includi nodo 5% IRE nel WB20", MeterGuidance.DefaultIncludeWb20Node5Pct(setup.Meter));
+            lastWb20MeterHint = setup.Meter ?? "";
             hdrTone = ToggleField(choices,"Gamma e ombre HDR");
             hdrFine = ToggleField(choices,"WB20 dopo il WB2");
             calGrid = Choice(choices, "Livelli della mappa", 170, "6 · estesa", "3 · base");

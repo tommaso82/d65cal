@@ -63,7 +63,7 @@ namespace D65Cal {
                 opts.Nits == null && !opts.MapPanelLight, "AutoCal · impostazioni iniziali");
             Assert(form.Summary(c, opts).Contains("retroilluminazione fissa") && !form.Summary(c, opts).Contains("120 nit") &&
                 form.Summary(c, opts).Contains("ripristino"), "AutoCal · anteprima WB2 a luce fissa");
-            Assert(Enum.GetValues(typeof(CalProfile)).Length == 7, "Tre percorsi e quattro strumenti");
+            Assert(Enum.GetValues(typeof(CalProfile)).Length == 10, "Sei percorsi principali e quattro strumenti");
             form.Profile = CalProfile.Wb20;
             opts = form.Build(c);
             Assert(opts.RunWb20 && !opts.RunWb2 && !opts.RunCms && !opts.JointSession, "WB20 indipendente");
@@ -90,10 +90,12 @@ namespace D65Cal {
                 foreach (LightChoice choice in Enum.GetValues(typeof(LightChoice))) {
                     var p = new AutoCalPlan { Profile = profile, Light = choice, Extended = true, ProbeMap = true };
                     var x = p.Build(c);
-                    Assert(x.UseJointWb2 == p.HasWb && x.JointColor == p.HasCms && (x.Cms22 != null) == p.HasCms &&
-                        x.RunWb20 == (profile == CalProfile.Wb20) && x.ProbeCurve == (profile == CalProfile.Gamma), "Autorizzazioni " + profile);
+                    bool expWb20 = profile == CalProfile.Wb20 || p.HasProfileWb20;
+                    Assert(x.UseJointWb2 == p.HasWb && x.UseJointWb20 == p.HasProfileWb20 &&
+                        x.JointColor == p.HasCms && (x.Cms22 != null) == p.HasCms &&
+                        x.RunWb20 == expWb20 && x.ProbeCurve == (profile == CalProfile.Gamma), "Autorizzazioni " + profile);
                     Assert((x.Nits != null) == x.LightOnly && x.MapPanelLight == p.Map, "Luce isolata " + profile);
-                    if (x.UseJointWb2) Assert(x.FixedWbPolicy, "WB2 senza scritture luce " + profile);
+                    if (x.UseJointWb2 || x.UseJointWb20) Assert(x.FixedWbPolicy, "WB senza scritture luce " + profile);
                     if (x.LightOnly) Assert(x.Nits.Mode == (choice == LightChoice.Range ? WhiteMode.Range : WhiteMode.Manual),
                         "Luce autonoma " + choice);
                 }

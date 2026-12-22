@@ -17,9 +17,11 @@ Read the [consolidation audit and Q90T test procedure](docs/AUDIT-2026-12-18.md)
 
 ### AutoCal · ADIO 2.2
 
-In SDR choose **Solo WB2**, **Solo CMS** or **WB2 + CMS**. All three keep panel light fixed. Start with **Ripristina (Dry-Run)** and check the independent verification and certified restore before keeping changes. Hardware validation is pending.
+In SDR choose **Solo WB2**, **Solo WB20**, **WB2 + WB20**, **Solo CMS**, **WB2 + CMS**, or **WB2 + WB20 + CMS**. All keep panel light fixed. Start with **Ripristina (Dry-Run)** and check the independent verification and certified restore before keeping changes.
 
 WB2 requires SDR Relative Y and uses a Multi-Scale Coarse-to-Fine solver: self-calibrating directional probes on fast bright anchors (`30/80/100%`), up to 0–4 Broyden trust-region recentering jumps (default 2, reaching ±30+ ticks in one session with passive `Gains ≤ 0` headroom tracking), a six-level checkpoint (`20/30/50/80/90/100%`), conditional local refresh and ±1 RGB Vernier refinement with model-consistent direct confirmation. See `adio-2.2.json`.
+
+WB20 ADIO 2.2 uses a two-pass Latin-Square Comb Probe on fast levels (`25/55/85%`) to decouple the panel's 3×3 primaries, signal scaling law, and tridiagonal neighbor bleed, then solves an active-set banded Tikhonov system in local first-order `ΔE00` space (with `100%` white-peak bleed protection, meter-aware optional `5%` IRE policy, differential `RestorePreWb20` partial rollback, and strictly inter-knot `12.5/22.5/37.5/52.5/67.5/82.5/97%` out-of-sample verification). See `adio-wb20.json`.
 
 **Strumenti separati** offers a manual or range luminance target, two diagnostics with mandatory restore (WB2 map and gamma/shadow map), and WB20. Only the standalone WB2 map offers an optional ±1 panel-light probe. HDR10 automatically uses the classic path with optional tone and WB20 stages.
 

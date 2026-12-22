@@ -125,12 +125,16 @@ namespace D65Cal {
             return new Patch(c, label, V.Grey(c.Code(e)), true, -1, area, 0, irePercent);
         }
 
-        public static List<Patch> Fit(Setup c, bool verify) {
+        public static List<Patch> Fit(Setup c, bool verify, bool interKnotWb20 = false) {
             c.ValidateSdrReference();
             var list = new List<Patch>();
             double[] levels = c.Hdr
                 ? (verify ? new double[] { 1.5, 6, 16, 40, 85, 155 } : new double[] { 1, 3, 10, 25, 50, 100, 180 })
-                : (verify ? new double[] { 15, 27, 42, 58, 74, 89, 97 } : new double[] { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 });
+                : (verify
+                    ? (interKnotWb20
+                        ? new double[] { 12.5, 22.5, 37.5, 52.5, 67.5, 82.5, 97 }
+                        : new double[] { 15, 27, 42, 58, 74, 89, 97 })
+                    : new double[] { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 });
             foreach (double v in levels) list.Add(Gray(c, v));
             double sat = verify ? 0.56 : 0.75;
             double colLevel = c.Hdr

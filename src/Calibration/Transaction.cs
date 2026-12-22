@@ -33,6 +33,7 @@ namespace D65Cal {
     }
 
     internal interface ICmsMode { void RestoreColourMode(); }
+    internal interface IWb20Mode { void RestoreWb20Mode(); }
     internal interface ILightState { int? InitialLight { get; } }
 
     public sealed class Transaction {
@@ -113,6 +114,15 @@ namespace D65Cal {
             var adapter = tv as ICmsMode;
             if (adapter != null) adapter.RestoreColourMode();
             else if (tv.IsRealHardware) throw new IOException("Ripristino parziale CMS non supportato.");
+            Epoch++;
+            Check();
+        }
+
+        internal void EndWb20() {
+            Check();
+            var adapter = tv as IWb20Mode;
+            if (adapter != null) adapter.RestoreWb20Mode();
+            else if (tv.IsRealHardware) throw new IOException("Ripristino parziale WB20 non supportato.");
             Epoch++;
             Check();
         }

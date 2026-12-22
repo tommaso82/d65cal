@@ -4278,6 +4278,7 @@ namespace D65Cal {
                 AdioDiagnosticTests();
                 DisplayResponseTests();
                 JointWb2Tests();
+                Wb20Tests();
                 AdioSessionTests();
                 JointCmsTests();
                 Cms22Tests();

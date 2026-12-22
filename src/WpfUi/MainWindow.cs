@@ -2342,7 +2342,7 @@ namespace D65Cal {
                         report.SignalCheck = baselineAudit;
                         report.Notify = (ph, r) => Dispatcher.Invoke(() => {
                             if (ph == "Prima") preReadings.Add(r);
-                            else if (ph == "CMS ripristino pre-CMS") postReadings.Clear();
+                            else if (ph == "CMS ripristino pre-CMS" || ph == "WB20 ripristino pre-WB20") postReadings.Clear();
                             else if (ph == "Finale") postReadings.Add(r);
                             else if (ph == "Ripristino") {
                                 if (postReadings.Count > 0 && postReadings[0].Phase != ph) postReadings.Clear();
@@ -2395,6 +2395,7 @@ namespace D65Cal {
                             txtAutoStage.Text = prog.Stage + " · " + prog.Detail;
                             if (prog.Stage == "Mappa SDR") explanation.Text = "Misuro come ogni controllo cambia i diversi livelli di grigio.";
                             else if (prog.Stage.StartsWith("ADIO 2.2")) explanation.Text = "Confronto la risposta reale con la previsione della mappa.";
+                            else if (prog.Stage.StartsWith("WB20 ADIO")) explanation.Text = "Stimo guadagno, accoppiamento tra nodi vicini e applico la curva regolarizzata.";
                             else if (prog.Stage.StartsWith("CMS ADIO")) explanation.Text = "Misuro le interazioni RGB e ricontrollo i sei colori e il bianco.";
                             else if (prog.Stage == "Pre-Calibrazione") explanation.Text = "Queste patch restano escluse dalla scelta delle regolazioni.";
                             else if (prog.Stage == "Verifica Post-Calibrazione") explanation.Text = "Verifico grigi, colori e luminanza su una serie indipendente.";
@@ -2439,9 +2440,11 @@ namespace D65Cal {
                                     cfg.BlackBelowFloor = engine.PostAnchor.BlackBelowFloor;
                                 }
                             }
-                            bool wbOnly = engine.Accepted && engine.LastCms != null && engine.LastCms.PreCmsRestored;
+                            bool wb2Only = engine.Accepted && engine.LastWb20 != null && engine.LastWb20.PreWb20Restored &&
+                                (engine.LastCms == null || engine.LastCms.PreCmsRestored);
+                            bool wbOnly = !wb2Only && engine.Accepted && engine.LastCms != null && engine.LastCms.PreCmsRestored;
                             bool noChange = !dryRun && !engine.Accepted && engine.NoChangesApplied;
-                            finalStatus = wbOnly ? "WB mantenuto · CMS non applicato" : engine.Accepted ? "Completata · accettata" : noChange ? "Completata · nessuna modifica necessaria" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato");
+                            finalStatus = wb2Only ? "WB2 mantenuto · WB20 non applicato" : wbOnly ? "WB mantenuto · CMS non applicato" : engine.Accepted ? "Completata · accettata" : noChange ? "Completata · nessuna modifica necessaria" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato");
                             Dispatcher.Invoke(() => {
                                 preSetup = postSetup = activeSessionSetup = cfg.Clone();
                                 if (opts.Nits != null) {
@@ -2454,7 +2457,7 @@ namespace D65Cal {
                                     RebuildActivePatch();
                                 }
                                 drawer.UpdateAnchorLabel();
-                                txtAutoStage.Text = wbOnly ? finalStatus : engine.ReviewDecision ?? (engine.Accepted ? "Calibrazione completata e accettata" : (dryRun ? "Dry-run completato · ripristinato" : "Ripristinato · miglioramento insufficiente"));
+                                txtAutoStage.Text = (wb2Only || wbOnly) ? finalStatus : engine.ReviewDecision ?? (engine.Accepted ? "Calibrazione completata e accettata" : (dryRun ? "Dry-run completato · ripristinato" : "Ripristinato · miglioramento insufficiente"));
                                 explanation.Text = engine.LastNitRun != null && engine.LastNitRun.Verification.Count > 0
                                     ? engine.LastNitRun.Verification.Last() : "";
                                 if (!engine.Accepted && !dryRun && opts.JointSession && engine.LastDomainVerification != null) {
@@ -2468,7 +2471,8 @@ namespace D65Cal {
                                     txtAutoStage.ToolTip = string.Join("\n", engine.Learning.Checks);
                                     explanation.Text = engine.Learning.Checks[0];
                                 } else txtAutoStage.ToolTip = null;
-                                if (wbOnly) explanation.Text = engine.LastCms.StopReason;
+                                if (wb2Only) explanation.Text = engine.LastWb20.StopReason;
+                                else if (wbOnly) explanation.Text = engine.LastCms.StopReason;
                                 else if (engine.Accepted && engine.LastCms != null && engine.LastDomainVerification.Warnings.Count > 0) {
                                     txtAutoStage.ToolTip = string.Join("\n",engine.LastDomainVerification.Warnings);
                                     explanation.Text = engine.LastDomainVerification.Warnings[0];
@@ -2484,6 +2488,7 @@ namespace D65Cal {
                             report.Response = engine.LastResponse;
                             report.Learning = engine.Learning;
                             report.Joint = engine.LastJoint;
+                            report.Wb20 = engine.LastWb20;
                             report.Cms = engine.LastCms;
                             report.NitRun = engine.LastNitRun;
                             if (engine.PreAnchor != null) {

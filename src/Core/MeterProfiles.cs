@@ -37,6 +37,26 @@ namespace D65Cal {
         }
     }
 
+    internal static class MeterGuidance {
+        internal static bool IsSpyder4Or5(string name) {
+            if (string.IsNullOrWhiteSpace(name)) return false;
+            if (Spyder2024.Matches(name)) return false;
+            return Regex.IsMatch(name, @"\bSpyder\s*[45]\b",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        }
+
+        internal static bool DefaultIncludeWb20Node5Pct(string meterName) {
+            // Entry-level Spyder4/5 colorimeters take ~90-100s at 5% IRE (~0.2 nit) with high chromatic uncertainty;
+            // faster/higher-sensitivity meters (Spyder 2024, i1Display/Calibrite, Klein, Spectros, Simulator) can opt in freely.
+            return !IsSpyder4Or5(meterName);
+        }
+
+        internal static string Wb20Node5PctWarning(string meterName) {
+            if (!IsSpyder4Or5(meterName)) return null;
+            return "Avviso Spyder4/5 · al 5% IRE (~0.15–0.25 nit) la lettura richiede ~90–100 s con incertezza cromatica elevata; consigliato partire dal 10% IRE.";
+        }
+    }
+
     internal static class Ccmx {
         internal static bool IsMatrix(string path) {
             return path != null && path.EndsWith(".ccmx", StringComparison.OrdinalIgnoreCase);

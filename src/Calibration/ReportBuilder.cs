@@ -28,6 +28,7 @@ namespace D65Cal {
         public DisplayResponse Response;
         public AdioSession Learning;
         public JointRun Joint;
+        public Wb20Run Wb20;
         public CmsRun Cms;
         public NitRun NitRun;
         public DomainVerificationResult CandidateGate;
@@ -114,6 +115,13 @@ namespace D65Cal {
                     series.Remove(key);
                 }
             }
+            if (phase == "WB20 ripristino pre-WB20" && series.ContainsKey("Candidata")) {
+                foreach (string key in new[]{"Candidata","Finale"}) {
+                    if (!series.ContainsKey(key)) continue;
+                    series[key + " · WB20 scartato"] = series[key];
+                    series.Remove(key);
+                }
+            }
             if (!series.ContainsKey(phase)) series[phase] = new List<Reading>();
             series[phase].Add(r);
             if (Notify != null) Notify(phase, r);
@@ -151,6 +159,10 @@ namespace D65Cal {
             if (Cms != null) {
                 try { Local.VerifiedOverwrite(FileName("adio-cms.json"), new JavaScriptSerializer().Serialize(Cms)); }
                 catch (Exception ex) { Log("Esportazione CMS fallita · " + ex.Message); }
+            }
+            if (Wb20 != null) {
+                try { Local.VerifiedOverwrite(FileName("adio-wb20.json"), new JavaScriptSerializer { MaxJsonLength = 8388608 }.Serialize(Wb20)); }
+                catch (Exception ex) { Log("Esportazione WB20 fallita · " + ex.Message); }
             }
             if (NitRun != null) {
                 try { Local.VerifiedOverwrite(FileName("adio-nits.json"), new JavaScriptSerializer().Serialize(NitRun)); }
@@ -263,6 +275,34 @@ namespace D65Cal {
                 b.Append("</table><p>" +
                     (NitRun.Accepted ? "Configurazione mantenuta." : NitRun.Restored ? "Backup ripristinato." : "Ripristino non certificato.") + "</p>");
                 foreach (string line in NitRun.Decisions.Concat(NitRun.Verification)) b.Append("<p>" + Html(line) + "</p>");
+                b.Append("</div>");
+            }
+            if (Wb20 != null) {
+                b.Append("<div class='card'><h2>ADIO " + Html(Wb20.Version) + " · WB20 (Tikhonov a banda)</h2>");
+                b.AppendFormat(inv, "<p>{0} prove · {1} letture pettine · {2} scritture · esponente scala q = {3:+0.00;-0.00;0.00} · bleed = ({4:F3}, {5:F3}) · {6}</p>",
+                    Wb20.Trials, Wb20.ProbeReads, Wb20.Writes, Wb20.ScalingExponentQ, Wb20.BleedToLower, Wb20.BleedToUpper,
+                    Wb20.Accepted ? "mantenuto" : Wb20.Restored ? "backup ripristinato" : Wb20.PreWb20Restored ? "WB20 non applicato" : "esito non certificato");
+                b.AppendFormat(inv, "<p>Arresto WB20 · {0} · ΔE00 RMS nodi {1:F3} → {2:F3} (previsto {3:F3}) · nodo 5% {4}</p>",
+                    Html(Wb20.StopReason), Wb20.InitialRmsDe, Wb20.SelectedRmsDe, Wb20.PredictedRmsDe,
+                    Wb20.Include5Pct ? "incluso" : "disattivato");
+                if (Wb20.Knots != null && Wb20.Knots.Count > 0) {
+                    b.Append("<table><tr><th>Nodo</th><th>Stato</th><th>Iniziale RGB</th><th>Δ RGB</th><th>Finale RGB</th><th>Peso w</th><th>ΔE00 Pre</th><th>Previsto</th><th>Post</th></tr>");
+                    foreach (var kd in Wb20.Knots) {
+                        string st = kd.Free ? "Libero" : ("Bloccato" + (string.IsNullOrEmpty(kd.LockReason) ? "" : " (" + kd.LockReason + ")"));
+                        b.AppendFormat(inv, "<tr><td>{0}%</td><td style='text-align:left'>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td><td>{5:F2}</td><td>{6}</td><td>{7}</td><td>{8}</td></tr>",
+                            kd.Ire, Html(st),
+                            kd.Initial == null ? "" : string.Join("/", kd.Initial),
+                            kd.Delta == null ? "" : string.Join("/", kd.Delta),
+                            kd.Final == null ? "" : string.Join("/", kd.Final),
+                            kd.Weight,
+                            double.IsNaN(kd.PreDe) ? "—" : kd.PreDe.ToString("F2", inv),
+                            double.IsNaN(kd.PredictedDe) ? "—" : kd.PredictedDe.ToString("F2", inv),
+                            double.IsNaN(kd.PostDe) ? "—" : kd.PostDe.ToString("F2", inv));
+                    }
+                    b.Append("</table>");
+                }
+                foreach (string wLine in Wb20.Warnings) b.Append("<p class='warn'>" + Html(wLine) + "</p>");
+                foreach (string dLine in Wb20.Decisions) b.Append("<p>" + Html(dLine) + "</p>");
                 b.Append("</div>");
             }
             if (Cms != null) {
