@@ -2728,6 +2728,61 @@ namespace D65Cal {
             Assert(budget.Arm(46300, true, false, first) == first, "Pausa nera completa ripristina il budget HDR");
         }
 
+        static void BlackSeriesTests() {
+            foreach (int kind in new[] { 1, 11 }) {
+                var cfg = new Setup { Limited = kind == 11, RelativeSdr = true, DarkRepeat = 5 };
+                int blackReads = 0;
+                bool timeout = false;
+                var meter = new ScriptedMeter { Next = (p, i) => {
+                    if (p.Grey && p.Codes.Y == cfg.Code(0)) {
+                        blackReads++;
+                        if (timeout) throw new TimeoutException();
+                        return Science.D65 * 0.02;
+                    }
+                    return p.Target;
+                } };
+                var engine = new Engine { C = cfg, Meter = meter,
+                    OnMissingBlack = reason => BlackFailureAction.UseReference };
+                Action runSeries = () => {
+                    engine.AnchorSdr(true);
+                    // Keep the BT.1886 target identical when comparing the other patches.
+                    var control = cfg.Clone();
+                    control.MeasuredBlack = cfg.EffectiveBlack;
+                    control.OverrideSdrBlack = control.BlackFallback = false;
+                    var expected = Patterns.Series(control, kind);
+                    Assert(expected.First().Ire == 0, "Lo zero automatico resta nella serie");
+                    var patches = Patterns.Series(cfg, kind);
+                    foreach (var p in patches) engine.Sample(p, "Serie", false, true);
+                    var wanted = expected.Skip(cfg.OverrideSdrBlack || cfg.BlackFallback ? 1 : 0);
+                    Assert(patches.Select(Metrics.PatchKey).SequenceEqual(wanted.Select(Metrics.PatchKey)),
+                        "Solo la patch 0% può essere omessa");
+                };
+                cfg.OverrideSdrBlack = true;
+                cfg.Black = 0;
+                runSeries();
+                Assert(blackReads == 0 && double.IsNaN(cfg.MeasuredBlack), "Nero manuale senza letture");
+                Assert(Patterns.Series(cfg, 5).Any(p => p.Codes.Y == cfg.Code(0)), "Clipping preservato");
+                cfg.OverrideSdrBlack = false;
+                timeout = true;
+                runSeries();
+                Assert(blackReads == 1 && cfg.BlackFallback && double.IsNaN(cfg.MeasuredBlack),
+                    "Nessun nuovo tentativo dopo il riferimento HCFR");
+                timeout = false;
+                runSeries();
+                Assert(!cfg.BlackFallback && blackReads == 1 + cfg.DarkRepeat,
+                    "Nuovo ancoraggio automatico con tutte le repliche e riuso dello zero");
+                Near(cfg.EffectiveBlack, 0.02);
+            }
+            var other = new Setup { OverrideSdrBlack = true, PatternOnly = true };
+            Assert(Patterns.Series(other, 1).First().Ire == 0, "Solo pattern conserva lo zero");
+            other.PatternOnly = false;
+            other.RelativeSdr = false;
+            Assert(Patterns.Series(other, 1).First().Ire == 0, "SDR assoluto invariato");
+            other.RelativeSdr = true;
+            other.Hdr = true;
+            Assert(Patterns.Series(other, 1).First().Codes.Y == other.Code(0), "HDR invariato");
+        }
+
         static void BlackReferenceTests() {
             var cfg = new Setup { Hdr = false, RelativeSdr = true, Gamma = 0, Black = 0.01, Floor = 0.10, Ceiling = 200 };
             var meter = new ScriptedMeter { Next = (patch, i) => Science.D65 * (patch.Codes.Max == 0 ? 0.02 : 100.0) };
@@ -4215,6 +4270,7 @@ namespace D65Cal {
             AuditConsistencyTests();
             AuditGridTests();
             Q90RegressionTests();
+                BlackSeriesTests();
                 BlackReferenceTests();
                 FaseA1Tests();
                 FaseA2Tests();

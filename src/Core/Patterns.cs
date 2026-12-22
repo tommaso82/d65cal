@@ -144,6 +144,9 @@ namespace D65Cal {
             c.ValidateSdrReference();
             var list = new List<Patch>();
             double lev = c.ColorReferenceLevel;
+            // A manual or accepted fallback black is a reference, never a probe sample.
+            // Keep explicit black, clipping and pattern-only requests intact.
+            bool skipBlack = !c.Hdr && c.RelativeSdr && !c.PatternOnly && (c.OverrideSdrBlack || c.BlackFallback);
             switch (kind) {
                 case 0:
                     list.Add(new Patch(c, "RGB", c.Manual, c.Manual.Min == c.Manual.Max));
@@ -154,7 +157,7 @@ namespace D65Cal {
                             list.Add(Gray(c, n));
                         }
                     } else {
-                        for (int i = 0; i <= 100; i += 5) list.Add(Gray(c, i));
+                        for (int i = skipBlack ? 5 : 0; i <= 100; i += 5) list.Add(Gray(c, i));
                     }
                     break;
                 case 2:
@@ -214,7 +217,7 @@ namespace D65Cal {
                         for (int i = 0; i < 6; i++) list.Add(Colour75(c, i, 0.75, false));
                         for (int i = 0; i < 3; i++) list.Add(Colour(c, i, 1.0, lev, true));
                     } else {
-                        for (int ire = 0; ire <= 100; ire += 10) list.Add(Gray(c, ire));
+                        for (int ire = skipBlack ? 10 : 0; ire <= 100; ire += 10) list.Add(Gray(c, ire));
                         for (int i = 0; i < 6; i++) list.Add(Colour75(c, i, 0.75, false));
                         for (int i = 0; i < 6; i++) list.Add(Colour(c, i, 1.0, lev));
                     }
