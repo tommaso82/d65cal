@@ -8,38 +8,28 @@ No browser wrapper, no local web server, no external installer dependencies — 
 
 ## Baseline review · December 2026
 
-Read the [consolidation audit and Q90T test procedure](docs/AUDIT-2026-12-18.md), the [post-audit remediation report](docs/AUDIT-FIX-PLAN.md), the [ADIO v1 WB2 SDR experimental protocol and offline benchmark](docs/ADIO-V1-PROTOCOL.md), and the [updated operator manual](docs/manuale.html). The 0.6.1 PDF is historical. These reviews used simulations and software tests only.
+Read the [consolidation audit and Q90T test procedure](docs/AUDIT-2026-12-18.md), the [post-audit remediation report](docs/AUDIT-FIX-PLAN.md), the [historical ADIO v1 protocol and benchmark](docs/ADIO-V1-PROTOCOL.md), and the [updated operator manual](docs/manuale.html). The 0.6.1 PDF is historical. These reviews used simulations and software tests only.
 
 - The meter interval is inclusive at the floor and exclusive at the ceiling. HDR10 PQ stays absolute. MaxCLL is metadata. Invalid XYZ batches and roll-off data cannot drive calibration.
 - A percentage reduction requires matching evaluation sequences, conditions, references and validity. AutoCal uses a separate evaluation suite with strict acquisition and fixed references.
 - The HDR software deadline runs independently of the main UI. Neither the compositor nor the physical display has been timed. Supervise real tests.
 - Recovery attempts use a separate cancellation budget. Keep the journal and check the reported verification level before making further changes.
 
-### ADIO 2.2 · experimental WB2 profile
+### AutoCal · ADIO 2.2
 
-Select **ADIO 2.2 · WB2 sperimentale** in AutoCal for SDR Relative Y. The profile keeps panel light fixed and runs two fresh six-level RGB maps. Between them it allows 0–4 measured red/blue passes (default 2) with both green controls held fixed. The final RGB search allows one step per control. Try **Ripristina sempre (Dry-Run)** first and check the independent verification and restore results. See [the WB2 test procedure](docs/MAPPA-SDR.md#prova-di-adio-22-sul-wb2) and `adio-2.2.json`. Hardware validation is pending.
+In SDR choose **Solo WB2**, **Solo CMS** or **WB2 + CMS**. All three keep panel light fixed. Start with **Ripristina (Dry-Run)** and check the independent verification and certified restore before keeping changes. Hardware validation is pending.
 
-### ADIO v2.1 · joint SDR selection (experimental)
+WB2 requires SDR Relative Y. It runs two fresh six-level RGB maps with up to 0–4 red/blue passes between them (default 2). RB keeps both green controls fixed and reuses the fitted slopes from the initial search. The final RGB search allows one step per control. See [the WB2 test procedure](docs/MAPPA-SDR.md#prova-di-adio-22-sul-wb2) and `adio-2.2.json`.
 
-Open **AutoCal** to review the plan. **Meter** selects the simulator or the real instrument. Hardware runs require a paired, unlocked TV and explicit confirmation of the live input, picture mode and planned writes. Dry-run is the default and temporarily changes settings before restoring the backup. Only the Samsung adapter currently supports real hardware.
-
-AutoCal keeps panel light fixed for WB2, including combined workflows. Use **Solo luminosità** separately for a manual target or range. Only the standalone mapping profile offers an optional ±1 panel-light probe and always restores the backup. ADIO 2.1 and 2.2 report moderate verification changes as warnings. Both independent checks must pass before keeping settings. See the [operator guide](docs/MAPPA-SDR.md) for the individual and combined profiles, result policies and recovery checks. Hardware validation is pending.
+**Strumenti separati** offers a manual or range luminance target, two diagnostics with mandatory restore (WB2 map and gamma/shadow map), and WB20. Only the standalone WB2 map offers an optional ±1 panel-light probe. HDR10 automatically uses the classic path with optional tone and WB20 stages.
 
 ### ADIO 2.2 · SDR CMS
 
-Select **Solo CMS** or **WB2 + CMS** with **ADIO · congiunto**. In SDR Relative Y the latter runs the two WB2 2.2 maps and optional RB passes before the six-axis CMS. The CMS measures one RGB control at a time at ±3, widens weak probes to ±5 and narrows curved ones to ±2 or ±1. It reuses reliable slopes at a freshly measured centre across passes. Each pass checks all six colours and three grays. Independent verification includes 24 ColorChecker patches.
+Select **Solo CMS** or **WB2 + CMS**. In SDR Relative Y the latter runs the two WB2 2.2 maps and optional RB passes before the six-axis CMS. The CMS measures one RGB control at a time at ±3, widens weak probes to ±5 and narrows curved ones to ±2 or ±1. It reuses reliable slopes at a freshly measured centre across passes. Each pass checks all six colours and three grays. Independent verification includes 24 ColorChecker patches.
 
-**Impostazioni avanzate → CMS 2.2 · soglie e veto** sets thresholds and chooses off, warning or blocking for each quality check. Only the colour RMS gain blocks by default. Technical checks remain mandatory. A rejected CMS can leave independently verified WB settings in place. Start with **Ripristina sempre (Dry-Run)**. See [the operator guide](docs/MAPPA-SDR.md#cms-22-in-sdr) and `adio-cms.json` for measurements, policy and recovery. Hardware validation is pending.
+**Impostazioni avanzate → CMS 2.2 · soglie e veto** sets thresholds and chooses off, warning or blocking for each quality check. Only the colour RMS gain blocks by default. Technical checks remain mandatory. A rejected CMS can leave independently verified WB settings in place. Start with **Ripristina (Dry-Run)**. See [the operator guide](docs/MAPPA-SDR.md#cms-22-in-sdr) and `adio-cms.json` for measurements, policy and recovery. Hardware validation is pending.
 
-**Ricerca ADIO** in advanced settings sets ceilings for joint candidates per map, WB2 and CMS passes, reduced-step retries and search time. Rapida, Bilanciata (default) and Approfondita allow up to 3, 8 and 20 candidates respectively. Both stages adapt their local XYZ slopes, retain measured improvements and report why they stopped. Both stages can search around the best measured setting and verify the result independently. WB2 v1.2 is a manual choice. The SDR gamma and shadow map probes both controls temporarily, checks optical recovery and restores them even in combined runs. The shared session record in `adio-session.json` includes local sensitivities, measurement conditions and per-patch warnings. Independent measurements remain reserved for verification.
-
-### ADIO v1.2 · experimental SDR WB2
-
-Select **Rapida · WB2 v1.2** in SDR or choose ADIO v1.2 in advanced settings. The optimizer alternates Gain and Offset when either correction disturbs the other anchor. It stops on target or noise floor, lack of progress, or the existing limits of 24 candidate probes and 36 WB2 patch reads. Each refinement block can use up to four probes. The remaining stage budget still takes precedence.
-
-After a locally promising move, ADIO measures peak white against the frozen W0 and checks the other gray anchor before retaining the six-register state. It ranks eligible states by equal-weight RMS chromatic error at the two WB2 anchors. A restored state requires fresh measurements of both anchors and W100. If no state can be confirmed, the engine rolls back. The independent verification series is reserved for the existing final gate. The original protocol and its benchmark above describe v1, not a hardware validation of v1.2.
-
-The HTML report and `adio-telemetry.json` track cycles, W100 rejections, model reuse, recovery and reading costs. Additional checks can increase patch count even when the candidate count falls. A checkpoint is local to this WB2 run and does not replace the original TV backup.
+Advanced settings expose RB iterations, candidate limits, CMS passes and refinements, search time and the final black measurement where applicable. Independent verification patches stay outside model fitting. The session record in `adio-session.json` includes local sensitivities, measurement conditions and per-patch warnings.
 
 ## Key Features
 
@@ -76,7 +66,7 @@ The HTML report and `adio-telemetry.json` track cycles, W100 rejections, model r
   - Explicit TV identity provenance (`TLS :1516` vs informational `HTTP :8001` marked `unverified`); safety gates rely exclusively on TLS-authenticated certificate/fields, context, and signal mode (compatible with Q90T firmwares without `getDeviceInformation` on port `1516`).
   - Read/write picture-only whitelists, Q90T picture-processing audit, and live context verification.
   - **Samsung backup and restore** uses Schema V3 length-prefixed canonical SHA-256 digests (with strictly read-only V1/V2 compatibility and explicit rejection of unknown schema versions), validates base controls, 20 WB20 triplets and six CMS triplets, separates operational journal state from inventory-verified completeness, and uses sequential operation-sized restore/verify budgets with explicit cancellation reporting (`Interrupted` vs `NotAttempted`). *Integrity note:* SHA-256 protects against accidental corruption/truncation, not cryptographic authentication/anti-tampering by a local user with write access. Grid inspection may temporarily change modes and cursors even when calibration writes are locked. Check the recovery result and keep the original file. Only a complete, verified backup authorizes AutoCal.
-  - **Staged Automatic Calibration (`StagedOptimizer.cs`):** Runs in reference stage order (`EOTF/Shadows → 2pt WB → 20pt WB → 6-axis CMS`) with reserved per-stage trial budgets, independent verification, and automatic rollback if error does not improve beyond probe noise.
+  - **Staged Automatic Calibration (`StagedOptimizer.cs`):** Runs the selected stages in order (white balance before CMS) with reserved per-stage trial budgets, independent verification, and automatic rollback if error does not improve beyond probe noise.
 
 ---
 
