@@ -2440,7 +2440,8 @@ namespace D65Cal {
                                 }
                             }
                             bool wbOnly = engine.Accepted && engine.LastCms != null && engine.LastCms.PreCmsRestored;
-                            finalStatus = wbOnly ? "WB mantenuto · CMS non applicato" : engine.Accepted ? "Completata · accettata" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato");
+                            bool noChange = !dryRun && !engine.Accepted && engine.NoChangesApplied;
+                            finalStatus = wbOnly ? "WB mantenuto · CMS non applicato" : engine.Accepted ? "Completata · accettata" : noChange ? "Completata · nessuna modifica necessaria" : (dryRun ? "Dry-run · ripristinato" : "Ripristinato");
                             Dispatcher.Invoke(() => {
                                 preSetup = postSetup = activeSessionSetup = cfg.Clone();
                                 if (opts.Nits != null) {

@@ -187,11 +187,85 @@ namespace D65Cal {
             }
         }
 
+        static void CheckZeroChangeStage5FastSkip() {
+            string saved = Report.Archive;
+            try {
+                Report.Archive = Path.Combine("verifiche", "zero-skip-" + Guid.NewGuid().ToString("N"));
+                foreach (string mode in new[] { "probedNoOp", "atTarget", "tamper" }) {
+                    var cfg = new Setup { Delay = 0, Hardware = true, White = 120, OverrideSdrBlack = true };
+                    var fake = new FaultableMockQ90T();
+                    var transport = new SamsungClient(fake.Handle, "tok", "CERT_ZEROSKIP_" + mode);
+                    transport.SetWriteUnlocked(true);
+                    int postReads = 0;
+                    int prompts = 0;
+                    using (var rep = new Report(cfg, "FastSkip " + mode)) {
+                        var ctrl = new SamsungTvControls(transport, cfg, CancellationToken.None);
+                        var plan = new AutoCalPlan { Profile = CalProfile.Balance, Result = CalResult.Keep };
+                        var opts = plan.Build(cfg);
+                        opts.ConfirmBaseline = msg => { prompts++; return false; };
+                        var meter = new ScriptedMeter { Next = (p, seq) => {
+                            if (mode == "atTarget") return p.Target;
+                            // Slight unresponsive fixed offset: WB2 probes +-2/+-3 and returns to tx.Original with 0 net changes
+                            return p.Target + new V(-0.04 * p.Target.Y, 0, 0);
+                        }};
+                        var eng = new Engine {
+                            C = cfg, Meter = meter, Log = rep.Log,
+                            CheckLutIntegrity = stage => {
+                                if (mode == "tamper" && stage == "Verifica Post-Calibrazione") {
+                                    // Simulate external remote tamper right before Stage 5 VerifyCurrent()
+                                    fake.Store["R-Gain"] = 19;
+                                }
+                                return "";
+                            }
+                        };
+                        eng.Record = (ph, r) => {
+                            if (ph == "Candidata" || ph == "Finale" || ph == "Ripristino") postReads++;
+                            rep.Record(ph, r);
+                        };
+                        Action run = () => eng.Auto(ctrl, rep.FileName("backup.json"), opts);
+                        if (mode == "tamper") {
+                            Throws<IOException>(run);
+                            Assert(Convert.ToInt32(fake.Store["R-Gain"]) == 10 &&
+                                ctrl.LastRestoreVerification != null && ctrl.LastRestoreVerification.FullCertified,
+                                "FastSkip · divergenza esterna rilevata e ripristinata integralmente");
+                            continue;
+                        }
+                        run();
+                        Assert(eng.NoChangesApplied && !eng.Accepted && postReads == 0,
+                            "FastSkip · nessuna serie post-cal o ripristino ridondante " + mode);
+                        Assert(Math.Abs(eng.After - eng.Before) < 1e-12 && eng.PostAnchor != null &&
+                            eng.LastDomainVerification != null && eng.LastDomainVerification.RejectionReasons.Count == 0,
+                            "FastSkip · telemetria coerente senza falsi rigetti " + mode);
+                        Assert(ctrl.LastRestoreVerification == null && Convert.ToInt32(fake.Store["R-Gain"]) == 10,
+                            "FastSkip · nessun restore da 102 controlli in assenza di modifiche " + mode);
+                        Assert(eng.ReviewDecision != null && eng.ReviewDecision.Contains("Nessuna modifica necessaria"),
+                            "FastSkip · stato finale esplicito " + mode);
+                        rep.DomainVerification = eng.LastDomainVerification;
+                        rep.CandidateGate = eng.CandidateGate;
+                        rep.ReviewDecision = eng.ReviewDecision;
+                        rep.Complete("Completata · nessuna modifica necessaria");
+                    }
+                    // Verify session continuity marker was cleanly closed (next session starts with 0 prompts)
+                    using (var rep2 = new Report(cfg, "FastSkip Continuità " + mode)) {
+                        var ctrl2 = new SamsungTvControls(transport, cfg, CancellationToken.None);
+                        var opts2 = new AutoCalPlan { Profile = CalProfile.Balance, Result = CalResult.Keep }.Build(cfg);
+                        opts2.ConfirmBaseline = msg => { prompts++; return false; };
+                        ctrl2.PrepareForCalibration(opts2, rep2.FileName("tv-journal.json"), rep2.Log);
+                        ((ICalibrationContinuity)ctrl2).FinishSession();
+                        Assert(prompts == 0, "FastSkip · continuità sessione chiusa pulitamente " + mode);
+                    }
+                }
+            } finally {
+                Report.Archive = saved;
+            }
+        }
+
         static void JointWb2Tests() {
             FixedLightTests();
             CheckReusedSlopeBounds();
             CheckFixedWbPolicy();
             CheckMultiScaleQ90tLongHorizon();
+            CheckZeroChangeStage5FastSkip();
 
             var c = new Setup { Delay = 0 };
             var form = new AutoCalPlan { Profile = CalProfile.Balance };

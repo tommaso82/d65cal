@@ -127,6 +127,7 @@ namespace D65Cal {
         public double Before;
         public double After;
         public bool Accepted;
+        public bool NoChangesApplied { get; private set; }
         public PhotometricAnchor PreAnchor { get; private set; }
         public PhotometricAnchor PostAnchor { get; private set; }
         public PhotometricDecomposition LastPhotometricDecomposition { get; private set; }
@@ -1020,6 +1021,7 @@ namespace D65Cal {
             UnstableCandidateDrops = 0;
             consecutiveCandidateDrops = 0;
             Accepted = false;
+            NoChangesApplied = false;
             PreAnchor = null;
             PostAnchor = null;
             LastPhotometricDecomposition = null;
@@ -1254,6 +1256,57 @@ namespace D65Cal {
                 }
                 // ── STAGE 5: Independent Verification, Post-Anchor Decomposition & Rollback Gate ──
                 training = null;
+                bool noNetChanges = state != null && tx.Original != null &&
+                    state.SequenceEqual(tx.Original) &&
+                    tx.Epoch == 0 &&
+                    opts.Nits == null &&
+                    !opts.CurveOnly &&
+                    LastCms == null;
+                if (noNetChanges) {
+                    VerifySignalBetweenStages("Verifica Post-Calibrazione");
+                    AssertLutClean("Verifica Post-Calibrazione");
+                    currentStage++;
+                    if (opts.DryRun) {
+                        EmitProgress("Ripristino TV", "Ripristino e verifica integrale dei parametri originali…", currentStage, totalStages, Before);
+                        if (OnEnterTvIoStandby != null) OnEnterTvIoStandby();
+                        try { tx.Restore(tx.Original); }
+                        catch { restoreFailedInTry = true; throw; }
+                    } else {
+                        EmitProgress("Verifica Post-Calibrazione", "Verifica diretta stato originale invariato sul TV…", currentStage, totalStages, Before);
+                        tx.VerifyCurrent();
+                        AssertLutClean("Fine ADIO");
+                    }
+                    PostAnchor = PreAnchor == null ? null : new PhotometricAnchor {
+                        White = PreAnchor.White,
+                        Black = PreAnchor.Black,
+                        BlackMeasured = false,
+                        BlackBelowFloor = PreAnchor.BlackBelowFloor,
+                        BlackFallback = PreAnchor.BlackFallback
+                    };
+                    bool useDomainGate = opts.EnforceDomainGate || opts.DomainGate != null || opts.JointSession;
+                    var gateCriteria = opts.DomainGate ?? (opts.AdioGuards != null ? opts.AdioGuards.ToDomainGateCriteria() : DomainGateCriteria.AdioSdrV1PreRegistered());
+                    if (opts.FixedWbPolicy) gateCriteria = PhotometricReview.FixedWbCriteria(false);
+                    LastDomainVerification = Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, preIndep, gateCriteria);
+                    LastDomainVerification.RejectionReasons.Clear();
+                    LastDomainVerification.Warnings.Add("Nessuna modifica applicata · i controlli ottimali coincidono già con lo stato iniziale verificato.");
+                    if (useDomainGate) CandidateGate = LastDomainVerification;
+                    LastPhotometricDecomposition = LastDomainVerification.Photometry;
+                    After = Before;
+                    Accepted = false;
+                    NoChangesApplied = true;
+                    if (!opts.DryRun) {
+                        ReviewDecision = "Nessuna modifica necessaria · stato originale verificato";
+                    }
+                    if (Log != null) {
+                        Log(string.Format(CultureInfo.InvariantCulture,
+                            "RMS indipendente {0:F4} → {1:F4} · {2} prove ({3} letture patch) · {4}",
+                            Before, After, Trials, PatchReads,
+                            opts.DryRun
+                                ? "dry-run ripristinato (nessun parametro variato, skip serie post-cal)"
+                                : "nessuna modifica necessaria · stato TV originale verificato in lettura diretta (skip serie Candidata/Ripristino)"));
+                    }
+                    EmitProgress("Completata", opts.DryRun ? "Stato originale ripristinato" : "Nessuna modifica necessaria", totalStages, totalStages, Before);
+                } else {
                 VerifySignalBetweenStages("Verifica Post-Calibrazione");
                 currentStage++;
                 EmitProgress("Verifica Post-Calibrazione", "Misura serie indipendente finale e bianco post-cal", currentStage, totalStages, 0);
@@ -1421,6 +1474,7 @@ namespace D65Cal {
                         "WB mantenuto · CMS non applicato" : keep ? "Calibrazione accettata" : "Stato originale ripristinato";
                     EmitProgress("Completata", outcome, totalStages, totalStages, keep ? finalScore : Before);
                     break;
+                }
                 }
             } catch (Exception failure) {
                 if (Log != null) {
