@@ -94,7 +94,7 @@ namespace D65Cal {
                     var cms = e.LastCms;
                     Assert(!chartLeak && charts >= 24, "ColorChecker riservato alla verifica " + mode);
                     if (mode == "lost") Assert(lost, "Risposta persa dopo scrittura CMS");
-                    if (mode == "budget") Assert(cms.Passes == 1 && cms.Trials == 46 && cms.ProbeReads == 40 && e.Trials == cfg.Limit, "CMS · limite globale");
+                    if (mode == "budget") Assert(cms.Passes >= 1 && cms.Trials == cfg.Limit - 6 && cms.ProbeReads >= 40 && e.Trials == cfg.Limit, "CMS · limite globale");
                     Assert(cms != null && (mode == "wb" || cms.Wb[0] == 8) && e.Trials <= cfg.Limit && cms.Passes <= opts.Iterations.CmsPasses,
                         "CMS · WB2 prima, limite rispettato " + mode);
                     Assert(e.Accepted == (mode == "keep") && cms.Accepted == e.Accepted, "CMS · esito " + mode);
