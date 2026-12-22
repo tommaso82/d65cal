@@ -20,20 +20,18 @@ namespace D65Cal {
         internal bool FixedWbPolicy { get { return RunWb2 && UseJointWb2 && Nits == null && !MapPanelLight &&
             DomainGate == null && AdioGuards == null && !EnforceDomainGate; } }
         internal bool CurveOnly { get { return ProbeCurve && !RunWb2 && !RunCms && !RunWb20; } }
-        internal int MinimumCmsTrials { get { return (UseJointWb2 ? JointCms.MinimumTrials : JointCms.SweepBudget) + (ProbeCurve ? 5 : 0); } }
+        internal int MinimumCmsTrials { get { return UseJointWb2 ? JointCms.MinimumTrials : JointCms.SweepBudget; } }
         public bool DryRun;
-        public bool UseAdioWb2;
         public bool MapResponse, MapExtended, MapPanelLight, UseJointWb2;
-        // Null preserves the existing joint engine. Zero requests both maps without RB.
+        // Only WB2 uses RB. Zero requests both maps without RB.
         public int? RbIterations;
-        internal void ValidateExperimental(Setup cfg) {
-            if (!RbIterations.HasValue) return;
-            if (RbIterations < 0 || RbIterations > 4 || !UseJointWb2 || !MapExtended || !cfg.RelativeSdr ||
+        internal void ValidateWb22(Setup cfg) {
+            if (!UseJointWb2 && !RbIterations.HasValue) return;
+            if (!RbIterations.HasValue || RbIterations < 0 || RbIterations > 4 || !UseJointWb2 || !MapExtended || !cfg.RelativeSdr ||
                 cfg.Hdr || Nits != null || MapPanelLight || RunEotf || RunWb20 || (RunCms && Cms22 == null) || LightOnly || JointCmsOnly || ProbeCurve)
                 throw new InvalidOperationException("ADIO 2.2 richiede WB2 SDR Relative Y, luce fissa, mappa estesa e 0–4 iterazioni RB.");
             if (cfg.Limit < 30) throw new InvalidOperationException("ADIO 2.2 richiede almeno 30 prove per due mappe WB2.");
         }
-        internal DisplayResponse PreviousMap;
         public NitGoal Nits;
         public AdioIterations Iterations;
         public bool AskBeforeKeep;
@@ -52,7 +50,6 @@ namespace D65Cal {
             RunWb20 = false;
             RunCms = true;
             DryRun = false;
-            UseAdioWb2 = false;
             Wb2HighIreSdr = 80.0;
             Wb2LowIreSdr = 30.0;
             MeasurePostBlack = false;
@@ -137,9 +134,7 @@ namespace D65Cal {
         public Func<string, bool> ReviewWarning;
         public string ReviewDecision { get; private set; }
         public DomainVerificationResult CandidateGate { get; private set; }
-        public readonly List<Wb2Sample> Wb2Samples = new List<Wb2Sample>();
         public DisplayResponse LastResponse { get; private set; }
-        public AdioTelemetry LastAdioTelemetry { get; private set; }
 
         double floor;
         int consecutiveCandidateDrops;
@@ -867,70 +862,6 @@ namespace D65Cal {
             };
         }
 
-        sealed class EngineAdioEvaluator : IAdioWb2Evaluator {
-            readonly Engine eng;
-            readonly Transaction tx;
-            readonly int[] state;
-            readonly int stageIdx;
-            readonly int stageCount;
-
-            public EngineAdioEvaluator(Engine eng, Transaction tx, int[] state, int stageIdx, int stageCount) {
-                this.eng = eng;
-                this.tx = tx;
-                this.state = state;
-                this.stageIdx = stageIdx;
-                this.stageCount = stageCount;
-            }
-
-            public int ApplyState(AdioWb2State target) {
-                int writes = 0;
-                for (int i = 0; i < 6; i++) {
-                    if (state[i] != target[i]) {
-                        tx.Set(i, target[i]);
-                        state[i] = target[i];
-                        writes++;
-                    }
-                }
-                return writes;
-            }
-
-            void Remember(AdioWb2State curState, double level, Reading r) {
-                if (!r.IsAutoCalValid || !Reading.ValidXYZ(r.XYZ)) return;
-                eng.Wb2Samples.Add(new Wb2Sample { ReadingId = r.Id, Phase = r.Phase, Ire = level,
-                    X = r.XYZ.X, Y = r.XYZ.Y, Z = r.XYZ.Z, State = curState.ToArray() });
-            }
-
-            public AdioObservation MeasureGray(AdioWb2State curState, double ire, string phase, double baselineYPre, bool isCandidateProbe) {
-                var p = Patterns.Gray(eng.C, ire);
-                var seq = new List<Patch> { p };
-                List<Reading> reads;
-                if (isCandidateProbe) {
-                    eng.Trials++;
-                    double unusedDe;
-                    if (!eng.TryScoreCandidate(seq, phase, out unusedDe, out reads)) return null;
-                } else {
-                    eng.Score(seq, phase, out reads);
-                }
-                Remember(curState, ire, reads[0]);
-                return AdioObservation.FromReading(curState, ire, 0, reads[0], baselineYPre);
-            }
-
-            public double MeasureWhite100(AdioWb2State curState, string phase) {
-                var wPatch = Patterns.Gray(eng.C, 100);
-                var r = eng.SampleCore(wPatch, phase, true, false, true, false);
-                Remember(curState, 100, r);
-                return r.IsPhotometricValid ? r.XYZ.Y : double.NaN;
-            }
-
-            public void ReportProgress(string detail, double currentUvMilli, int physicalMoves, int patchReads) {
-                eng.EmitProgress("Fase · WB 2 Punti (ADIO v1.2)", detail, stageIdx, stageCount, currentUvMilli, "m-u'v'");
-            }
-
-            public void Log(string message) {
-                if (eng.Log != null) eng.Log(message);
-            }
-        }
-
         // Convenience overload for simulator tests
         public void Auto(VirtualTv tv, string file, bool dry) {
             var opts = new CalibrationOptions {
@@ -1000,9 +931,6 @@ namespace D65Cal {
 
         void AcquireResponse(DisplayResponse map, Transaction tx, ResponseAxis[] axes, int[] levels) {
             try {
-                var cross = new Dictionary<string,List<Reading>>();
-                bool linked = Learning != null && Learning.CrossChecks;
-                int[] channels = levels.Length > 3 ? new[] {0,1,2} : new[] {0};
                 string[] pair = new[] {2,5,0,3,1,4}.Where(i => axes[i].Radius > 0).Take(2).Select(i => axes[i].Id).ToArray();
                 map.Acquire(axes, levels, pair,
                     (name, level) => {
@@ -1011,24 +939,18 @@ namespace D65Cal {
                             if (Log != null) Log("Mappa · " + name);
                         }
                         var r = SampleCore(Patterns.Gray(C, level), "Mappa " + name, true, false, true, false);
-                        if (linked && level == levels.Last() && name != "Verifica combinata" && name != "Controllo deriva") {
-                            cross[name] = channels.Select(i => SampleCore(Patterns.Colour75(C,i,0.75),
-                                "Colore WB2 " + name,true,false,true,false)).ToList();
-                            if (cross[name].Any(row => !row.IsAutoCalValid)) throw new InvalidDataException("Sonda colore instabile.");
-                        }
                         return ResponsePoint.From(level, r);
                     }, (n, count, label) => {
                         CurrentPatchIndex = n;
                         TotalPatchCount = count;
                         EmitProgress("Mappa SDR", label, n, count, n, "patch");
                     }, Stop, Learning != null && levels.Length > 3 && axes.Count(a => a.Radius > 0) >= 4);
-                if (linked) AddColourLinks(map,cross,axes);
                 if (Learning != null) {
-                    var readings = Learning.Samples.Where(x => x.Phase.StartsWith("Mappa ") || x.Phase.StartsWith("Colore WB2 ")).ToList();
-                    if (readings.Count > 0) Note21(string.Format(CultureInfo.InvariantCulture,
+                    var readings = Learning.Samples.Where(x => x.Phase.StartsWith("Mappa ")).ToList();
+                    if (readings.Count > 0) SessionNote(string.Format(CultureInfo.InvariantCulture,
                         "Mappe WB2 · {0} patch in {1:F0} s di acquisizione. Stima prossima mappa simile {2:F1} min più comandi TV.",
                         readings.Count,readings.Sum(x => x.Seconds),readings.Average(x => x.Seconds) *
-                        (map.Scans.Count*levels.Length + cross.Count*channels.Length)/60));
+                        (map.Scans.Count*levels.Length)/60));
                 }
                 VerifySignalBetweenStages("Fine mappa");
                 tx.VerifyCurrent();
@@ -1098,39 +1020,36 @@ namespace D65Cal {
             PostAnchor = null;
             LastPhotometricDecomposition = null;
             LastDomainVerification = null;
-            LastAdioTelemetry = null;
             LastResponse = null;
             LastJoint = null;
             LastNitRun = null;
             LastCms = null;
             Learning = null;
             if (opts.JointSession) {
-                if (opts.RunEotf) opts.ProbeCurve = true;
                 if (opts.Iterations == null) {
-                    opts.Iterations = AdioIterations.Preset(1);
+                    opts.Iterations = new AdioIterations();
                     if (opts.Nits != null) {
                         opts.Iterations.Minutes = opts.Nits.Minutes;
-                        opts.Iterations.WbPasses = opts.Nits.Passes;
                     }
                 }
                 opts.Iterations = opts.Iterations.Snapshot();
                 if (opts.Nits != null) {
                     opts.Nits = opts.Nits.Copy();
                     opts.Nits.Minutes = opts.Iterations.Minutes;
-                    opts.Nits.Passes = opts.Iterations.WbPasses;
                 }
             }
+            if (opts.JointColor && opts.Cms22 == null) opts.Cms22 = new CmsPolicy();
             if (opts.Cms22 != null) {
                 if (!opts.JointColor || opts.Nits != null || opts.DomainGate != null || opts.AdioGuards != null || opts.EnforceDomainGate)
                     throw new InvalidOperationException("CMS 2.2 richiede la propria politica di verifica e luce fissa.");
                 opts.Cms22 = opts.Cms22.Snapshot();
             }
-            opts.ValidateExperimental(C);
+            opts.ValidateWb22(C);
             if ((opts.JointSession && (C.Hdr || opts.MapResponse)) ||
                 (opts.LightOnly && (opts.RunWb2 || opts.RunCms || opts.RunEotf || opts.RunWb20 || opts.Nits == null)) ||
-                (opts.JointCmsOnly && (opts.RunWb2 || !opts.RunCms || opts.UseJointWb2)) ||
-                (opts.ProbeCurve && (!opts.RunEotf || (opts.CurveOnly && !opts.DryRun))) ||
-                (opts.MapPanelLight && !opts.MapResponse && !opts.UseJointWb2))
+                (opts.JointCmsOnly && (opts.RunWb2 || !opts.RunCms || opts.UseJointWb2 || opts.RunWb20 || opts.RunEotf)) ||
+                (opts.ProbeCurve && (!opts.RunEotf || !opts.CurveOnly || !opts.DryRun)) ||
+                (opts.MapPanelLight && !opts.MapResponse) || (opts.Nits != null && !opts.LightOnly))
                 throw new InvalidOperationException("Combinazione di stadi ADIO non valida.");
             if (opts.JointColor && C.Limit < opts.MinimumCmsTrials)
                 throw new InvalidOperationException(JointCms.BudgetMessage(opts.MinimumCmsTrials));
@@ -1138,17 +1057,16 @@ namespace D65Cal {
                 throw new InvalidOperationException("Conferma finale non disponibile.");
             if (opts.Nits != null) {
                 opts.Nits.Validate(C);
-                if ((!opts.UseJointWb2 && !opts.LightOnly) || opts.MapPanelLight || !(tv is ITargetPanelLight) || opts.AdioGuards != null ||
+                if (!opts.LightOnly || opts.MapPanelLight || !(tv is ITargetPanelLight) || opts.AdioGuards != null ||
                     opts.DomainGate != null || C.Limit < 15)
-                    throw new InvalidOperationException("Il target in nit richiede ADIO v2.1 SDR, controllo luce dedicato, almeno 15 prove e guardie standard.");
+                    throw new InvalidOperationException("Il target in nit richiede ADIO 2.2 SDR, controllo luce dedicato, almeno 15 prove e guardie standard.");
             }
-            if (opts.UseJointWb2 && (opts.MapResponse || C.Hdr || !opts.RunWb2 || !opts.UseAdioWb2 ||
+            if (opts.UseJointWb2 && (opts.MapResponse || C.Hdr || !opts.RunWb2 ||
                 opts.Wb2HighIreSdr != 80 || opts.Wb2LowIreSdr != 30))
-                throw new InvalidOperationException("ADIO v2.1 richiede WB2 SDR 30/80.");
-            Wb2Samples.Clear();
+                throw new InvalidOperationException("ADIO 2.2 richiede WB2 SDR 30/80.");
             CandidateGate = null;
             ReviewDecision = null;
-            if (opts.MapResponse && (C.Hdr || !opts.DryRun || !opts.RunWb2 || opts.RunCms || opts.RunEotf || opts.RunWb20 || opts.UseAdioWb2))
+            if (opts.MapResponse && (C.Hdr || !opts.DryRun || !opts.RunWb2 || opts.RunCms || opts.RunEotf || opts.RunWb20))
                 throw new InvalidOperationException("Mappa disponibile solo come sessione SDR WB2 separata con ripristino.");
             ClearAnchorCache(); // Never reuse pre-DDC cached readings during AutoCal!
 
@@ -1186,7 +1104,7 @@ namespace D65Cal {
 
             if (opts.JointColor) {
                 int beforeCms = C.Limit - JointCms.SweepBudget;
-                capWb2 = opts.RbIterations.HasValue ? beforeCms : Math.Min(capWb2, beforeCms);
+                capWb2 = beforeCms;
                 capWb20 = Math.Min(capWb20, beforeCms);
             }
             bool restoreFailedInTry = false;
@@ -1201,7 +1119,7 @@ namespace D65Cal {
                     searchMinutes = opts.Iterations.Minutes;
                     nitClock = Stopwatch.StartNew();
                 }
-                ResponseAxis light = opts.Nits == null ? null : StartNitCycle(tv, tx, opts, state, capWb2);
+                if (opts.LightOnly) StartNitCycle(tv, tx, opts, state, C.Limit);
                 // ── STAGE 1: EOTF / Gamma & Shadow Detail (pure photometric objective + measured direction hint) ──
                 if (opts.ProbeCurve) {
                     ProbeTone(tv, tx, state, ++currentStage, totalStages, capWb2);
@@ -1220,12 +1138,9 @@ namespace D65Cal {
                     double hiIre = opts.Wb2HighIreSdr > 0.0 ? opts.Wb2HighIreSdr : 80.0;
                     double loIre = opts.Wb2LowIreSdr > 0.0 ? opts.Wb2LowIreSdr : 30.0;
 
-                    if (opts.Nits != null) {
-                        RunNitCycle(tv, tx, opts, state, expectedContext, light, lim, currentStage, totalStages);
-                    } else if (!C.Hdr && opts.UseAdioWb2) {
-                        if (opts.UseJointWb2)
-                            RunFixedJoint(tv, tx, opts, state, expectedContext, lim, currentStage, totalStages);
-                        else RunAdaptiveWb(tv, tx, opts, state, lim, currentStage, totalStages, PreAnchor.White, 0);
+                    if (opts.UseJointWb2) {
+                        if (opts.AdioGuards != null) lim = Trials + Math.Min(lim - Trials, opts.AdioGuards.MaxPhysicalMoves);
+                        RunWb22(tv, tx, opts, state, expectedContext, lim, currentStage, totalStages, new List<JointRun>());
                     } else {
                         var highPatch = new List<Patch> { C.Hdr ? Patterns.Gray(C, 100) : Patterns.Gray(C, hiIre) };
                         var lowPatch = new List<Patch> { C.Hdr ? Patterns.Gray(C, 10) : Patterns.Gray(C, loIre) };
@@ -1254,16 +1169,13 @@ namespace D65Cal {
                     }
                 }
 
-                if (C.ActiveGoal != null && C.ActiveGoal.Mode == WhiteMode.Range && (doWb20 || opts.RunCms))
-                    C.ActiveGoal.Target = C.ActiveGoal.Nearest(NitMeasure(tx, state, new[] {100}, "Bianco per gli stadi successivi").White);
-
                 // ── STAGE 3: 20-Point White Balance (Monotonic Sweep with Fresh Baseline, BEFORE CMS!) ──
                 if (doWb20 && Trials < C.Limit) {
                     VerifySignalBetweenStages("WB 20 Punti");
                     tx.PrepareStage(true, false);
                     state = tv.Snapshot();
                     currentStage++;
-                    int lim = opts.RunCms ? capWb20 : opts.Nits == null ? C.Limit : Math.Max(0, C.Limit - NitGoal.Travel);
+                    int lim = opts.RunCms ? capWb20 : C.Limit;
                     double tol = C.Hdr ? 0.55 : 0.25;
                     var activeNodes = new List<Tuple<int, Patch, Reading>>();
                     // Dynamic HDR WB20 ceiling: bounded by probe Ceiling AND TV linear PQ knee (not hardcoded to 195 nit!)
@@ -1305,16 +1217,9 @@ namespace D65Cal {
                     }
                 }
 
-                int cmsLimit = opts.Nits == null ? C.Limit : Math.Max(0, C.Limit - NitGoal.Travel);
+                int cmsLimit = C.Limit;
                 // ── STAGE 4: 6-Axis CMS (75% Stimulus / 75% Saturation, Single-Patch Per Axis!) ──
                 if (opts.JointColor) {
-                    // Finish any white/light changes before learning the CMS response.
-                    if (light != null) {
-                        var white = NitMeasure(tx, state, new[] {100}, "Bianco prima del CMS").White;
-                        TuneLight(tx, light, state, white, C.Limit - JointCms.SweepBudget);
-                        if (C.ActiveGoal.Mode == WhiteMode.Range)
-                            C.ActiveGoal.Target = C.ActiveGoal.Nearest(NitMeasure(tx, state, new[] {100}, "Riferimento CMS").White);
-                    }
                     RunJointCms(tv, tx, state, ++currentStage, totalStages, opts.Iterations, opts.Cms22);
                 } else if (opts.RunCms && Trials < cmsLimit) {
                     VerifySignalBetweenStages("CMS 6 Assi");
@@ -1337,10 +1242,6 @@ namespace D65Cal {
                 }
 
                 if (opts.Nits != null) {
-                    if (!opts.JointColor && (doWb20 || opts.RunCms)) {
-                        double white = NitMeasure(tx, state, new[] {100}, "Bianco dopo gli stadi").White;
-                        TuneLight(tx, light, state, white, C.Limit);
-                    }
                     FreezeRange(state, tx, ref independent, ref preIndep);
                 }
                 if (opts.JointSession) {
@@ -1363,14 +1264,13 @@ namespace D65Cal {
                     Stop.ThrowIfCancellationRequested();
 
                     PostAnchor = MeasurePostAnchor(PreAnchor, opts.MeasurePostBlack);
-                    bool useDomainGate = opts.EnforceDomainGate || opts.DomainGate != null || opts.JointSession || (!C.Hdr && opts.UseAdioWb2);
+                    bool useDomainGate = opts.EnforceDomainGate || opts.DomainGate != null || opts.JointSession;
                     var gateCriteria = opts.DomainGate ?? (opts.AdioGuards != null ? opts.AdioGuards.ToDomainGateCriteria() : DomainGateCriteria.AdioSdrV1PreRegistered());
                     if (opts.FixedWbPolicy) gateCriteria = PhotometricReview.FixedWbCriteria();
                     if ((opts.JointCmsOnly || opts.LightOnly) && opts.DomainGate == null && opts.AdioGuards == null)
                         gateCriteria.RequireGrayImprovement = false;
                     LastDomainVerification = cms22 ? Metrics.MeasureDomains(C,PreAnchor,PostAnchor,preIndep,candIndep) :
                         Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, candIndep, gateCriteria);
-                    if (opts.JointColor && opts.Cms22 == null) CheckCmsGroups(LastDomainVerification, preIndep, candIndep, gateCriteria, "Candidata");
                     if (useDomainGate) CandidateGate = LastDomainVerification;
                     LastPhotometricDecomposition = LastDomainVerification.Photometry;
 
@@ -1384,12 +1284,12 @@ namespace D65Cal {
                             PostAnchor.BlackMeasured ? "misurato" : "ereditato da B0"));
                     }
 
-                    bool review = !opts.DryRun && !C.Hdr && C.RelativeSdr && (opts.JointSession || (opts.UseAdioWb2 && opts.RunWb2)) &&
+                    bool review = !opts.DryRun && !C.Hdr && C.RelativeSdr && opts.JointSession &&
                         ReviewWarning != null && opts.DomainGate == null && opts.AdioGuards == null;
                     bool candidateWarning = opts.Nits == null ? PhotometricReview.Eligible(CandidateGate, independent.Count)
                         : CheckNitGate(CandidateGate, candIndep, independent.Count, "Candidata");
                     candidateWarning = cms22 ? CheckCms22(CandidateGate,preIndep,candIndep,"Candidata") :
-                        Quality21(opts,CandidateGate,preIndep,candIndep,"Candidata",candidateWarning);
+                        CheckSessionQuality(opts,CandidateGate,preIndep,candIndep,"Candidata",candidateWarning);
                     if (recoverWb && !CandidateGate.Passed) {
                         RestorePreCms(tx,state,"Veto CMS sulla candidata");
                         continue;
@@ -1432,13 +1332,12 @@ namespace D65Cal {
                             }
                             var finalGate = cms22 ? Metrics.MeasureDomains(C,PreAnchor,PostAnchor,preIndep,finalIndep) :
                                 Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, finalIndep, gateCriteria);
-                            if (opts.JointColor && opts.Cms22 == null) CheckCmsGroups(finalGate, preIndep, finalIndep, gateCriteria, "Conferma");
                             LastDomainVerification = finalGate;
                             LastPhotometricDecomposition = finalGate.Photometry;
                             bool finalWarning = opts.Nits == null ? PhotometricReview.Eligible(finalGate, independent.Count)
                                 : CheckNitGate(finalGate, finalIndep, independent.Count, "Conferma");
                             finalWarning = cms22 ? CheckCms22(finalGate,preIndep,finalIndep,"Conferma") :
-                                Quality21(opts,finalGate,preIndep,finalIndep,"Conferma",finalWarning);
+                                CheckSessionQuality(opts,finalGate,preIndep,finalIndep,"Conferma",finalWarning);
                             if (recoverWb && !finalGate.Passed) {
                                 RestorePreCms(tx,state,"Veto CMS alla conferma");
                                 continue;

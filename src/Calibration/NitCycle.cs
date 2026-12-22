@@ -12,7 +12,7 @@ namespace D65Cal {
         ResponseAxis BindTargetLight();
     }
 
-    public enum WhiteMode { Manual, Measured, Range }
+    public enum WhiteMode { Manual, Range = 2 }
 
     public sealed class NitGoal {
         public WhiteMode Mode;
@@ -26,7 +26,6 @@ namespace D65Cal {
             if (!(white > 5 && white > c.Floor && white < c.Ceiling))
                 throw new InvalidOperationException("Bianco iniziale fuori intervallo.");
             var g = Copy();
-            if (Mode == WhiteMode.Measured) g.Target = white;
             if (Mode == WhiteMode.Range) g.Target = g.Nearest(white);
             if (!(g.Warning < g.Target)) throw new InvalidOperationException("Avviso incompatibile con il bianco misurato.");
             return g;
@@ -42,27 +41,26 @@ namespace D65Cal {
         public string Description() {
             if (Mode == WhiteMode.Range)
                 return string.Format(CultureInfo.InvariantCulture, "{0:F2}–{1:F2} nit", Low, High);
-            return string.Format(CultureInfo.InvariantCulture, "{0:F2} ± {1:F2} nit{2}", Target, Tolerance,
-                Mode == WhiteMode.Measured ? " (bianco iniziale)" : "");
+            return string.Format(CultureInfo.InvariantCulture, "{0:F2} ± {1:F2} nit", Target, Tolerance);
         }
 
         public const int Travel = 6;
         public double Target = 120, Tolerance = 2, Warning = 5;
         public double MeanDe = 1, WarnMeanDe = 2, MaxDe = 2, WarnMaxDe = 3;
         public double Eotf = 2, WarnEotf = 5;
-        public int Passes = 3, Minutes = 90;
+        public int Minutes = 90;
 
         static bool Band(double good, double warn) {
             return good > 0 && good <= warn && !double.IsInfinity(warn);
         }
         public void Validate(Setup c) {
-            bool valid = Mode == WhiteMode.Measured ||
+            bool valid =
                 (Mode == WhiteMode.Manual && Target > Math.Max(5, c.Floor) && Target < c.Ceiling && Warning < Target) ||
                 (Mode == WhiteMode.Range && Low > Math.Max(5, c.Floor) && Low < High && High < c.Ceiling && Warning < Low);
             if (c.Hdr || !c.RelativeSdr || !valid ||
                 !Band(Mode == WhiteMode.Range ? Warning : Tolerance, Warning) || !Band(MeanDe, WarnMeanDe) ||
                 !Band(MaxDe, WarnMaxDe) || !Band(Eotf, WarnEotf) || MaxDe < MeanDe || WarnMaxDe < WarnMeanDe ||
-                Passes < 1 || Passes > 5 || Minutes < 1 || Minutes > 180)
+                Minutes < 1 || Minutes > 180)
                 throw new InvalidOperationException("Target SDR non valido. Usa Relative Y, un bianco entro le soglie della sonda e limiti positivi e ordinati.");
         }
     }
@@ -71,14 +69,8 @@ namespace D65Cal {
         public string Phase;
         public int Light;
         public int[] State;
-        public double White, RmsDe, MeanDe, MaxDe, MaxUv, Shape;
+        public double White;
         public List<ResponsePoint> Points = new List<ResponsePoint>();
-        internal int Rank(NitGoal goal) {
-            double error = goal.Distance(White);
-            if (goal.Contains(White) && MeanDe <= goal.MeanDe && MaxDe <= goal.MaxDe && Shape <= goal.Eotf) return 0;
-            if (error <= goal.Warning && MeanDe <= goal.WarnMeanDe && MaxDe <= goal.WarnMaxDe && Shape <= goal.WarnEotf) return 1;
-            return 2;
-        }
     }
 
     public sealed class NitRun {
@@ -86,10 +78,9 @@ namespace D65Cal {
         public int InitialLight, CurrentLight, Moves;
         public double InitialWhite;
         public List<NitCheck> Checks = new List<NitCheck>();
-        public List<JointRun> Maps = new List<JointRun>();
         public List<string> Decisions = new List<string>();
         public List<string> Verification = new List<string>();
-        public string Best, StopReason;
+        public string StopReason;
         public bool Accepted, DryRun, Restored;
     }
 
@@ -112,48 +103,21 @@ namespace D65Cal {
             if (Explain != null) Explain(text);
         }
 
-        // All measurements for optimization use the training grid. Holdout patches never
-        // enter a checkpoint, a new Jacobian, or the choice of a panel-light setting.
-        NitCheck NitMeasure(Transaction tx, int[] state, int[] levels, string phase) {
+        // The light search only measures W100. Gray and colour checks stay independent.
+        NitCheck NitMeasure(Transaction tx, int[] state, string phase) {
             Stop.ThrowIfCancellationRequested();
             CheckNitTime();
             tx.VerifyCurrent();
             VerifySignalBetweenStages(phase);
             var result = new NitCheck { Phase = phase, Light = LastNitRun.CurrentLight, State = state.Take(8).ToArray() };
-            double sum = 0;
-            TotalPatchCount = levels.Length;
-            foreach (int l in levels) {
-                CurrentPatchIndex = result.Points.Count + 1;
-                var r = SampleCore(Patterns.Gray(C, l), phase, true, false, true, false);
-                var point = ResponsePoint.From(l, r);
-                if (!Reading.ValidXYZ(r.XYZ) || double.IsNaN(r.Delta) || double.IsInfinity(r.Delta))
-                    throw new InvalidDataException("Misura non valida durante il ciclo in nit.");
-                result.Points.Add(point);
-                if (l == 100) result.White = point.Y;
-                sum += r.Delta * r.Delta;
-                result.MeanDe += r.Delta / levels.Length;
-                result.MaxDe = Math.Max(result.MaxDe, r.Delta);
-                result.MaxUv = Math.Max(result.MaxUv, 1000 * (r.UV - r.TargetUV).Norm);
-            }
+            TotalPatchCount = CurrentPatchIndex = 1;
+            var r = SampleCore(Patterns.Gray(C, 100), phase, true, false, true, false);
+            var point = ResponsePoint.From(100, r);
+            if (!Reading.ValidXYZ(r.XYZ) || double.IsNaN(r.Delta) || double.IsInfinity(r.Delta))
+                throw new InvalidDataException("Misura non valida durante il ciclo in nit.");
+            result.Points.Add(point);
+            result.White = point.Y;
             if (!(result.White > 5 && result.White < C.Ceiling)) throw new InvalidDataException("Bianco fuori intervallo.");
-            // Compare each in-band configuration at its own white during training.
-            if (LastNitRun.Goal.Mode == WhiteMode.Range && levels.Length > 1) {
-                var value = C.Clone();
-                value.ActiveGoal = null;
-                value.MeasuredWhite = LastNitRun.Goal.Nearest(result.White);
-                var errors = result.Points.Select(x => value.Delta(x.Vector(), Patterns.Gray(value, x.Level).Target)).ToArray();
-                sum = errors.Sum(x => x * x);
-                result.MeanDe = errors.Average();
-                result.MaxDe = errors.Max();
-            }
-            result.RmsDe = Math.Sqrt(sum / levels.Length);
-            if (levels.Length > 1) {
-                var physical = C.Clone();
-                physical.ActiveGoal = null;
-                physical.MeasuredWhite = result.White;
-                result.Shape = result.Points.Where(x => x.Level != 100).Average(x =>
-                    100 * Math.Abs(x.Y / Patterns.Gray(physical, x.Level).Target.Y - 1));
-            }
             tx.VerifyCurrent();
             LastNitRun.Checks.Add(result);
             if (Log != null) Log(string.Format(CultureInfo.InvariantCulture, "{0} · luce {1} · W100 {2:F2} nit", phase, result.Light, result.White));
@@ -191,11 +155,11 @@ namespace D65Cal {
                 NitNote(string.Format(CultureInfo.InvariantCulture, "Bianco {0:F2} nit fuori obiettivo. Luce {1} → {2}, poi rimisuro il bianco.", white, old, next));
                 LightStep(tx, axis, next);
                 Trials++;
-                double measured = NitMeasure(tx, state, new[] {100}, "Regolazione luce").White;
+                double measured = NitMeasure(tx, state, "Regolazione luce").White;
                 if (goal.Distance(measured) >= goal.Distance(white)) {
                     NitNote("La nuova tacca non avvicina il bianco all’obiettivo. Torno al valore precedente.");
                     LightStep(tx, axis, old);
-                    NitMeasure(tx, state, new[] {100}, "Ritorno luce");
+                    NitMeasure(tx, state, "Ritorno luce");
                     break;
                 }
                 white = measured;
@@ -203,20 +167,7 @@ namespace D65Cal {
             }
         }
 
-        static bool BetterNit(NitCheck a, NitCheck b, NitGoal g) {
-            if (b == null || a.Rank(g) != b.Rank(g)) return b == null || a.Rank(g) < b.Rank(g);
-            return a.RmsDe + 0.05 < b.RmsDe;
-        }
-
-        static bool Shifted(NitCheck a, NitCheck b) {
-            return a.Points.Any(p => {
-                var q = b.Points.Single(x => x.Level == p.Level);
-                return 1000 * (Science.UV(p.Vector()) - Science.UV(q.Vector())).Norm > 0.75 ||
-                    Math.Abs((q.Y / b.White) / (p.Y / a.White) - 1) > 0.015;
-            });
-        }
-
-        ResponseAxis StartNitCycle(IControls tv, Transaction tx, CalibrationOptions opts, int[] state, int limit) {
+        void StartNitCycle(IControls tv, Transaction tx, CalibrationOptions opts, int[] state, int limit) {
             if (!tv.IsRealHardware && !(tv is ISimulatedPanelLight))
                 throw new InvalidOperationException("Simulatore senza ripristino luce.");
             var axis = ((ITargetPanelLight)tv).BindTargetLight();
@@ -225,52 +176,6 @@ namespace D65Cal {
             NitNote("Obiettivo della sessione · " + opts.Nits.Description());
             EmitProgress("Target SDR", "Regolazione iniziale del bianco", 0, 1, PreAnchor.White, "nit");
             TuneLight(tx, axis, state, PreAnchor.White, limit);
-            return axis;
-        }
-
-        void RunNitCycle(IControls tv, Transaction tx, CalibrationOptions opts, int[] state, string context,
-            ResponseAxis axis, int limit, int stage, int stages) {
-            var run = LastNitRun;
-            var goal = run.Goal;
-            int[] grid = ResponseLevels(opts);
-            NitCheck best = NitMeasure(tx, state, grid, "Base ciclo");
-            for (int pass = 1; pass <= goal.Passes; pass++) {
-                if (limit - Trials < (pass > 1 && LastJoint.Unreliable && !LastJoint.Selected ? RetryCost() : 15)) { NitNote(run.StopReason = AdaptiveSearch.Budget); break; }
-                EmitProgress("Target SDR", "Passaggio " + pass + " di " + goal.Passes, stage, stages, best.White, "nit");
-                bool selected = RunJoint(tv, tx, opts, state, context, limit, stage, stages, run.Maps);
-                if (!selected && RetryModel(opts, run.Maps, limit)) continue;
-                if (!selected) { NitNote(run.StopReason = LastJoint.Reason); break; }
-                var wb = NitMeasure(tx, state, grid, "WB2 " + pass);
-                TuneLight(tx, axis, state, wb.White, limit);
-                var check = wb.Light == run.CurrentLight ? wb : NitMeasure(tx, state, grid, "Dopo luce " + pass);
-                bool shifted = Shifted(wb, check);
-                if (shifted) NitNote("Risposta cambiata dopo la regolazione della luce. Mappa precedente invalidata.");
-                else if (wb.Light != check.Light) NitNote("Forma della curva e cromaticità stabili dopo la regolazione della luce.");
-                bool better = BetterNit(check, best, goal);
-                if (better) best = check;
-                if (!shifted && (!better || (check.MaxUv <= 1.2 && check.Rank(goal) == 0))) {
-                    NitNote(run.StopReason = better ? "Bianco e scala stabili" : AdaptiveSearch.Stalled);
-                    break;
-                }
-                if (pass < goal.Passes && shifted && opts.RunEotf && !opts.ProbeCurve && limit - Trials >= 19) {
-                    RunEotfStage(tv, tx, state, stage, stages, Math.Min(Trials + 8, limit - 15));
-                    var revised = NitMeasure(tx, state, grid, "EOTF " + pass);
-                    if (BetterNit(revised, best, goal)) best = revised;
-                }
-            }
-            if (run.StopReason == null) NitNote(run.StopReason = AdaptiveSearch.Passes);
-            run.Best = best.Phase;
-            if (best.Light != run.CurrentLight || !state.Take(8).SequenceEqual(best.State)) {
-                NitNote("Recupero della migliore configurazione misurata · " + best.Phase);
-                while (run.CurrentLight != best.Light) LightStep(tx, axis, run.CurrentLight + Math.Sign(best.Light - run.CurrentLight));
-                for (int i = 0; i < best.State.Length; i++) {
-                    if (state[i] == best.State[i]) continue;
-                    Stop.ThrowIfCancellationRequested();
-                    tx.Set(i, best.State[i]);
-                    state[i] = best.State[i];
-                }
-                NitMeasure(tx, state, grid, "Riconferma recupero");
-            }
         }
 
         // Choose the working white before the independent series. Keep codes, APL background,
@@ -278,7 +183,7 @@ namespace D65Cal {
         void FreezeRange(int[] state, Transaction tx, ref List<Patch> patches, ref List<Reading> before) {
             var g = C.ActiveGoal;
             if (g == null || g.Mode != WhiteMode.Range) return;
-            var w = NitMeasure(tx, state, new[] {100}, "Bianco scelto").White;
+            var w = NitMeasure(tx, state, "Bianco scelto").White;
             g.Target = g.Nearest(w);
             var reference = patches.Select(p => p.WithReference(C)).ToList();
             patches = reference;

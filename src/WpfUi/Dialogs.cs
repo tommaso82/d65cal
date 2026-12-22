@@ -36,10 +36,10 @@ namespace D65Cal {
                     "• Barra inferiore fissa: controlli di misura sempre attivi (Singola [Spazio], Continua [C], Serie, AutoCal, Stop [Esc]) e telemetria live."),
                 Tuple.Create("Calibrazione automatica",
                     "AutoCal apre il piano. Meter determina la destinazione. Per la TV seleziona la sonda con pattern HDMI e sblocca le scritture in Display.\n" +
-                    "Il profilo iniziale in SDR Relative Y misura il bianco al 100% e lo mantiene come obiettivo, con luce regolabile di ±6 tacche. Puoi anche impostare un valore o una fascia.\n" +
-                    "WB2 + CMS con ADIO 2.2 regola prima il bianco, poi i sei colori, senza WB20. La verifica comprende ColorChecker 24.\n" +
-                    "Solo WB2 e Solo CMS lasciano fissa la luce. Mappa gamma e ombre usa variazioni temporanee e ripristina i registri. ADIO v1.2 è una scelta manuale per il WB2.\n" +
-                    "Al termine indica cosa fare del risultato. Anche Ripristina sempre modifica temporaneamente la TV. Controlla la certificazione di ripristino nel report."),
+                    "In SDR scegli Solo WB2, Solo CMS o WB2 + CMS. Tutti e tre usano ADIO 2.2 a retroilluminazione fissa.\n" +
+                    "WB2 + CMS regola prima il bianco, poi i sei colori. La verifica del CMS include ColorChecker 24.\n" +
+                    "In Strumenti separati trovi luminosità, mappa WB2, mappa gamma e ombre e WB20. Le due mappe ripristinano sempre il backup.\n" +
+                    "Al termine indica cosa fare del risultato. Anche Ripristina (Dry-Run) modifica temporaneamente la TV. Controlla la certificazione di ripristino nel report."),
                 Tuple.Create("Metrologia SDR (Relative Y) & HDR10 (BT.2408)",
                     "• SDR Relative Y (default): ancora BT.1886 e ΔE2000 al bianco 100% e nero 0% reali misurati sul TV (come HCFR), evitando falsi errori di luminanza se il backlight differisce dal target nominale. In Targets è possibile forzare Absolute Y o misurare subito W/B.\n" +
                     "• HDR10 (ST.2084 PQ): sempre in luminanza assoluta (ΔE ITP BT.2124). Bianco diffuso configurabile tra 100 nit (50.8% PQ, conservativo Spyder5) e 203 nit (58% PQ, ITU-R BT.2408).\n" +

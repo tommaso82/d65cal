@@ -16,7 +16,7 @@ namespace D65Cal {
             var axes = Enumerable.Range(0,6).Select(i => new ResponseAxis("ch"+i,0,-12,12,2,v => {})).ToArray();
             foreach (bool curved in new[] {false,true}) {
                 var run = new JointRun { Profile = new DisplayResponse(), Baseline = new ResponseScan(),
-                    Reused = true, Experimental = new Wb22Step { RbIndex = 1 }, Limits = AdioIterations.Preset(1) };
+                    Reused = true, Experimental = new Wb22Step { RbIndex = 1 }, Limits = new AdioIterations() };
                 var slopes = levels.Select(l => new V[6]).ToArray();
                 for (int i = 0; i < levels.Length; i++) {
                     var target = Patterns.Gray(cfg,levels[i]).Target;
@@ -26,7 +26,7 @@ namespace D65Cal {
                     foreach (var a in axes) run.Profile.Jacobian.Add(new ResponseSlope { Control = a.Id,
                         Level = levels[i], Step = 2, Curved = curved && i == 0 && a == axes[0] });
                 }
-                var search = new JointWb2(cfg,new AdioGuards(),120,axes,levels,run,CancellationToken.None,null,null,slopes);
+                var search = new JointWb2(cfg,new AdioGuards(),axes,levels,run,CancellationToken.None,null,slopes);
                 search.Search(1, name => run.Baseline);
                 Assert(run.Trials.First().Delta[0] == (curved ? 1 : 2), "RB · limite di curvatura sul primo livello");
             }
@@ -37,7 +37,7 @@ namespace D65Cal {
                 var cfg = new Setup { Delay = 0, Meter = "SIM", Gamma = 2.2, OverrideSdrBlack = true };
                 var tv = new VirtualTv(cfg);
                 var original = tv.Snapshot();
-                var opts = new AutoCalPlan { Profile = CalProfile.ExperimentalWb,
+                var opts = new AutoCalPlan { Profile = CalProfile.Balance,
                     Result = mode == "dry" ? CalResult.Restore : CalResult.Keep }.Build(cfg);
                 if (mode == "strict") opts.DomainGate = DomainGateCriteria.AdioSdrV1PreRegistered();
                 int prompts = 0, anchors = 0;
@@ -99,18 +99,18 @@ namespace D65Cal {
             }
         }
 
-        static void CheckExperimentalWb() {
+        static void JointWb2Tests() {
+            FixedLightTests();
             CheckReusedSlopeBounds();
             CheckFixedWbPolicy();
             var c = new Setup { Delay = 0 };
-            var form = new AutoCalPlan { Profile = CalProfile.ExperimentalWb, Solver = CalEngine.Legacy,
-                Light = LightChoice.Manual, Eotf = true, Cms = true, Wb20 = true };
+            var form = new AutoCalPlan { Profile = CalProfile.Balance };
             var opt = form.Build(c);
             Assert(opt.RbIterations == 2 && opt.MapExtended && opt.UseJointWb2 && opt.DryRun && !opt.MapPanelLight &&
                 !opt.RunCms && !opt.RunEotf && !opt.RunWb20 && opt.Nits == null, "2.2 · profilo WB2 isolato");
-            Assert(!new AutoCalPlan().Build(c).RbIterations.HasValue, "2.2 · attivazione esplicita");
+            Assert(new AutoCalPlan().Build(c).RbIterations == 2, "2.2 · motore SDR predefinito");
             Throws<InvalidOperationException>(() => form.Build(new Setup { RelativeSdr = false }));
-            Throws<InvalidOperationException>(() => form.Build(new Setup { Hdr = true }));
+            Assert(!form.Build(new Setup { Hdr = true }).UseJointWb2, "HDR separato");
             Throws<InvalidOperationException>(() => form.Build(new Setup { Limit = 29 }));
             foreach (int n in new[] {-1,5}) {
                 form.RbIterations = n;

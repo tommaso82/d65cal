@@ -24,16 +24,9 @@ namespace D65Cal {
 
     // One session, one acquisition context. A missing effect is unknown, never a zero.
     // The full state is retained so slopes can be replayed without using validation patches.
-    public sealed class ColourLink {
-        public string Name;
-        public List<V> Slopes = new List<V>();
-        public V Origin, Target;
-        public double Baseline, Drift;
-    }
-
     public sealed class AdioSession {
         public string Context, Conditions, Black, Backup;
-        public bool UncertainBlack, CrossChecks;
+        public bool UncertainBlack;
         public List<SessionObservation> Samples = new List<SessionObservation>();
         public List<LocalEffect> Effects = new List<LocalEffect>();
         public List<string> Notes = new List<string>();
@@ -91,9 +84,9 @@ namespace D65Cal {
         Transaction training;
         int? probeLight;
 
-        void Note21(string text) {
+        void SessionNote(string text) {
             Learning.Notes.Add(text);
-            if (Log != null) Log("ADIO 2.1 · " + text);
+            if (Log != null) Log("ADIO 2.2 · " + text);
             if (Explain != null) Explain(text);
         }
 
@@ -102,14 +95,13 @@ namespace D65Cal {
             probeLight = null;
             Learning = new AdioSession { Context = context, Conditions = C.AcquisitionKey(), Setup = C,
                 Backup = tx.Identity, Black = C.BlackReferenceLabel, FixedLight = tx.InitialLight,
-                CrossChecks = opts.JointColor && !opts.RbIterations.HasValue && opts.UseJointWb2 && opts.AdioGuards == null,
                 UncertainBlack = C.IsBt1886 && (C.BlackFallback || C.BlackBelowFloor ||
                     (C.RelativeSdr && !C.OverrideSdrBlack && C.EffectiveBlack < C.Floor)) };
             if (Learning.UncertainBlack) {
                 double code = C.Signal(C.Code(0.10));
                 Learning.LowTargetMin = Science.BT1886(code, C.EffectiveWhite, 0);
                 Learning.LowTargetMax = Science.BT1886(code, C.EffectiveWhite, Math.Max(C.EffectiveBlack, Setup.HcfrFallbackNit));
-                Note21(string.Format(CultureInfo.InvariantCulture,
+                SessionNote(string.Format(CultureInfo.InvariantCulture,
                     "Nero indicativo · scenari al 10% {0:F3}–{1:F3} nit. Ombre escluse dalle correzioni automatiche.",
                     Learning.LowTargetMin, Learning.LowTargetMax));
             }
@@ -117,7 +109,7 @@ namespace D65Cal {
 
         // Separate absolute quality from regression. A warning cannot waive a
         // signal, restoration, incomplete series, or cross-domain failure.
-        bool Quality21(CalibrationOptions opts, DomainVerificationResult gate, List<Reading> before,
+        bool CheckSessionQuality(CalibrationOptions opts, DomainVerificationResult gate, List<Reading> before,
             List<Reading> after, string phase, bool previousWarning) {
             if (!opts.JointSession) return previousWarning;
             Learning.ValidationReads += after.Count;
@@ -163,7 +155,6 @@ namespace D65Cal {
                 }
                 var bands = opts.Nits ?? new NitGoal();
                 var gray = after.Where(r => r.P.Grey).ToList();
-                var gamut = after.Where(r => !r.P.Grey && r.P.Color >= 0).ToList();
                 if (opts.RunWb2 && opts.Nits == null && gray.Count > 0) {
                     double mean = gray.Average(r => r.Delta), max = gray.Max(r => r.Delta);
                     bool exceeds = mean > bands.WarnMeanDe || max > bands.WarnMaxDe;
@@ -174,14 +165,6 @@ namespace D65Cal {
                 if (opts.Cms22 != null && LastCms.PreCmsRestored) {
                     if (opts.JointCmsOnly) report("CMS non applicato · " + LastCms.StopReason,true);
                     else report("Solo WB · " + LastCms.StopReason,false);
-                } else if (opts.JointColor && gamut.Count == 6) {
-                    double mean = gamut.Average(r => r.Delta), max = gamut.Max(r => r.Delta);
-                    if (mean > 1.5 || max > 3)
-                        report(string.Format(CultureInfo.InvariantCulture,"Gamut ΔE00 medio {0:F2}, massimo {1:F2}",mean,max),
-                            mean > 2.5 || max > 4);
-                    if (opts.JointCmsOnly && (LastCms.PreCmsRestored || gate.PostColorRmsDe +
-                        AdaptiveSearch.Margin(Math.Max(gate.PreColorNoise,gate.PostColorNoise)) >= gate.PreColorRmsDe))
-                        report("Solo CMS · vantaggio non confermato",true);
                 }
             }
             // Both independent series must pass. Review is optional and cannot override a veto.
@@ -194,30 +177,7 @@ namespace D65Cal {
             return !hard && eligible && (warning || previousWarning);
         }
 
-        // Couple the WB model to a small, independent selection of 75/75 training
-        // colours. Recheck the centre before admitting these columns as a tie breaker.
-        void AddColourLinks(DisplayResponse m, Dictionary<string,List<Reading>> samples, ResponseAxis[] axes) {
-            var origin = samples["Base"];
-            for (int i = 0; i < origin.Count; i++) {
-                var a = origin[i];
-                var b = samples["Ritorno"][i];
-                var link = new ColourLink { Name = a.P.Name, Origin = b.XYZ, Target = b.P.Target,
-                    Baseline = b.Delta, Drift = C.Delta(a.XYZ,b.XYZ) };
-                if (link.Drift > Math.Max(0.35,2*Math.Max(a.Noise,b.Noise))) {
-                    Note21("Deriva colore · esclusa sensibilità " + link.Name); continue;
-                }
-                foreach (var axis in axes) {
-                    int r = axis.Radius;
-                    if (r == 0) { link.Slopes.Add(new V()); continue; }
-                    var lo = samples[axis.Id + " -" + r][i];
-                    var hi = samples[axis.Id + " +" + r][i];
-                    link.Slopes.Add((hi.XYZ-lo.XYZ)*(0.5/r));
-                }
-                m.Links.Add(link);
-            }
-        }
-
-        // Experimental photometry is always reversible, even inside a combined workflow.
+        // The standalone tone probe is always reversible.
         // 15/27/42/58/74/89/97 and the ColorChecker stay blind.
         void ProbeTone(IControls tv, Transaction tx, int[] state, int stage, int stages, int limit) {
             var axes = new List<ResponseAxis>();
@@ -233,7 +193,7 @@ namespace D65Cal {
                 throw new InvalidOperationException("Mappa gamma e ombre non disponibile entro i limiti.");
             var levels = new List<int> { 10,20,30,50,80,90,100 };
             if (!Learning.UncertainBlack && Patterns.Gray(C,5).Target.Y >= Math.Max(0.2,2*C.Floor)) levels.Insert(0,5);
-            Note21("Gamma e ombre · " + ((2+moves)*levels.Count) + " patch, rientro obbligatorio");
+            SessionNote("Gamma e ombre · " + ((2+moves)*levels.Count) + " patch, rientro obbligatorio");
             m.Acquire(axes, levels.ToArray(), axes.Select(a => a.Id), (name,l) => {
                 if (l == levels[0]) { VerifySignalBetweenStages("Gamma " + name); tx.VerifyCurrent(); }
                 return ResponsePoint.From(l,SampleCore(Patterns.Gray(C,l),"Curva " + name,true,false,true,false));
@@ -246,7 +206,7 @@ namespace D65Cal {
             m.Restored = state[6] == axes[0].Center && state[7] == axes[1].Center;
             if (!m.Restored || !(m.MaxReturnYPct <= 1.5 && m.MaxReturnUvMilli <= 1.5))
                 throw new IOException("Ritorno gamma e ombre instabile. Mappa esclusa.");
-            Note21("Gamma e ombre · registri ripristinati e ritorno ottico verificato");
+            SessionNote("Gamma e ombre · registri ripristinati e ritorno ottico verificato");
         }
     }
 }

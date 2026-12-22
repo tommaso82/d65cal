@@ -18,7 +18,7 @@ namespace D65Cal {
                 int prompts = 0;
                 Action<bool,bool> begin = (accept,finish) => {
                     var tv = new SamsungTvControls(transport,cfg,CancellationToken.None);
-                    var o = JointOptions();
+                    var o = new AutoCalPlan().Build(cfg);
                     o.ConfirmBaseline = message => {
                         prompts++;
                         Assert(message.Contains("CMS Blue") && message.Contains("CMS Cyan") && message.Contains("CMS Yellow"),
@@ -46,7 +46,7 @@ namespace D65Cal {
             InterruptedBaseline();
             var c = new Setup { Delay = 0, Gamma = 2.2, White = 120, OverrideSdrBlack = true };
             foreach (var profile in new[]{CalProfile.Balance,CalProfile.OnlyCms,CalProfile.OnlyLight,
-                CalProfile.Gamma,CalProfile.GammaWb,CalProfile.BalanceCms,CalProfile.Full}) {
+                CalProfile.Gamma,CalProfile.BalanceCms}) {
                 var plan = new AutoCalPlan { Profile = profile, Light = LightChoice.Manual, Result = CalResult.Keep };
                 var o = plan.Build(c);
                 Assert(o.JointSession && !o.RunWb20 && (o.Nits != null) == (profile == CalProfile.OnlyLight), "Autorizzazioni " + profile);
@@ -60,19 +60,17 @@ namespace D65Cal {
             Assert((start-modified).Norm > 0.01, "Il CMS agisce sugli incarnati");
             c.Gamma = 2.6;
             Assert((modified-v.Read(cc,CancellationToken.None)).Norm < 0.001, "Gamma fisico indipendente");
-            foreach (string mode in new[]{"tone","light","cms","wb","cross","full","regression","curveFail","manual","unexpected"}) {
+            foreach (string mode in new[]{"tone","light","cms","wb","full","regression","curveFail","unexpected"}) {
                 var cfg = new Setup { Hardware = true, Delay = 0, White = 120, OverrideSdrBlack = true, Gamma = 2.2 };
                 var fake = new FaultableMockQ90T();
                 var transport = new SamsungClient(fake.Handle,"token","CERT21");
                 transport.SetWriteUnlocked(true);
-                using (var rep = new Report(cfg,"ADIO 2.1 " + mode)) {
+                using (var rep = new Report(cfg,"ADIO 2.2 " + mode)) {
                     var tv = new SamsungTvControls(transport,cfg,CancellationToken.None);
                     var plan = new AutoCalPlan { Result = CalResult.Keep, Light = LightChoice.Manual,
                         Profile = mode == "cms" ? CalProfile.OnlyCms : mode == "light" ? CalProfile.OnlyLight :
                             mode == "tone" || mode == "curveFail" ? CalProfile.Gamma :
-                            mode == "full" ? CalProfile.Full : mode == "cross" ? CalProfile.Custom : CalProfile.Balance,
-                        Cms = mode == "cross", Extended = mode == "full" };
-                    if (mode == "manual") { plan.Solver = CalEngine.Adaptive; plan.Result = CalResult.Restore; }
+                            mode == "full" ? CalProfile.BalanceCms : CalProfile.Balance };
                     var opt = plan.Build(cfg);
                     var meter = new ScriptedMeter { Next = (p, seq) => {
                         int red = Convert.ToInt32(fake.Store["R-Gain"])-10;
@@ -95,10 +93,6 @@ namespace D65Cal {
                     };
                     Action run = () => e.Auto(tv,rep.FileName("backup.json"),opt);
                     if (mode == "curveFail") Throws<IOException>(run); else run();
-                    if (mode == "manual") {
-                        Assert(e.LastAdioTelemetry != null && e.LastJoint == null && tv.LastRestoreVerification.FullCertified,
-                            "WB2 manuale v1.2"); continue;
-                    }
                     var log = e.Learning;
                     Assert(log.Samples.Count > 0 && log.Samples.All(x => x.Phase != "Prima" && x.Phase != "Candidata" &&
                         x.Phase != "Finale" && !x.Patch.StartsWith("CC ")), "Archivio senza verifica " + mode);
@@ -114,20 +108,17 @@ namespace D65Cal {
                     if (mode == "unexpected") Assert(e.LastJoint.Unreliable || e.LastJoint.Earlier.Any(j => j.Unreliable),
                         "Interazione non lineare rilevata");
                     if (mode == "full") {
-                        Assert(e.Accepted && log.Tone.Restored && e.LastJoint.Profile.Links.Count == 3 &&
+                        Assert(e.Accepted && log.Tone == null && !log.Samples.Any(x => x.Phase.StartsWith("Colore WB2 ")) &&
                             e.LastCms.SelectedPass > 0 && !e.LastCms.PreCmsRestored, "Conferma del percorso completo");
-                        int tone = log.Samples.FindLastIndex(x => x.Phase.StartsWith("Curva "));
-                        int wb = log.Samples.FindIndex(x => x.Phase.StartsWith("Colore WB2 "));
+                        int wb = log.Samples.FindIndex(x => x.Phase.StartsWith("Mappa "));
                         int cms = log.Samples.FindIndex(x => x.Phase.StartsWith("CMS "));
-                        Assert(tone >= 0 && tone < wb && wb < cms && log.Samples.Skip(wb).All(x =>
+                        Assert(wb >= 0 && wb < cms && log.Samples.Skip(wb).All(x =>
                             x.State[6] == 0 && x.State[7] == 0) && log.Samples.Skip(cms).All(x =>
                             x.State.Take(6).SequenceEqual(e.LastCms.Wb)), "Ordine e immobilità dei controlli");
                     }
-                    if (mode == "cross") Assert(e.LastJoint.Profile.Links.Count > 0 &&
-                        log.Effects.Any(x => x.Control == "Gain R" && x.Patch.Contains("709")), "Jacobiana WB2 verso colore");
-                    if (mode == "wb") Assert(e.LastJoint.Winner == "Gain R -2" && e.LastJoint.Trials.Count == 1,
+                    if (mode == "wb") Assert(e.LastJoint.Earlier.First().Winner == "Gain R -2" && e.LastJoint.Earlier.First().Trials.Count == 1,
                         "Recupero sonda senza ripetere una prova");
-                    if (mode == "light" || mode == "cms" || mode == "cross" || mode == "wb")
+                    if (mode == "light" || mode == "cms" || mode == "wb")
                         Assert(e.Accepted, "Esito autonomo " + mode + " " + string.Join(" / ",e.CandidateGate.RejectionReasons));
                     rep.Learning = log;
                     rep.Complete("OK");

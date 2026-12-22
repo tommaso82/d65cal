@@ -30,35 +30,33 @@ namespace D65Cal {
             rules.White.Threshold = double.NaN;
             Throws<InvalidOperationException>(() => rules.Snapshot());
 
-            // Repeatable A/B on the built-in panel with hue interpolation,
+            // Repeatable regression on the built-in panel with hue interpolation,
             // channel coupling, a fixed white balance and controlled noise.
             foreach (double noise in new[]{0.0,0.00045}) {
-                foreach (bool adaptive in new[]{false,true}) {
-                    var config = new Setup { Delay = 0, White = 120, OverrideSdrBlack = true };
-                    var panel = new VirtualTv(config) { Noise = noise };
-                    int[] wb = {-4,1,3,2,-2,-3,-2,-1};
-                    for (int i = 0; i < wb.Length; i++) panel.Change(i,wb[i]);
-                    var saved = panel.Snapshot();
-                    var opt = new AutoCalPlan { Profile = CalProfile.OnlyCms }.Build(config);
-                    if (!adaptive) opt.Cms22 = null;
-                    using (var rep = new Report(config,"CMS simulatore")) {
-                        var engine = new Engine { C = config, Meter = panel, Log = rep.Log, Record = rep.Record };
-                        engine.Auto(panel,rep.FileName("backup.json"),opt);
-                        var run = engine.LastCms;
-                        var result = engine.CandidateGate;
-                        Console.WriteLine("CMS {0} simulator noise {1}, probes {2}, writes {3}, patches {4}, colour RMS {5:F4} -> {6:F4}",
-                            run.Version,noise,run.ProbeReads,run.Writes,engine.PatchReads,result.PreColorRmsDe,result.PostColorRmsDe);
-                        Assert(panel.Snapshot().SequenceEqual(saved) && run.Wb.SequenceEqual(wb.Take(6)) &&
-                            engine.Trials <= config.Limit && result.ColorCount == 30,"CMS · simulatore dry-run");
-                        if (adaptive) Assert(result.PostColorRmsDe <= result.PreColorRmsDe + 0.05,
-                            "CMS · colore indipendente sul simulatore");
-                    }
+                var config = new Setup { Delay = 0, White = 120, OverrideSdrBlack = true };
+                var panel = new VirtualTv(config) { Noise = noise };
+                int[] wb = {-4,1,3,2,-2,-3,-2,-1};
+                for (int i = 0; i < wb.Length; i++) panel.Change(i,wb[i]);
+                var saved = panel.Snapshot();
+                var opt = new AutoCalPlan { Profile = CalProfile.OnlyCms }.Build(config);
+                using (var rep = new Report(config,"CMS simulatore")) {
+                    var engine = new Engine { C = config, Meter = panel, Log = rep.Log, Record = rep.Record };
+                    engine.Auto(panel,rep.FileName("backup.json"),opt);
+                    var run = engine.LastCms;
+                    var result = engine.CandidateGate;
+                    Console.WriteLine("CMS {0} simulator noise {1}, probes {2}, writes {3}, patches {4}, colour RMS {5:F4} -> {6:F4}",
+                        run.Version,noise,run.ProbeReads,run.Writes,engine.PatchReads,result.PreColorRmsDe,result.PostColorRmsDe);
+                    Assert(panel.Snapshot().SequenceEqual(saved) && run.Wb.SequenceEqual(wb.Take(6)) &&
+                        engine.Trials <= config.Limit && result.ColorCount == 30,"CMS · simulatore dry-run");
+                    Assert(result.PostColorRmsDe <= result.PreColorRmsDe + 0.05,
+                        "CMS · colore indipendente sul simulatore");
                 }
             }
 
-            int oldReads = 0, oldWrites = 0;
-            double oldResult = 0;
-            foreach (string mode in new[]{"baseline","linear","budget","weak","curve","edge","prediction","noise",
+            // Measured on the same linear fixture before retiring CMS 2.1 (f58640a).
+            const int oldReads = 96, oldWrites = 192;
+            const double oldResult = 0.69601;
+            foreach (string mode in new[]{"linear","budget","weak","curve","edge","prediction","noise",
                 "warning","disabled","block","override","chart","clip","recovery","earlyRecovery","finalRecovery","precheck","invalid","lost","dry"}) {
                 var c = new Setup { Delay = 0, Hardware = true, White = 120, Gamma = 2.2, OverrideSdrBlack = true };
                 if (mode == "budget") c.Limit = 42;
@@ -75,7 +73,6 @@ namespace D65Cal {
                 var opts = plan.Build(c);
                 policy.Gain.Threshold = 100;
                 Assert(opts.Cms22.Gain.Threshold == 0.05,"CMS · criteri congelati");
-                if (mode == "baseline") opts.Cms22 = null;
                 var fake = new FaultableMockQ90T();
                 if (mode == "edge") fake.Cms["Red"][0] = 100;
                 var names = new[]{"Red","Green","Blue","Cyan","Magenta","Yellow"};
@@ -135,7 +132,7 @@ namespace D65Cal {
                     string msg = "CMS 2.2 " + mode + " · " + cms.StopReason;
                     Assert(e.Trials <= c.Limit && Convert.ToInt32(fake.Store["backlight"]) == 13,msg + " · budget/luce");
                     if (chain) {
-                        Assert(e.Accepted && !cms.Accepted && cms.PreCmsRestored && !e.Learning.CrossChecks &&
+                        Assert(e.Accepted && !cms.Accepted && cms.PreCmsRestored && !e.Learning.Samples.Any(x => x.Phase.StartsWith("Colore WB2 ")) &&
                             e.LastJoint.Experimental.FinalRgb && fake.Store["colorSpace"].ToString() == "Auto" &&
                             Convert.ToInt32(fake.Store["R-Gain"]) == 8 &&
                             names.Select((n,k) => fake.Cms[n].SequenceEqual(orig[k])).All(x=>x), msg + " · WB isolato e conservato");
@@ -158,20 +155,16 @@ namespace D65Cal {
                     }
                     Assert(e.Accepted && cms.Accepted && e.CandidateGate.ColorCount == 30,msg + " · esito");
                     var first = cms.Fits.First();
-                    if (mode == "baseline" || mode == "linear") {
+                    if (mode == "linear") {
                         Console.WriteLine("CMS {0}: {1} mapping reads, {2} mapping writes, {3} patch reads, {4} writes, {5} RPC writes, RMS {6:F5} -> {7:F5}",
                             mode,cms.ProbeReads,cms.ProbeWrites,e.PatchReads,cms.Writes,fake.WriteCount,e.Before,e.After);
-                        if (mode == "baseline") {
-                            oldReads = cms.ProbeReads; oldWrites = cms.ProbeWrites; oldResult = e.After;
-                        } else {
-                            Assert(cms.ProbeReads == 36 && cms.ProbeWrites == 54 && oldReads > cms.ProbeReads &&
-                                oldWrites > cms.ProbeWrites && e.After <= oldResult+0.01,msg + " · confronto 2.1");
-                            Assert(cms.Fits.Any(f=>f.Reused && f.DirectSelection && f.Axis == 1 &&
-                                !f.Attempts.Any(t=>t.Source=="Conferma")),msg + " · riuso dopo altri assi");
-                            rep.Cms = cms;
-                            rep.Complete("OK");
-                            Assert(new JavaScriptSerializer().Deserialize<CmsRun>(File.ReadAllText(rep.FileName("adio-cms.json"))).ProbeReads == 36,msg);
-                        }
+                        Assert(cms.ProbeReads == 36 && cms.ProbeWrites == 54 && oldReads > cms.ProbeReads &&
+                            oldWrites > cms.ProbeWrites && e.After <= oldResult+0.01,msg + " · confronto 2.1");
+                        Assert(cms.Fits.Any(f=>f.Reused && f.DirectSelection && f.Axis == 1 &&
+                            !f.Attempts.Any(t=>t.Source=="Conferma")),msg + " · riuso dopo altri assi");
+                        rep.Cms = cms;
+                        rep.Complete("OK");
+                        Assert(new JavaScriptSerializer().Deserialize<CmsRun>(File.ReadAllText(rep.FileName("adio-cms.json"))).ProbeReads == 36,msg);
                     }
                     if (mode == "weak") Assert(first.Steps[2] == -5 && first.Support[1] == 5,msg);
                     if (mode == "curve") Assert(first.Steps[2] == -1 && first.Support[1] == 1,msg);

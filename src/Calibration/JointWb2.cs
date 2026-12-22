@@ -21,15 +21,15 @@ namespace D65Cal {
         internal V[][] FittedSlopes;
         public string[] Controls;
         public DisplayResponse Profile;
-        public bool Reused, Selected, Unreliable, Fallback, AtTarget, Refinement;
+        public bool Reused, Selected, Unreliable, AtTarget;
         public string StopReason = "Interrotta";
-        public int CandidateLimit, Updates, LightMoves;
+        public int CandidateLimit, Updates;
         public AdioIterations Limits;
         public List<JointRun> Earlier;
         public string Reason = "Interrotta";
         public int Evaluated, MappingTrials, DecisionReads;
         public double InitialScore, InitialDe, InitialUv;
-        public ResponseScan Baseline, ProfileCheck;
+        public ResponseScan Baseline;
         public List<JointTrial> Probes = new List<JointTrial>();
         public string Winner;
         public List<JointTrial> Trials = new List<JointTrial>();
@@ -45,7 +45,7 @@ namespace D65Cal {
         readonly V[] targets, origin;
         readonly V[][] slopes;
         readonly double[,] noise;
-        readonly double white, margin;
+        readonly double margin;
         readonly int whiteIndex;
         readonly JointRun run;
         readonly CancellationToken stop;
@@ -53,7 +53,6 @@ namespace D65Cal {
         readonly int[] actual, support;
         readonly int combinations;
         readonly Score initial;
-        readonly ResponseScan guardOrigin;
         readonly double startingLoss;
         readonly bool restricted;
         struct Score {
@@ -69,21 +68,11 @@ namespace D65Cal {
                 x.ErrorUvMilli <= 1.5 && Math.Abs(x.ErrorYPct) <= 1.5) == 1);
         }
 
-        internal static bool Consistent(ResponseScan a, ResponseScan b, int[] levels) {
-            return levels.All(l => {
-                var x = a.At(l);
-                var y = b.At(l);
-                return Math.Abs(y.Y / x.Y - 1) <= 0.015 &&
-                    1000 * (Science.UV(x.Vector()) - Science.UV(y.Vector())).Norm <= 1.5;
-            });
-        }
-
-        public JointWb2(Setup cfg, AdioGuards limits, double w0, ResponseAxis[] controls, int[] grid,
-            JointRun trace, CancellationToken token, ResponseScan previousBest = null, ResponseScan firstCenter = null,
+        public JointWb2(Setup cfg, AdioGuards limits, ResponseAxis[] controls, int[] grid,
+            JointRun trace, CancellationToken token, ResponseScan previousBest = null,
             V[][] fitted = null) {
-            restricted = trace.Experimental != null && trace.Experimental.Restricted;
-            guardOrigin = firstCenter;
-            setup = cfg; guards = limits; white = w0; axes = controls; levels = grid; run = trace; stop = token;
+            restricted = trace.Experimental.Restricted;
+            setup = cfg; guards = limits; axes = controls; levels = grid; run = trace; stop = token;
             whiteIndex = Array.IndexOf(levels, 100);
             actual = new int[axes.Length];
             support = axes.Select(a => a.Radius).ToArray();
@@ -109,7 +98,7 @@ namespace D65Cal {
                     noise[i,j] = c.SigmaUvMilli * c.SigmaUvMilli;
                 }
             }
-            if (run.Experimental != null && !restricted) run.FittedSlopes = slopes;
+            if (!restricted) run.FittedSlopes = slopes;
             margin = Math.Max(0.05, 0.5 * Math.Sqrt(run.Baseline.Points.Average(p => p.SigmaUvMilli * p.SigmaUvMilli)));
             initial = Evaluate(origin);
             // Recentring must improve the previous measured checkpoint as well as today's local centre.
@@ -127,34 +116,26 @@ namespace D65Cal {
         Score Evaluate(V[] values, ResponseScan scan = null) {
             var s = new Score { Allowed = true };
             double de2 = 0, uv2 = 0;
-            // Compare shape at a common W100 for the nit loop and experimental WB2.
-            // Raw XYZ still drives prediction residuals and independent verification.
-            bool relative = setup.ActiveGoal != null || run.Experimental != null;
-            double w = relative ? values[whiteIndex].Y : white;
-            double start = relative ? origin[whiteIndex].Y : white;
-            double guardWhite = relative && guardOrigin != null ? guardOrigin.At(100).Y : start;
-            if (relative && (!(w > 5) || Math.Abs(w / start - 1) > 0.15)) return new Score();
+            // Compare shape at a common W100. Raw XYZ drives residuals and independent verification.
+            double w = values[whiteIndex].Y, start = origin[whiteIndex].Y;
+            if (!(w > 5) || Math.Abs(w / start - 1) > 0.15) return new Score();
             for (int i = 0; i < levels.Length; i++) {
                 V v = values[i];
                 if (!Reading.ValidXYZ(v) || !(v.Y > 0) || v.Y >= setup.Ceiling) return new Score();
-                V baseline = guardOrigin == null ? origin[i] : guardOrigin.At(levels[i]).Vector();
-                if (relative) {
-                    v = v * (setup.EffectiveWhite / w);
-                    baseline = baseline * (setup.EffectiveWhite / guardWhite);
-                }
+                V baseline = origin[i];
+                v = v * (setup.EffectiveWhite / w);
+                baseline = baseline * (setup.EffectiveWhite / start);
                 double err = 100 * (v.Y / targets[i].Y - 1);
                 double pre = 100 * (baseline.Y / targets[i].Y - 1);
                 double drift = 100 * (v.Y / baseline.Y - 1);
                 bool pass = true;
-                if (levels[i] == 100) {
-                    pass = relative || 100 * (v.Y / white - 1) >= -guards.MaxWhiteLossPct;
-                } else if (levels[i] == 30 || levels[i] == 80) {
+                if (levels[i] == 30 || levels[i] == 80) {
                     bool high = levels[i] == 80;
                     double limit = high ? guards.MaxLocalY80DriftPct : guards.MaxLocalY30DriftPct;
-                    // Predictions get no tolerance. Measurements use the same noise margin as v1.2.
+                    // Predictions get no tolerance. Apply the noise margin only to measurements.
                     double pad = scan == null ? 0 : NoisePadPct(scan.At(levels[i]));
                     pass = guards.EvaluateLocalPhotometry(err, drift, pre, limit, high, true, pad).StrictAcceptable;
-                } else pass = Math.Abs(err) <= Math.Abs(pre) + 1.25;
+                } else if (levels[i] != 100) pass = Math.Abs(err) <= Math.Abs(pre) + 1.25;
                 if (!pass) {
                     if (!restricted) s.Allowed = false;
                     if (scan != null) s.Detail = (s.Detail == null || !restricted ? "" : s.Detail + " · ") + string.Format(System.Globalization.CultureInfo.InvariantCulture,
@@ -211,15 +192,6 @@ namespace D65Cal {
                             PredictedDe = score.De, PredictedUv = score.Uv, PredictedScore = score.Loss, RankedCost = cost });
                         if (top.Count > 3) top.RemoveAt(3);
                     }
-                }
-                if (!(cost < rank)) continue;
-                foreach (var link in run.Profile.Links) {
-                    if (link.Slopes.Count != axes.Length) continue;
-                    V next = link.Origin;
-                    for (int j = 0; j < delta.Length; j++) next += link.Slopes[j]*delta[j];
-                    // Do not veto WB on an extrapolated colour response.
-                    if (Reading.ValidXYZ(next) && next.Y > 0)
-                        cost += Math.Min(0.15,0.04*Math.Max(0,setup.Delta(next,link.Target)-link.Baseline));
                 }
                 if (!(cost < rank)) continue;
                 bestCode = code; rank = cost;
@@ -283,11 +255,9 @@ namespace D65Cal {
 
         bool AtTarget(ResponseScan scan) {
             var s = Evaluate(levels.Select(l => scan.At(l).Vector()).ToArray(), scan);
-            if (!s.Allowed || s.De > (setup.ActiveGoal == null ? 1 : setup.ActiveGoal.MeanDe)) return false;
+            if (!s.Allowed || s.De > 1) return false;
             for (int i = 0; i < levels.Length; i++) {
                 V v = scan.At(levels[i]).Vector();
-                double scale = setup.ActiveGoal == null ? 1 : setup.EffectiveWhite / scan.At(100).Y;
-                if (setup.ActiveGoal != null && setup.Delta(v * scale, targets[i]) > setup.ActiveGoal.MaxDe) return false;
                 double tolerance = levels[i] == 30 ? guards.TargetUv30Milli : guards.TargetUv80Milli;
                 if (1000 * (Science.UV(v) - Science.UV(targets[i])).Norm > tolerance) return false;
             }

@@ -44,7 +44,7 @@ namespace D65Cal {
         public CmsPolicy Policy;
         internal List<Reading> BeforeMode, Neutral;
         internal List<string> Notices = new List<string>();
-        public string Version { get { return Policy == null ? "v2.1" : "2.2"; } }
+        public string Version { get { return "2.2"; } }
         public string StopReason = "Interrotta";
         public AdioIterations Limits;
         public int[] Wb, Initial, Selected;
@@ -131,9 +131,7 @@ namespace D65Cal {
 
         bool ReusableAxis(CmsAxisFit prior, int[] state, int index) {
             if (prior == null || prior.Pass != LastCms.SelectedPass || prior.Unreliable) return false;
-            if (LastCms.Policy == null) {
-                if (!prior.Selected || !SameSurround(prior.Context,state,index)) return false;
-            } else if (!prior.Measured.HasValue || !prior.Slopes.Any(v => v.Norm > 0) ||
+            if (!prior.Measured.HasValue || !prior.Slopes.Any(v => v.Norm > 0) ||
                 !SameCmsContext(prior.Context,state)) return false;
             // An accepted pass can leave one axis at its measured centre.
             return prior.Center.Select((v,i) => v + (prior.Selected ? prior.Delta[i] : 0))
@@ -153,20 +151,19 @@ namespace D65Cal {
             EmitProgress("CMS ADIO " + LastCms.Version, fit.Name + " · passaggio " + pass, stage, stages, center.Delta, "ΔE00");
             if (center.Delta <= JointCms.Target) { fit.Decision = fit.StopReason = AdaptiveSearch.Target; return; }
 
-            bool adaptive = LastCms.Policy != null;
-            int step = adaptive ? (pass == 1 ? 3 : pass == 2 ? 2 : 1) : (pass == 1 ? 2 : 1);
+            int step = pass == 1 ? 3 : pass == 2 ? 2 : 1;
             var policy = LastCms.Limits;
             // Keep the accepted axis and all non-CMS controls fixed. Other CMS axes
             // may have moved. A fresh optical centre anchors the previous derivatives.
             fit.Reused = tried == 0 && ReusableAxis(prior,state,index) &&
-                C.Delta(prior.SelectedXYZ, center.XYZ) <= Math.Max(0.15, adaptive ?
-                    Math.Sqrt(center.Noise*center.Noise + prior.SelectedNoise*prior.SelectedNoise) : center.Noise);
+                C.Delta(prior.SelectedXYZ, center.XYZ) <= Math.Max(0.15,
+                    Math.Sqrt(center.Noise*center.Noise + prior.SelectedNoise*prior.SelectedNoise));
             if (fit.Reused) {
                 fit.Slopes = (V[])prior.Slopes.Clone();
                 fit.Support = (int[])prior.Support.Clone();
                 CmsNote(fit.Name + " · pendenze riancorate");
             }
-            if (adaptive && !fit.Reused && limit - Trials < 7) {
+            if (!fit.Reused && limit - Trials < 7) {
                 fit.Decision = fit.StopReason = AdaptiveSearch.Budget;
                 return;
             }
@@ -183,7 +180,7 @@ namespace D65Cal {
             foreach (var old in LastCms.Fits.Where(f => f != fit && f.Axis == fit.Axis && SameSurround(f.Context, state, index)))
                 foreach (var a in old.Attempts) {
                     var d = a.Delta.Select((v,i) => v + old.Center[i] - fit.Center[i]).ToArray();
-                    if (adaptive || d.All(v => Math.Abs(v) <= 2)) seen.Add(CmsKey(d));
+                    seen.Add(CmsKey(d));
                 }
             var lo = new int[3];
             var hi = new int[3];
@@ -194,13 +191,13 @@ namespace D65Cal {
                 if (lo[i] == hi[i]) continue;
                 if (fit.Reused) {
                     if (fit.Slopes[i].Norm == 0) lo[i] = hi[i] = 0;
-                    else if (adaptive) {
+                    else {
                         lo[i] = Math.Max(lo[i], -fit.Support[i]);
                         hi[i] = Math.Min(hi[i], fit.Support[i]);
                     }
                     continue;
                 }
-                int radius = adaptive ? 3 : step;
+                int radius = 3;
                 var probes = new Dictionary<int,Reading>();
                 for (int round = 0; ; round++) {
                     int low = Math.Max(-radius, tv.MinBound(k) - v);
@@ -211,7 +208,7 @@ namespace D65Cal {
                         int d = side == 0 ? low : high;
                         int slot = 2*i + side;
                         fit.Steps[slot] = d;
-                        if (d != 0 && adaptive && probes.ContainsKey(d)) {
+                        if (d != 0 && probes.ContainsKey(d)) {
                             samples[side] = probes[d];
                         } else if (d != 0) {
                             CmsWrite(tx, state, k, v + d);
@@ -225,14 +222,13 @@ namespace D65Cal {
                             var probe = new CmsCandidate { ReadingId = sample.Id, Delta = move, Source = "Mappa",
                                 Measured = sample.Delta, Outcome = "Sonda" };
                             fit.Attempts.Add(probe);
-                            if ((!adaptive || Math.Abs(d) <= step) && sample.Delta < best.Delta && sample.Delta +
+                            if (Math.Abs(d) <= step && sample.Delta < best.Delta && sample.Delta +
                                 AdaptiveSearch.Margin(Math.Max(center.Noise, sample.Noise)) < center.Delta) {
                                 best = sample;
                                 fit.Delta = move;
                                 fit.Winner = probe.Source;
                                 probe.Outcome = "Miglioramento misurato";
                             }
-                            if (!adaptive) CmsWrite(tx, state, k, v);
                         }
                         fit.ProbeIds[slot] = samples[side].Id;
                     }
@@ -243,16 +239,13 @@ namespace D65Cal {
                     bool weak = signal <= threshold;
                     bool curved = high == -low && C.Delta((samples[1].XYZ+samples[0].XYZ)*0.5,center.XYZ) >
                         Math.Max(0.5,3*Math.Max(threshold,center.Noise));
-                    int next = adaptive ? (curved && radius > 1 ? (radius >= 3 ? 2 : 1) :
-                        weak && !curved && radius == 3 ? 5 : 0) :
-                        (weak && step == 1 && signal > 0 ? 2 : curved && step == 2 ? 1 : 0);
-                    bool room = next > 0 && (adaptive ?
-                        Math.Min(next,v-tv.MinBound(k)) != -low || Math.Min(next,tv.MaxBound(k)-v) != high :
-                        v-next >= tv.MinBound(k) && v+next <= tv.MaxBound(k));
+                    int next = curved && radius > 1 ? (radius >= 3 ? 2 : 1) :
+                        weak && !curved && radius == 3 ? 5 : 0;
+                    bool room = next > 0 && (
+                        Math.Min(next,v-tv.MinBound(k)) != -low || Math.Min(next,tv.MaxBound(k)-v) != high);
                     if (room && limit - Trials >= 2*(2-i) + 3 &&
-                        (adaptive ? round < 2 : round == 0 && policy.Refinements > 0)) {
+                        round < 2) {
                         radius = next;
-                        if (!adaptive) { lo[i] = -next; hi[i] = next; }
                         CmsNote(fit.Name + " " + "RGB"[i] + (curved ? " · curvatura" : " · segnale debole") + " · rimisuro a ±" + next);
                         continue;
                     }
@@ -303,7 +296,7 @@ namespace D65Cal {
                     if (!(attempt.Error <= Math.Max(1.0, 3 * margin))) {
                         fit.Unreliable = attempt.PredictionFailed = true;
                         fit.StopReason = AdaptiveSearch.Model;
-                        if (adaptive && fit.Reused && limit - Trials >= 7) {
+                        if (fit.Reused && limit - Trials >= 7) {
                             fit.Decision = "Riutilizzo inattendibile · nuova mappa locale";
                             attempt.Outcome = fit.Decision;
                             for (int j = 0; j < 3; j++) CmsWrite(tx,state,index+j,fit.Center[j]);
@@ -332,7 +325,7 @@ namespace D65Cal {
                     else if (++misses >= AdaptiveSearch.MaxMisses) { fit.StopReason = AdaptiveSearch.Stalled; break; }
                 }
             }
-            fit.DirectSelection = adaptive && best == lastCandidate && !fit.Unreliable &&
+            fit.DirectSelection = best == lastCandidate && !fit.Unreliable &&
                 fit.Center.Select((v,i) => v + fit.Delta[i]).SequenceEqual(state.Skip(index).Take(3));
             if (fit.DirectSelection) {
                 tx.VerifyCurrent();
@@ -392,7 +385,6 @@ namespace D65Cal {
         }
 
         int CmsReserve(int axis, int[] state) {
-            if (LastCms.Policy == null) return 7;
             var prior = LastCms.Fits.LastOrDefault(f => f.Axis == axis);
             return ReusableAxis(prior,state,8+3*axis) ? 2 : 7;
         }
@@ -404,24 +396,14 @@ namespace D65Cal {
             var neutral = CmsRead(tx, grays, "WB2 fissato");
             run.Neutral = neutral;
             run.AnchorErrors = neutral.Select(r => r.Delta).ToArray();
-            var limits = C.ActiveGoal ?? new NitGoal();
-            if (policy != null) {
-                double mean = run.AnchorErrors.Take(2).Average(), peak = run.AnchorErrors.Take(2).Max();
-                bool blocked = CmsIssue(policy.InitialMean,mean > policy.InitialMean.Threshold,mean.ToString("F2"));
-                blocked |= CmsIssue(policy.InitialMax,peak > policy.InitialMax.Threshold,peak.ToString("F2"));
-                if (blocked) {
-                    run.PreCmsRestored = true;
-                    run.StopReason = "WB2 fuori fascia · CMS non avviato";
-                    CmsNote(run.StopReason);
-                    return;
-                }
-            } else if (neutral.Take(2).Average(r => r.Delta) > limits.WarnMeanDe ||
-                neutral.Take(2).Max(r => r.Delta) > limits.WarnMaxDe ||
-                (C.ActiveGoal != null && limits.Distance(neutral[2].XYZ.Y) > limits.Warning)) {
-                CmsNote(string.Format(CultureInfo.InvariantCulture,
-                    "WB2 oltre la fascia di avviso · ΔE00 30% {0:F2}, 80% {1:F2}, bianco {2:F2} nit.",
-                    neutral[0].Delta, neutral[1].Delta, neutral[2].XYZ.Y));
-                throw new InvalidOperationException("WB2 fuori tolleranza. CMS non avviato, ripristino del backup.");
+            double mean = run.AnchorErrors.Take(2).Average(), peak = run.AnchorErrors.Take(2).Max();
+            bool blocked = CmsIssue(policy.InitialMean,mean > policy.InitialMean.Threshold,mean.ToString("F2"));
+            blocked |= CmsIssue(policy.InitialMax,peak > policy.InitialMax.Threshold,peak.ToString("F2"));
+            if (blocked) {
+                run.PreCmsRestored = true;
+                run.StopReason = "WB2 fuori fascia · CMS non avviato";
+                CmsNote(run.StopReason);
+                return;
             }
             var beforeMode = run.BeforeMode = CmsRead(tx, colors, "prima della modalità CMS");
             CmsReady(tx);
@@ -433,7 +415,6 @@ namespace D65Cal {
             run.Initial = run.Selected = state.Skip(8).Take(18).ToArray();
             var activated = CmsRead(tx,grays,"attivazione");
             if (CmsNeutralVeto(neutral,activated,"Attivazione Custom")) {
-                if (policy == null) throw new InvalidOperationException("Attivazione CMS altera il WB2. Ripristino del backup.");
                 RestorePreCms(tx,state,"Custom altera i grigi");
                 return;
             }
@@ -449,7 +430,7 @@ namespace D65Cal {
                 }
                 // Once the first sweep has been checked, revisit only axes with residuals.
                 // All six colours still participate in the cross-check after every sweep.
-                var active = colors.Where(p => (policy == null && pass == 1) || best[p.Color].Delta > JointCms.Target).ToArray();
+                var active = colors.Where(p => best[p.Color].Delta > JointCms.Target).ToArray();
                 int reserve = active.Sum(p => CmsReserve(p.Color,state));
                 if (C.Limit - Trials < reserve) {
                     if (pass == 1) throw new InvalidOperationException("Prove insufficienti per il CMS ADIO.");
@@ -468,7 +449,7 @@ namespace D65Cal {
                 bool stable = !CmsNeutralVeto(neutral,passNeutral,"Passaggio " + pass);
                 double before = CmsRms(best), after = CmsRms(rows);
                 double margin = Math.Max(0.03, Math.Max(best.Max(r => r.Noise), rows.Max(r => r.Noise)));
-                bool cross = policy != null ? CmsColorVeto(best,rows,"Passaggio " + pass) : rows.Where((r,i) => r.Delta > best[i].Delta + Math.Max(0.15, margin)).Any();
+                bool cross = CmsColorVeto(best,rows,"Passaggio " + pass);
                 bool changed = !state.Skip(8).Take(18).SequenceEqual(run.Selected);
                 bool keep = changed && stable && !cross && after + margin < before;
                 CmsNote(string.Format(CultureInfo.InvariantCulture,
@@ -486,21 +467,19 @@ namespace D65Cal {
                         break;
                     }
                 } else {
-                    if (policy != null && !stable) {
+                    if (!stable) {
                         RestorePreCms(tx,state,"Deriva dei grigi");
                         return;
                     }
-                    if (changed || policy == null) {
+                    if (changed) {
                         for (int i = 0; i < 18; i++) CmsWrite(tx,state,8+i,run.Selected[i]);
-                        if (!CmsNeutral(policy == null ? neutral : selectedNeutral,CmsRead(tx,grays,"rientro WB2"))) {
-                            if (policy == null) throw new InvalidOperationException("WB2 instabile dopo il recupero CMS.");
+                        if (!CmsNeutral(selectedNeutral,CmsRead(tx,grays,"rientro WB2"))) {
                             RestorePreCms(tx,state,"WB2 instabile al rientro");
                             return;
                         }
                         var restored = CmsRead(tx,colors,"rientro colori");
-                        if (restored.Where((r,i) => (policy == null || r.Delta > JointCms.Target) &&
+                        if (restored.Where((r,i) => r.Delta > JointCms.Target &&
                             r.Delta > best[i].Delta + Math.Max(0.15,margin)).Any()) {
-                            if (policy == null) throw new InvalidOperationException("Recupero CMS non riconfermato.");
                             RestorePreCms(tx,state,"Colori instabili al rientro");
                             return;
                         }
@@ -514,43 +493,16 @@ namespace D65Cal {
                         break;
                     }
                     refinements++;
-                    CmsNote("Rifinitura CMS a ±" + (policy != null && pass == 1 ? 2 : 1) + " · " + refinements);
+                    CmsNote("Rifinitura CMS a ±" + (pass == 1 ? 2 : 1) + " · " + refinements);
                 }
             }
             CmsReady(tx);
             // The mode switch itself may cost more than the RGB corrections gained.
             double gain = CmsRms(beforeMode) - CmsRms(best);
             double noise = Math.Max(beforeMode.Max(r => r.Noise),best.Max(r => r.Noise));
-            bool reject = policy == null ? gain <= AdaptiveSearch.Margin(noise) ||
-                best.Where((r,i) => r.Delta > beforeMode[i].Delta + Math.Max(0.35,2*Math.Max(r.Noise,beforeMode[i].Noise))).Any() :
-                CmsGainVeto(gain,noise,"Rispetto a prima del CMS") || CmsColorVeto(beforeMode,best,"Rispetto a prima del CMS");
+            bool reject = CmsGainVeto(gain,noise,"Rispetto a prima del CMS") || CmsColorVeto(beforeMode,best,"Rispetto a prima del CMS");
             if (reject) RestorePreCms(tx,state,"CMS senza vantaggio confermato");
             CmsNote("Fine CMS · " + run.StopReason);
-        }
-
-        // Keep the 56% gamut holdout and the 24 ColorChecker patches separate:
-        // the larger group must not hide a regression in the other one.
-        void CheckCmsGroups(DomainVerificationResult gate, List<Reading> pre, List<Reading> post,
-            DomainGateCriteria criteria, string phase) {
-            foreach (bool chart in new[] { false, true }) {
-                Func<Reading,bool> filter = r => !r.P.Grey && (r.P.Color < 0) == chart;
-                var a = pre.Where(filter).ToList();
-                var b = post.Where(filter).ToList();
-                if (a.Count != (chart ? 24 : 6) || a.Count != b.Count)
-                    throw new InvalidDataException("Verifica CMS incompleta.");
-                double start = CmsRms(a), end = CmsRms(b);
-                double tol = Math.Max(criteria.MaxColorDeRegression, 0.85 * a.Concat(b).Max(r => r.Noise));
-                double peakBefore = a.Max(r => r.Delta), peakAfter = b.Max(r => r.Delta);
-                string note = string.Format(CultureInfo.InvariantCulture,
-                    "{0} · {1} · RMS {2:F2} → {3:F2} · media {4:F2} · massimo {5:F2} → {6:F2}", phase,
-                    chart ? "ColorChecker" : "Gamut 56%", start, end, b.Average(r => r.Delta), peakBefore, peakAfter);
-                LastCms.Verification.Add(note);
-                if (Log != null) Log(note);
-                if (end > start + tol || peakAfter > peakBefore + tol) {
-                    gate.Passed = gate.PassColorDomain = false;
-                    gate.RejectionReasons.Add("Regressione CMS · " + note);
-                }
-            }
         }
     }
 }

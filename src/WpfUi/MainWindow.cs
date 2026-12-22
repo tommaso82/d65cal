@@ -202,7 +202,6 @@ namespace D65Cal {
         CheckBox chkCmsStim75, chkCmsUv, chkCmsZoom;
 
         // Page 7: Staged Automatic Calibration
-        DisplayResponse previousMap;
         TextBlock txtAutoStage, txtAutoStats;
         ProgressBar pbAuto;
         CieChart autoCie; RgbBalanceChart autoRgb; GammaChart autoGamma; DeltaChart autoDe;
@@ -2239,7 +2238,7 @@ namespace D65Cal {
             catch (InvalidOperationException ex) { MessageBox.Show(this, ex.Message); return; }
             bool realTv = cfg.Hardware;
             bool map = opts.MapResponse, dryRun = opts.DryRun;
-            bool review = !dryRun && plan.CanReview(cfg) && (plan.Result == CalResult.Review || opts.AskBeforeKeep);
+            bool review = !dryRun && plan.CanReview(cfg) && opts.AskBeforeKeep;
             if (!realTv) { cfg.Correction = ""; cfg.CorrectionIdentity = ""; }
             cfg.Strategy = AcquisitionStrategy.StrictLab;
             cfg.RetryOnInstability = true;
@@ -2278,7 +2277,6 @@ namespace D65Cal {
                     txtAutoStage.Text = "Acquisizione e verifica del backup integrale…";
                     explanation.Text = "Memorizzo anche WB20 e CMS per poter ripristinare lo stato iniziale.";
                 }
-                if (map) previousMap = null;
                 ClearPair(); liveReadings.Clear(); ccReadings.Clear(); allRows.Clear(); greyRows.Clear(); colorRows.Clear();
                 await Task.Run(() => {
                     Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
@@ -2339,10 +2337,6 @@ namespace D65Cal {
                             preSetup = anchored.Clone();
                             preRefWhite = anchored.EffectiveWhite;
                             preRefBlack = anchored.EffectiveBlack;
-                            if (opts.Nits != null && opts.Nits.Mode == WhiteMode.Measured) {
-                                preview.Text = plan.Summary(cfg, opts).Replace("bianco iniziale",
-                                    "bianco iniziale " + preRefWhite.ToString("F2", CultureInfo.InvariantCulture));
-                            }
                             if (anchored.Hardware == setup.Hardware && !setup.PatternOnly) {
                                 setup.CopySdrAnchor(anchored);
                                 RebuildActivePatch();
@@ -2356,8 +2350,8 @@ namespace D65Cal {
                         engine.Progress = prog => Dispatcher.BeginInvoke(new Action(() => {
                             txtAutoStage.Text = prog.Stage + " · " + prog.Detail;
                             if (prog.Stage == "Mappa SDR") explanation.Text = "Misuro come ogni controllo cambia i diversi livelli di grigio.";
+                            else if (prog.Stage.StartsWith("ADIO 2.2")) explanation.Text = "Confronto la risposta reale con la previsione della mappa.";
                             else if (prog.Stage.StartsWith("CMS ADIO")) explanation.Text = "Misuro le interazioni RGB e ricontrollo i sei colori e il bianco.";
-                            else if (prog.Stage == "ADIO v2.1") explanation.Text = "Confronto la risposta reale con la previsione della mappa.";
                             else if (prog.Stage == "Pre-Calibrazione") explanation.Text = "Queste patch restano escluse dalla scelta delle regolazioni.";
                             else if (prog.Stage == "Verifica Post-Calibrazione") explanation.Text = "Verifico grigi, colori e luminanza su una serie indipendente.";
                             else if (prog.Stage == "Ripristino TV") explanation.Text = "Ripristino i valori del backup e controllo la rilettura.";
@@ -2382,7 +2376,6 @@ namespace D65Cal {
                             if (map) {
                                 finalStatus = "Mappa SDR completata · ripristino verificato";
                                 Dispatcher.Invoke(() => {
-                                    previousMap = engine.LastResponse;
                                     txtAutoStage.Text = finalStatus;
                                     explanation.Text = "";
                                     txtAutoStats.Text = engine.PatchReads + " patch · " + engine.LastResponse.Jacobian.Count + " sensibilità";
@@ -2419,7 +2412,7 @@ namespace D65Cal {
                                 txtAutoStage.Text = wbOnly ? finalStatus : engine.ReviewDecision ?? (engine.Accepted ? "Calibrazione completata e accettata" : (dryRun ? "Dry-run completato · ripristinato" : "Ripristinato · miglioramento insufficiente"));
                                 explanation.Text = engine.LastNitRun != null && engine.LastNitRun.Verification.Count > 0
                                     ? engine.LastNitRun.Verification.Last() : "";
-                                if (!engine.Accepted && !dryRun && (opts.UseAdioWb2 || opts.JointSession) && engine.LastDomainVerification != null) {
+                                if (!engine.Accepted && !dryRun && opts.JointSession && engine.LastDomainVerification != null) {
                                     string reasons = string.Join(" · ", engine.LastDomainVerification.RejectionReasons);
                                     txtAutoStage.ToolTip = reasons;
                                     if (reasons.Length > 0) {
@@ -2456,11 +2449,9 @@ namespace D65Cal {
                                 report.PostRefWhite = engine.PostAnchor.White;
                                 report.PostRefBlack = engine.PostAnchor.Black;
                             }
-                            report.Wb2Samples = engine.Wb2Samples;
                             report.DomainVerification = engine.LastDomainVerification;
                             report.CandidateGate = engine.CandidateGate;
                             report.ReviewDecision = engine.ReviewDecision;
-                            report.AdioTelemetry = engine.LastAdioTelemetry;
                             CloseSurface();
                             if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
                             report.LutSessionSummary = lutGuard != null

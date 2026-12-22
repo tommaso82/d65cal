@@ -8,11 +8,11 @@ using System.Windows.Controls;
 
 namespace D65Cal {
     public sealed partial class MainWindow {
-        ComboBox calProfile, calLight, calResult, calSolver, calGrid, calDepth, calRb;
-        CheckBox stageEotf, stageWb, stageFine, stageCms, probeMap, measureBlack;
+        ComboBox calProfile, calTool, calLight, calResult, calGrid, calRb;
+        CheckBox useTools, hdrTone, hdrFine, probeMap, measureBlack;
         TextBox nitWhite, nitLow, nitHigh, nitTol, nitWarn, nitMean, nitMeanWarn, nitMax, nitMaxWarn,
-            nitShape, nitShapeWarn, nitPasses, nitMinutes, calCandidates, calCmsPasses, calRefinements;
-        WrapPanel customStages, nitLimits, iterationFields;
+            nitShape, nitShapeWarn, wbMinutes, nitMinutes, calCandidates, calCmsPasses, calRefinements;
+        WrapPanel nitLimits, iterationFields;
         TextBlock destination, preview, explanation;
         Button startCal;
         Expander advancedCal, cmsAdvanced;
@@ -80,7 +80,7 @@ namespace D65Cal {
                 goal.High = NitValue(nitHigh);
                 if (goal.Low >= goal.High) throw new FormatException("Il minimo in nit deve essere inferiore al massimo.");
             } else {
-                if (light == LightChoice.Manual) goal.Target = NitValue(nitWhite);
+                goal.Target = NitValue(nitWhite);
                 goal.Tolerance = NitValue(nitTol);
             }
             return goal;
@@ -95,29 +95,15 @@ namespace D65Cal {
             return value;
         }
 
-        void SetDepth() {
-            if (calDepth.SelectedIndex < 0 || calDepth.SelectedIndex == 3) return;
-            var it = AdioIterations.Preset(calDepth.SelectedIndex);
-            updatingPlan = true;
-            try {
-                nitPasses.Text = it.WbPasses.ToString();
-                nitMinutes.Text = it.Minutes.ToString();
-                calCandidates.Text = it.Candidates.ToString();
-                calCmsPasses.Text = it.CmsPasses.ToString();
-                calRefinements.Text = it.Refinements.ToString();
-            } finally { updatingPlan = false; }
-            UpdatePlan();
-        }
-
         AutoCalPlan ReadPlan() {
+            var selection = useTools.IsChecked == true ? calTool : calProfile;
+            var item = selection.SelectedItem as ComboBoxItem;
             return new AutoCalPlan {
-                Profile = (CalProfile)calProfile.SelectedIndex, Solver = (CalEngine)calSolver.SelectedIndex,
+                Profile = item == null || !(item.Tag is CalProfile) ? (CalProfile)(-1) : (CalProfile)item.Tag,
                 Light = (LightChoice)calLight.SelectedIndex, Result = (CalResult)calResult.SelectedIndex,
-                Eotf = stageEotf.IsChecked == true, Wb2 = stageWb.IsChecked == true,
-                Wb20 = stageFine.IsChecked == true, Cms = stageCms.IsChecked == true,
-                RbIterations = calRb.SelectedIndex,
-                Extended = calGrid.SelectedIndex == 0, PostBlack = measureBlack.IsChecked == true,
-                ProbeMap = probeMap.IsChecked == true
+                HdrTone = hdrTone.IsChecked == true, HdrFine = hdrFine.IsChecked == true,
+                RbIterations = calRb.SelectedIndex, Extended = calGrid.SelectedIndex == 0,
+                PostBlack = measureBlack.IsChecked == true, ProbeMap = probeMap.IsChecked == true
             };
         }
 
@@ -173,18 +159,18 @@ namespace D65Cal {
         }
 
         CalibrationOptions OptionsFor(Setup cfg, AutoCalPlan plan) {
-            if (!plan.Experimental && plan.Motor(cfg) == CalEngine.Joint && (plan.HasWb || plan.HasCms)) {
-                plan.Iterations = new AdioIterations {
-                    Candidates = IterationValue(calCandidates, 1, 20), WbPasses = plan.HasWb && !plan.Combined22(cfg) ? IterationValue(nitPasses, 1, 5) : 1,
-                    CmsPasses = plan.HasCms ? IterationValue(calCmsPasses, 1, 5) : 1,
-                    Refinements = IterationValue(calRefinements, 0, 3), Minutes = IterationValue(nitMinutes, 1, 180)
-                };
+            if (!cfg.Hdr && (plan.HasWb || plan.HasCms || plan.UsesGoal(cfg))) {
+                var it = plan.Iterations = new AdioIterations();
+                if (plan.HasWb || plan.HasCms) it.Candidates = IterationValue(calCandidates,1,20);
+                if (plan.HasCms) {
+                    it.CmsPasses = IterationValue(calCmsPasses,1,5);
+                    it.Refinements = IterationValue(calRefinements,0,3);
+                    plan.CmsSettings = ReadCmsControls();
+                }
+                it.Minutes = IterationValue(plan.Profile == CalProfile.Balance ? wbMinutes : nitMinutes,1,180);
             }
-            if (plan.HasCms && plan.Motor(cfg) == CalEngine.Joint) plan.CmsSettings = ReadCmsControls();
             if (plan.UsesGoal(cfg)) plan.Goal = ReadNitGoal(plan.Light);
-            var opts = plan.Build(cfg);
-            if (!plan.Experimental && opts.UseJointWb2 && opts.Nits == null) opts.PreviousMap = previousMap;
-            return opts;
+            return plan.Build(cfg);
         }
 
         string CalDestination() {
@@ -221,49 +207,52 @@ namespace D65Cal {
             if (startCal == null || updatingPlan || running != null) return;
             updatingPlan = true;
             try {
-                ((ComboBoxItem)calProfile.Items[(int)CalProfile.Map]).IsEnabled = !setup.Hdr;
-                if (setup.Hdr && calProfile.SelectedIndex == (int)CalProfile.Map) calProfile.SelectedIndex = (int)CalProfile.Balance;
-                for (int i = (int)CalProfile.OnlyCms; i < calProfile.Items.Count; i++)
-                    ((ComboBoxItem)calProfile.Items[i]).IsEnabled = !setup.Hdr;
-                if (setup.Hdr && calProfile.SelectedIndex >= (int)CalProfile.OnlyCms) calProfile.SelectedIndex = 0;
-                var plan = ReadPlan();
-                if (!plan.HasWb && plan.Solver == CalEngine.Adaptive) { calSolver.SelectedIndex = 0; plan = ReadPlan(); }
-                bool joint = plan.Motor(setup) == CalEngine.Joint;
-                bool canTarget = plan.UsesGoal(setup);
-                bool lightOnly = plan.Profile == CalProfile.OnlyLight;
-                bool probeOnly = plan.Profile == CalProfile.Gamma || (joint && !plan.HasWb && !plan.HasCms && plan.Eotf && !plan.Wb20 && !lightOnly);
-                ((ComboBoxItem)calResult.Items[(int)CalResult.Review]).IsEnabled = plan.CanReview(setup);
-                if (plan.Map || probeOnly || (plan.Result == CalResult.Review && !plan.CanReview(setup)))
+                bool tools = useTools.IsChecked == true;
+                for (int i = 0; i < calTool.Items.Count; i++)
+                    ((ComboBoxItem)calTool.Items[i]).IsEnabled = !setup.Hdr || i == calTool.Items.Count-1;
+                if (setup.Hdr && tools && calTool.SelectedIndex != calTool.Items.Count-1) {
+                    // Switching signal must never turn a diagnostic into a writable WB20 session.
+                    useTools.IsChecked = false;
+                    tools = false;
                     calResult.SelectedIndex = (int)CalResult.Restore;
-                plan = ReadPlan();
-                calResult.IsEnabled = !plan.Map && !probeOnly;
-                Visible(customStages, plan.Profile == CalProfile.Custom);
-                ShowField(calLight, canTarget);
-                ShowField(nitWhite, canTarget && plan.Light == LightChoice.Manual);
-                ShowField(nitLow, canTarget && plan.Light == LightChoice.Range);
-                ShowField(nitHigh, canTarget && plan.Light == LightChoice.Range);
-                bool motor = plan.Profile == CalProfile.Custom || plan.Profile == CalProfile.OnlyCms || plan.HasWb;
-                ((ComboBoxItem)calSolver.Items[(int)CalEngine.Adaptive]).IsEnabled = plan.HasWb;
-                bool combined = plan.Combined22(setup);
-                ShowField(calRb, plan.Experimental || combined);
-                Visible(cmsAdvanced,joint && plan.HasCms);
-                ShowField(calSolver, !plan.Experimental && motor && !setup.Hdr && plan.Profile != CalProfile.Quick && plan.Profile != CalProfile.GammaWb);
-                ShowField(calGrid, (!plan.Experimental && !combined && joint && plan.HasWb) || plan.Map);
-                Visible(probeMap, plan.Map && setup.Hardware);
-                Visible(measureBlack, !plan.Map && !setup.Hdr && setup.RelativeSdr && !setup.OverrideSdrBlack);
-                ShowField(calDepth, !plan.Experimental && joint && (plan.HasWb || plan.HasCms));
-                ShowField(nitPasses, joint && plan.HasWb && !combined);
-                Visible(iterationFields, !plan.Experimental && joint && (plan.HasWb || plan.HasCms));
-                ShowField(calCmsPasses, joint && plan.HasCms);
-                Visible(nitLimits, plan.UsesGoal(setup));
-                ShowField(nitTol, plan.Light != LightChoice.Range);
-                Visible(advancedCal, !setup.Hdr && (plan.Map || joint || (plan.HasWb && plan.Profile != CalProfile.Quick) ||
-                    measureBlack.Visibility == Visibility.Visible));
+                }
+                if (setup.Hdr && !tools) calTool.SelectedIndex = calTool.Items.Count-1;
+                ShowField(calProfile,!tools);
+                ShowField(calTool,tools);
+                var plan = ReadPlan();
+                if (plan.Diagnostic) {
+                    calResult.SelectedIndex = (int)CalResult.Restore;
+                    plan.Result = CalResult.Restore;
+                }
+                calResult.IsEnabled = !plan.Diagnostic;
+                bool light = plan.UsesGoal(setup);
+                bool wb = plan.HasWb && !setup.Hdr, cms = plan.HasCms && !setup.Hdr;
+                ShowField(calLight,light);
+                ShowField(nitWhite,light && plan.Light == LightChoice.Manual);
+                ShowField(nitLow,light && plan.Light == LightChoice.Range);
+                ShowField(nitHigh,light && plan.Light == LightChoice.Range);
+                Visible(hdrTone,setup.Hdr && plan.HasWb);
+                Visible(hdrFine,setup.Hdr && plan.HasWb);
+                ShowField(calRb,wb);
+                Visible(cmsAdvanced,cms);
+                ShowField(calGrid,plan.Map);
+                Visible(probeMap,plan.Map && setup.Hardware);
+                Visible(measureBlack,!plan.Diagnostic && !setup.Hdr && setup.RelativeSdr && !setup.OverrideSdrBlack);
+                Visible(iterationFields,wb || cms || light);
+                ShowField(calCandidates,wb || cms);
+                ShowField(wbMinutes,wb && !cms);
+                ShowField(nitMinutes,cms || light);
+                ShowField(calCmsPasses,cms);
+                ShowField(calRefinements,cms);
+                Visible(nitLimits,light);
+                ShowField(nitTol,plan.Light != LightChoice.Range);
+                Visible(advancedCal,wb || cms || light || plan.Map || (setup.Hdr && plan.HasWb) ||
+                    measureBlack.Visibility == Visibility.Visible);
                 destination.Text = CalDestination();
                 if (setup.Hardware && !setup.PatternOnly && CalBlock(setup) == null)
                     destination.Text += " · scrittura abilitata";
                 destination.Foreground = setup.Hardware ? StudioTheme.Warn : StudioTheme.Accent;
-                startCal.Content = plan.Map ? "Misura e ripristina" : plan.Result == CalResult.Restore
+                startCal.Content = plan.Diagnostic ? "Misura e ripristina" : plan.Result == CalResult.Restore
                     ? "Avvia prova e ripristina" : "Avvia calibrazione";
                 string block = CalBlock(setup);
                 try {
@@ -296,32 +285,32 @@ namespace D65Cal {
             top.Children.Add(header);
 
             var row = new WrapPanel();
-            calProfile = Choice(row, "Profilo", 224, "Solo WB2", "Rapida · WB2 v1.2", "Scala di grigi",
-                "Completa", "Personalizzata", "Mappa WB2 SDR", "WB2 + CMS",
-                "Solo CMS", "Solo luminosità", "Mappa gamma e ombre", "Mappa gamma + WB2", "ADIO 2.2 · WB2 sperimentale");
-            calRb = Choice(row, "Iterazioni RB intermedie", 156, "0", "1", "2", "3", "4");
-            calRb.SelectedIndex = 2;
+            calProfile = Choice(row,"Workflow",166,"Solo WB2","Solo CMS","WB2 + CMS");
+            calTool = Choice(row,"Strumento",214,"Solo luminosità","Mappa WB2 SDR","Mappa gamma e ombre","WB20");
+            var workflows = new[] { CalProfile.Balance, CalProfile.OnlyCms, CalProfile.BalanceCms };
+            var tools = new[] { CalProfile.OnlyLight, CalProfile.Map, CalProfile.Gamma, CalProfile.Wb20 };
+            for (int i = 0; i < workflows.Length; i++) ((ComboBoxItem)calProfile.Items[i]).Tag = workflows[i];
+            for (int i = 0; i < tools.Length; i++) ((ComboBoxItem)calTool.Items[i]).Tag = tools[i];
             calLight = Choice(row, "Luminanza", 206, "Imposta un valore", "Intervallo");
             nitWhite = NumberField(row, "Bianco (nit)", "120");
             nitLow = NumberField(row, "Min (nit)", "110");
             nitHigh = NumberField(row, "Max (nit)", "130");
-            calResult = Choice(row, "Al termine", 209, "Ripristina sempre (Dry-Run)", "Mantieni se conforme",
-                "Chiedi sui compromessi", "Chiedi sempre");
+            calResult = Choice(row,"Al termine",205,"Ripristina (Dry-Run)","Mantieni se conforme","Chiedi conferma");
+            useTools = ToggleField(row,"Strumenti separati");
+            useTools.Checked += (s,e) => calResult.SelectedIndex = 0;
+            useTools.Unchecked += (s,e) => calResult.SelectedIndex = 0;
+            calTool.SelectionChanged += (s,e) => calResult.SelectedIndex = 0;
             top.Children.Add(row);
-            customStages = new WrapPanel();
-            stageEotf = ToggleField(customStages, "Gamma e ombre");
-            stageWb = ToggleField(customStages, "WB 2 punti", true);
-            stageFine = ToggleField(customStages, "WB 20 punti");
-            stageCms = ToggleField(customStages, "CMS 6 assi");
-            top.Children.Add(customStages);
 
             var advanced = new StackPanel();
             var choices = new WrapPanel();
-            calSolver = Choice(choices, "Motore", 165, "ADIO · congiunto", "ADIO v1.2", "Classico");
+            calRb = Choice(choices,"Iterazioni RB",110,"0","1","2","3","4");
+            calRb.SelectedIndex = 2;
+            hdrTone = ToggleField(choices,"Gamma e ombre HDR");
+            hdrFine = ToggleField(choices,"WB20 dopo il WB2");
             calGrid = Choice(choices, "Livelli della mappa", 170, "6 · estesa", "3 · base");
             measureBlack = ToggleField(choices, "Rimisura il nero finale");
             probeMap = ToggleField(choices, "Prova luce ±1 se disponibile");
-            calDepth = Choice(choices, "Ricerca ADIO", 140, "Rapida", "Bilanciata", "Approfondita", "Personalizzata");
             advanced.Children.Add(choices);
             nitLimits = new WrapPanel();
             nitTol = NumberField(nitLimits, "Tolleranza ± nit", "2", 92);
@@ -335,14 +324,10 @@ namespace D65Cal {
             advanced.Children.Add(nitLimits);
             iterationFields = new WrapPanel();
             calCandidates = NumberField(iterationFields, "Candidati per mappa", "8", 124);
-            nitPasses = NumberField(iterationFields, "Passaggi WB2", "3", 92);
-            calCmsPasses = NumberField(iterationFields, "Passaggi CMS", "3", 92);
-            calRefinements = NumberField(iterationFields, "Rifiniture", "1", 78);
-            nitMinutes = NumberField(iterationFields, "Minuti ricerca", "90", 90);
-            foreach (var field in new[] {calCandidates, nitPasses, calCmsPasses, calRefinements, nitMinutes})
-                field.TextChanged += (s,e) => { if (!updatingPlan) calDepth.SelectedIndex = 3; };
-            calDepth.SelectionChanged += (s,e) => SetDepth();
-            calDepth.SelectedIndex = 1;
+            calCmsPasses = NumberField(iterationFields,"Passaggi CMS","3",96);
+            calRefinements = NumberField(iterationFields,"Rifiniture CMS","1",96);
+            wbMinutes = NumberField(iterationFields,"Minuti ricerca WB2","120",110);
+            nitMinutes = NumberField(iterationFields,"Minuti ricerca","90",95);
             advanced.Children.Add(iterationFields);
             cmsAdvanced = BuildCmsControls();
             advanced.Children.Add(cmsAdvanced);

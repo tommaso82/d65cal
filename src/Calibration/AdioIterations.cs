@@ -5,19 +5,11 @@ using System.Linq;
 namespace D65Cal {
     // All limits are ceilings. A fresh model never replenishes the stage budget.
     public sealed class AdioIterations {
-        public int Candidates, WbPasses, CmsPasses, Refinements, Minutes;
-        public static AdioIterations Preset(int index) {
-            switch (index) {
-                case 0: return new AdioIterations { Candidates = 3, WbPasses = 1, CmsPasses = 1, Refinements = 0, Minutes = 30 };
-                case 1: return new AdioIterations { Candidates = 8, WbPasses = 3, CmsPasses = 3, Refinements = 1, Minutes = 90 };
-                case 2: return new AdioIterations { Candidates = 20, WbPasses = 5, CmsPasses = 5, Refinements = 3, Minutes = 180 };
-                default: throw new ArgumentOutOfRangeException("index");
-            }
-        }
+        public int Candidates = 8, CmsPasses = 3, Refinements = 1, Minutes = 90;
         internal AdioIterations Snapshot() {
-            if (Candidates < 1 || Candidates > 20 || WbPasses < 1 || WbPasses > 5 || CmsPasses < 1 ||
+            if (Candidates < 1 || Candidates > 20 || CmsPasses < 1 ||
                 CmsPasses > 5 || Refinements < 0 || Refinements > 3 || Minutes < 1 || Minutes > 180)
-                throw new InvalidOperationException("Limiti ADIO v2.1 non validi.");
+                throw new InvalidOperationException("Limiti ADIO 2.2 non validi.");
             return (AdioIterations)MemberwiseClone();
         }
     }

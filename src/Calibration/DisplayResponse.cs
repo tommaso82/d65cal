@@ -46,14 +46,6 @@ namespace D65Cal {
         }
     }
 
-    // Normal ADIO runs also yield partial observations. Keep exact IRE and the six
-    // controls together so rejected candidates and cross checks can be replayed offline.
-    public sealed class Wb2Sample {
-        public int ReadingId;
-        public string Phase;
-        public double Ire, X, Y, Z;
-        public int[] State;
-    }
 
     public sealed class ResponseSlope {
         public string Control;
@@ -82,7 +74,6 @@ namespace D65Cal {
         public List<string> Skipped = new List<string>();
         public List<ResponseScan> Scans = new List<ResponseScan>();
         public List<ResponseSlope> Jacobian = new List<ResponseSlope>();
-        public List<ColourLink> Links = new List<ColourLink>();
         public List<PredictionCheck> Validation = new List<PredictionCheck>();
         public double MaxReturnUvMilli, MaxReturnYPct;
 

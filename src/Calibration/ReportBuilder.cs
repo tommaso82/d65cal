@@ -25,13 +25,11 @@ namespace D65Cal {
         public double PostRefBlack = double.NaN;
         public SignalAuditResult SignalCheck;
         public DomainVerificationResult DomainVerification;
-        public AdioTelemetry AdioTelemetry;
         public DisplayResponse Response;
         public AdioSession Learning;
         public JointRun Joint;
         public CmsRun Cms;
         public NitRun NitRun;
-        public List<Wb2Sample> Wb2Samples;
         public DomainVerificationResult CandidateGate;
         public string ReviewDecision;
         internal void RebasePre(List<Reading> rows) { series["Prima"] = new List<Reading>(rows); }
@@ -161,7 +159,7 @@ namespace D65Cal {
             if (Joint != null) {
                 try {
                     var json = new JavaScriptSerializer { MaxJsonLength = 8388608 }.Serialize(Joint);
-                    Local.VerifiedOverwrite(FileName(Joint.Experimental == null ? "adio-joint.json" : "adio-2.2.json"), json);
+                    Local.VerifiedOverwrite(FileName("adio-2.2.json"), json);
                 }
                 catch (Exception ex) { Log("Esportazione ADIO WB2 fallita · " + ex.Message); }
             }
@@ -171,20 +169,10 @@ namespace D65Cal {
                 try { Local.VerifiedOverwrite(FileName("candidate-verification.json"), new JavaScriptSerializer().Serialize(CandidateGate.ToDto())); }
                 catch (Exception ex) { Log("Esportazione candidata fallita · " + ex.Message); }
             }
-            if (Wb2Samples != null && Wb2Samples.Count > 0) {
-                try { Local.VerifiedOverwrite(FileName("wb2-samples.json"), new JavaScriptSerializer().Serialize(Wb2Samples)); }
-                catch (Exception ex) { Log("Esportazione campioni WB2 fallita · " + ex.Message); }
-            }
             if (DomainVerification != null) {
                 try {
                     Local.VerifiedOverwrite(FileName("domain-verification.json"),
                         new JavaScriptSerializer().Serialize(DomainVerification.ToDto()));
-                } catch { }
-            }
-            if (AdioTelemetry != null) {
-                try {
-                    Local.VerifiedOverwrite(FileName("adio-telemetry.json"),
-                        new JavaScriptSerializer().Serialize(AdioTelemetry.ToDto()));
                 } catch { }
             }
             var inv = CultureInfo.InvariantCulture;
@@ -260,17 +248,17 @@ namespace D65Cal {
             if (NitRun != null) {
                 var goal = NitRun.Goal;
                 b.Append("<div class='card'><h2>Target SDR · ricerca della luminanza</h2>");
-                b.AppendFormat(inv, "<p>Bianco iniziale {0:F2} nit · obiettivo {1} · avviso fino a {3:F2} nit di scarto · {4} mappe · riferimento {2:F2} nit</p>",
-                    NitRun.InitialWhite, Html(goal.Description()), goal.Target, goal.Warning, NitRun.Maps.Count);
+                b.AppendFormat(inv, "<p>Bianco iniziale {0:F2} nit · obiettivo {1} · avviso fino a {3:F2} nit di scarto · riferimento {2:F2} nit</p>",
+                    NitRun.InitialWhite, Html(goal.Description()), goal.Target, goal.Warning);
                 b.AppendFormat(inv, "<p>Obiettivo / avviso per i grigi · ΔE00 medio {0:F2} / {1:F2} · massimo {2:F2} / {3:F2} · errore EOTF {4:F2}% / {5:F2}%</p>",
                     goal.MeanDe, goal.WarnMeanDe, goal.MaxDe, goal.WarnMaxDe, goal.Eotf, goal.WarnEotf);
                 if (goal.Mode == WhiteMode.Range)
                     b.Append("<p>Il confronto usa lo stesso bianco per entrambe le serie. Il CSV iniziale conserva il riferimento di acquisizione.</p>");
-                b.Append("<table><tr><th>Fase</th><th>Luce</th><th>Bianco in nit</th><th>Scarto in nit</th><th>ΔE00 RMS</th></tr>");
+                b.Append("<table><tr><th>Fase</th><th>Luce</th><th>Bianco in nit</th><th>Scarto in nit</th></tr>");
                 foreach (var x in NitRun.Checks)
-                    b.AppendFormat(inv, "<tr><td>{0}</td><td>{1}</td><td>{2:F2}</td><td>{3:+0.00;-0.00;0}</td><td>{4}</td></tr>",
-                        Html(x.Phase), x.Light, x.White, x.White - goal.Nearest(x.White), x.Points.Count > 1 ? x.RmsDe.ToString("F2", inv) : "—");
-                b.Append("</table><p>Scelta locale · " + Html(NitRun.Best ?? "nessuna") + ". " +
+                    b.AppendFormat(inv, "<tr><td>{0}</td><td>{1}</td><td>{2:F2}</td><td>{3:+0.00;-0.00;0}</td></tr>",
+                        Html(x.Phase), x.Light, x.White, x.White - goal.Nearest(x.White));
+                b.Append("</table><p>" +
                     (NitRun.Accepted ? "Configurazione mantenuta." : NitRun.Restored ? "Backup ripristinato." : "Ripristino non certificato.") + "</p>");
                 foreach (string line in NitRun.Decisions.Concat(NitRun.Verification)) b.Append("<p>" + Html(line) + "</p>");
                 b.Append("</div>");
@@ -294,33 +282,23 @@ namespace D65Cal {
             }
             if (Joint != null) {
                 var j = Joint;
-                var history = NitRun != null ? NitRun.Maps : (j.Earlier ?? new List<JointRun>()).Concat(new[] {j}).ToList();
-                b.Append("<div class='card'><h2>ADIO " + (j.Experimental == null ? "v2.1" : "2.2") + " · selezione WB2</h2>");
-                if (j.Experimental != null) {
-                    b.Append("<p>Valori assoluti in ordine Gain R/G/B e Offset R/G/B. La conferma confronta due misure della stessa configurazione.</p>");
-                    b.AppendFormat(inv, "<p>Luce fissa · iterazioni RB {0}/{1} · verde fisso solo durante RB</p>",
-                        history.Count(h => h.Experimental.RbIndex > 0), j.Experimental.RbLimit);
-                    foreach (var h in history) {
-                        b.AppendFormat(inv, "<p>{0} · {1:F0} s · {2} combinazioni · {3} · {4}</p>",
-                            Html(h.Experimental.Phase), h.Experimental.Seconds, h.Evaluated, Html(h.Reason), Html(h.Experimental.Warning ?? ""));
-                        foreach (var t in h.Trials.Where(x => x.Measurement != null))
-                            b.AppendFormat(inv, "<p>{0} · {1} · ΔE00 RMS previsto {2}, misurato {3:F2} · {4} · {5}</p>",
-                                Html(t.Source), string.Join(", ", h.Controls.Select(k => t.Measurement.State[k])),
-                                t.Empirical ? "—" : t.PredictedDe.ToString("F2", inv), t.MeasuredDe,
-                                Html(t.Outcome) + (t.PredictionFailed ? " · previsione fuori tolleranza" : ""), Html(t.GuardDetail));
-                    }
-                } else {
-                    if (j.Limits != null)
-                        b.AppendFormat(inv, "<p>Limiti · {0} candidati per mappa · {1} passaggi WB2 · {2} rifiniture · {3} minuti</p>",
-                            j.Limits.Candidates, j.Limits.WbPasses, j.Limits.Refinements, j.Limits.Minutes);
-                    foreach (var h in history)
-                        b.AppendFormat(inv, "<p>{0} · {1} candidati · {2} aggiornamenti · {3}</p>",
-                            h.Refinement ? "Rifinitura WB2" : "Passaggio WB2",
-                            h.Trials.Count(t => t.Measurement != null && t.Measurement.Name.StartsWith("Prova")), h.Updates, Html(h.Reason));
+                var history = (j.Earlier ?? new List<JointRun>()).Concat(new[] {j}).ToList();
+                b.Append("<div class='card'><h2>ADIO 2.2 · selezione WB2</h2>");
+                b.Append("<p>Valori assoluti in ordine Gain R/G/B e Offset R/G/B. La conferma confronta due misure della stessa configurazione.</p>");
+                b.AppendFormat(inv, "<p>Luce fissa · iterazioni RB {0}/{1} · verde fisso solo durante RB</p>",
+                    history.Count(h => h.Experimental.RbIndex > 0), j.Experimental.RbLimit);
+                foreach (var h in history) {
+                    b.AppendFormat(inv, "<p>{0} · {1:F0} s · {2} combinazioni · {3} · {4}</p>",
+                        Html(h.Experimental.Phase), h.Experimental.Seconds, h.Evaluated, Html(h.Reason), Html(h.Experimental.Warning ?? ""));
+                    foreach (var t in h.Trials.Where(x => x.Measurement != null))
+                        b.AppendFormat(inv, "<p>{0} · {1} · ΔE00 RMS previsto {2}, misurato {3:F2} · {4} · {5}</p>",
+                            Html(t.Source), string.Join(", ", h.Controls.Select(k => t.Measurement.State[k])),
+                            t.Empirical ? "—" : t.PredictedDe.ToString("F2", inv), t.MeasuredDe,
+                            Html(t.Outcome) + (t.PredictionFailed ? " · previsione fuori tolleranza" : ""), Html(t.GuardDetail));
                 }
                 b.Append("<h3>Ultima mappa WB2</h3>");
                 b.AppendFormat(inv, "<p>{0} · {1} configurazioni di mappatura · {2} combinazioni esaminate, incluse le rivalutazioni.</p>",
-                    j.Reused ? "Mappa precedente riconfermata" : "Mappa della sessione", j.MappingTrials, j.Evaluated);
+                    j.Reused ? "Pendenze della prima mappa" : "Mappa della sessione", j.MappingTrials, j.Evaluated);
                 if (j.Controls != null) b.Append("<p>Ordine delle variazioni in tacche · " + Html(string.Join(", ", j.Controls)) + "</p>");
                 if (j.Trials.Count > 0) {
                     b.AppendFormat(inv, "<p>Stato iniziale · ΔE00 RMS {0:F2} · errore cromatico {1:F2} m-u′v′ · punteggio {2:F2}. Punteggi più bassi indicano errori minori.</p>", j.InitialDe, j.InitialUv, j.InitialScore);
@@ -440,62 +418,6 @@ namespace D65Cal {
                             Html(lv.Name), lv.TargetY0, lv.MeasuredYPre, lv.MeasuredYPost, lv.TotalErrPrePct, lv.TotalErrPostPct, lv.PureEotfErrPostPct);
                     }
                     b.Append("</table>");
-                }
-                b.Append("</div>");
-            }
-
-            if (AdioTelemetry != null) {
-                var at = AdioTelemetry;
-                b.Append("<div class='card'><h2>Telemetria " + Html(at.Algorithm) + " · Stop: <span class='badge'>" + Html(at.OverallStopReason.ToString()) + "</span></h2>");
-                b.Append("<div class='kpis'>");
-                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Prove Candidate (Acc/Rif/Drop)</div><div class='val'>{0} ({1}/{2}/{3})</div></div>",
-                    at.CandidateProbes, at.AcceptedMoves, at.RejectedMoves, at.UnstableDrops);
-                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Letture Patch (Base/W100) · Scritture</div><div class='val'>{0} ({1}/{2}) · {3} reg</div></div>",
-                    at.PatchReads, at.BaselineAndCrossReads, at.White100Reads, at.ActualRegisterWrites);
-                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>{0:0}% IRE ({4}) · Δu'v' / ΔY_pre / eY_ref</div><div class='val'>{1:F2} → {2:F2} · {3:+0.00;-0.00;0.00}% / {5:+0.00;-0.00;0.00}%</div></div>",
-                    at.HighIre, at.InitialUv80Milli, at.FinalUv80Milli, at.FinalDriftY80Pct, Html(at.HighLocalGuardMode.ToString()), at.FinalErrYRef80Pct);
-                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>{0:0}% IRE ({4}) · Δu'v' / ΔY_pre / eY_ref</div><div class='val'>{1:F2} → {2:F2} · {3:+0.00;-0.00;0.00}% / {5:+0.00;-0.00;0.00}%</div></div>",
-                    at.LowIre, at.InitialUv30Milli, at.FinalUv30Milli, at.FinalDriftY30Pct, Html(at.LowLocalGuardMode.ToString()), at.FinalErrYRef30Pct);
-                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Cicli Gain/Offset · Recuperi · Scarti W100</div><div class='val'>{0} · {1} · {2}</div></div>",
-                    at.Cycles, at.Recoveries, at.WhiteRejections);
-                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Prove con modello riutilizzato · Scarti modello</div><div class='val'>{0} · {1}</div></div>",
-                    at.WarmProbes, at.WarmFallbacks);
-                // Only the confirmed white belongs in the summary, including after recovery.
-                bool validWhite = at.White100Reads > 0 && at.InitialWhiteNit > 0 && at.FinalWhiteNit > 0
-                    && !double.IsInfinity(at.InitialWhiteNit) && !double.IsInfinity(at.FinalWhiteNit)
-                    && !double.IsNaN(at.DeltaWhitePct) && !double.IsInfinity(at.DeltaWhitePct);
-                string whiteSummary = validWhite
-                    ? string.Format(inv, "{0:F2} → {1:F2} nit ({2:+0.00;-0.00;0.00}%)",
-                        at.InitialWhiteNit, at.FinalWhiteNit, at.DeltaWhitePct)
-                    : "N/D";
-                b.Append("<div class='kpi'><div class='lbl'>ΔW100 · riferimento → fine WB2</div><div class='val'>" + whiteSummary + "</div></div>");
-                b.Append("</div>");
-                b.AppendFormat(inv, "<p style='color:#95aac0;font-size:12px;margin:4px 0 8px'>Verde condizionale High: <strong>{0}</strong> ({1}) · Low: <strong>{2}</strong> ({3}) · Secante fallback: <strong>{4}</strong></p>",
-                    at.HighGreenActivated ? "ATTIVO" : "no", Html(at.HighGreenTrigger.ToString()),
-                    at.LowGreenActivated ? "ATTIVO" : "no", Html(at.LowGreenTrigger.ToString()),
-                    at.UsedSecantFallback ? "sì" : "no");
-                if (at.Moves != null && at.Moves.Count > 0) {
-                    b.Append("<p>Errore vettoriale in millesimi di u′v′ tra spostamento previsto e osservato. Allineamento +1 concorde, 0 ortogonale, −1 opposto. Il trattino indica un dato non calcolabile.</p>");
-                    b.Append("<div style='overflow-x:auto'><table><tr><th>#</th><th>Fase</th><th>Tipo</th><th>Candidato</th><th>u'v' Prima</th><th>Predetto</th><th>Osservato</th><th>ΔY_pre</th><th>eY_ref</th><th>W100 nit</th><th>RMS WB2</th><th>Errore vett.</th><th>Allineamento</th><th>ρ</th><th>Δ</th><th>Esito</th></tr>");
-                    foreach (var m in at.Moves) {
-                        string st = m.StateCandidate != null && m.StateCandidate.Length == 6
-                            ? string.Format(inv, "G({0},{1},{2}) O({3},{4},{5})", m.StateCandidate[0], m.StateCandidate[1], m.StateCandidate[2], m.StateCandidate[3], m.StateCandidate[4], m.StateCandidate[5])
-                            : "—";
-                        b.AppendFormat(inv, "<tr><td>{0}</td><td>{1}</td><td>{2}</td><td style='text-align:left'>{3}</td><td>{4:F2}</td><td>{5}</td><td>{6}</td><td>{7}</td><td>{8}</td><td>{15}</td><td>{16}</td><td>{9}</td><td>{10}</td><td>{11}</td><td>{12}</td><td style='text-align:left' class='{13}'>{14}</td></tr>",
-                            m.MoveIndex, Html(m.Phase), Html(m.Kind), Html(st), m.BeforeUvMilli,
-                            double.IsNaN(m.PredictedUvMilli) ? "—" : m.PredictedUvMilli.ToString("F2", inv),
-                            double.IsNaN(m.ObservedUvMilli) ? "—" : m.ObservedUvMilli.ToString("F2", inv),
-                            double.IsNaN(m.ObservedDriftYPct) ? "—" : m.ObservedDriftYPct.ToString("+0.00;-0.00;0.00", inv) + "%",
-                            double.IsNaN(m.ObservedErrYRefPct) ? "—" : m.ObservedErrYRefPct.ToString("+0.00;-0.00;0.00", inv) + "%",
-                            double.IsNaN(m.VectorCoherenceError) ? "—" : m.VectorCoherenceError.ToString("F3", inv),
-                            double.IsNaN(m.CosineAlignment) ? "—" : m.CosineAlignment.ToString("+0.000;-0.000;0.000", inv),
-                            double.IsNaN(m.TrustRatioRho) ? "—" : m.TrustRatioRho.ToString("F2", inv),
-                            m.TrustRadiusDelta,
-                            m.Accepted ? "good" : "warn", Html(m.Reason),
-                            double.IsNaN(m.WhiteNit) ? "—" : m.WhiteNit.ToString("F2", inv),
-                            double.IsNaN(m.JointUvMilli) ? "—" : m.JointUvMilli.ToString("F3", inv));
-                    }
-                    b.Append("</table></div>");
                 }
                 b.Append("</div>");
             }
