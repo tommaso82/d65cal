@@ -1,6 +1,6 @@
 # D65Cal
 
-**D65Cal** is an open-source, native Windows x64 desktop application for **SDR and HDR10 display metrology and calibration**, built with pure WPF (.NET Framework 4.8), DirectX 11 / DXGI 10-bit pattern generation, ArgyllCMS meter integration, and direct LAN TV control (starting with Samsung IP Remote on port 1516, targeting QE65Q90T, hardware validation pending for this revision).
+**D65Cal** is a source-available, native Windows x64 desktop application for **SDR and HDR10 display metrology and calibration**, built with pure WPF (.NET Framework 4.8), DirectX 11 / DXGI 10-bit pattern generation, ArgyllCMS meter integration, and direct LAN TV control (starting with Samsung IP Remote on port 1516, targeting QE65Q90T, hardware validation pending for this revision).
 
 No browser wrapper, no local web server, no external installer dependencies — compiles directly to a single portable executable (`D65Cal.exe`) using the stock Windows `.NET Framework 4.8` compiler (`csc.exe`).
 
@@ -120,8 +120,8 @@ Test.exe --render
 
 ## License & Attribution
 
-Copyright (C) 2026 **tommaso82**
+Copyright (C) 2026 **tommaso82** — `SPDX-License-Identifier: PolyForm-Strict-1.0.0`
 
-This program is free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version**.
+D65Cal is released under the **[PolyForm Strict License 1.0.0](https://polyformproject.org/licenses/strict/1.0.0)** — free for personal and noncommercial use (enthusiasts, research, study, and noncommercial organizations). Commercial use, redistribution, and derivative works are not permitted under this license without explicit written permission from the author.
 
-See [LICENSE](LICENSE) for the full GPL-3.0 license text. Any redistribution or derivative work must preserve copyright attribution and remain licensed under GPL-3.0.
+See [LICENSE](LICENSE) for the full license text. Optional external tools downloaded separately by the user (such as ArgyllCMS `spotread.exe`, neither bundled nor linked) remain governed by their respective licenses.
