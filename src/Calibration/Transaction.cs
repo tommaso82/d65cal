@@ -35,11 +35,16 @@ namespace D65Cal {
     internal interface ICmsMode { void RestoreColourMode(); }
     internal interface IWb20Mode { void RestoreWb20Mode(); }
     internal interface ILightState { int? InitialLight { get; } }
+    internal interface IBatchControls {
+        int ChangeWb20Node(int node, int? targetR, int? targetG, int? targetB);
+        int ChangeWb2Batch(int?[] targets6);
+    }
 
     public sealed class Transaction {
         readonly IControls tv;
         readonly string context;
         readonly Action<string> log;
+        readonly bool allowPartialRestore;
         public readonly int[] Original;
         public bool LastRestoreCertified { get; private set; }
         public RestoreCertificationLevel LastRestoreLevel { get; private set; }
@@ -55,6 +60,7 @@ namespace D65Cal {
             tv = t;
             context = expected;
             log = logger;
+            allowPartialRestore = opts != null && opts.SkipPreCalBackup;
             string journalPath = "";
             if (!string.IsNullOrEmpty(file)) {
                 string dir = Path.GetDirectoryName(file);
@@ -98,6 +104,86 @@ namespace D65Cal {
             tv.Change(i, v);
             last[i] = v;
             Check();
+        }
+
+        // Batch-verified write for an entire WB20 node (R, G, B): runs Check() once before and after the node
+        // instead of 2x per channel, delegating to IBatchControls when supported by the adapter.
+        internal int SetWb20Node(int node, int? targetR, int? targetG, int? targetB) {
+            if (node < 0 || node >= 20 || 26 + node * 3 + 2 >= last.Length)
+                throw new ArgumentOutOfRangeException("node");
+            Check();
+            int?[] req = { targetR, targetG, targetB };
+            var eff = new int?[3];
+            int count = 0;
+            for (int ch = 0; ch < 3; ch++) {
+                if (!req[ch].HasValue) continue;
+                int idx = 26 + node * 3 + ch;
+                int v = req[ch].Value;
+                if (v < tv.MinBound(idx) || v > tv.MaxBound(idx))
+                    throw new ArgumentOutOfRangeException("v", "Valore fuori limiti per " + VirtualTv.Label(idx));
+                if (last[idx] == v) continue;
+                eff[ch] = v;
+                count++;
+            }
+            if (count == 0) return 0;
+
+            var batch = tv as IBatchControls;
+            if (batch != null) {
+                for (int ch = 0; ch < 3; ch++) {
+                    if (!eff[ch].HasValue) continue;
+                    int idx = 26 + node * 3 + ch;
+                    if (log != null)
+                        log((tv.IsRealHardware ? "TV · " : "SIM · ") + VirtualTv.Label(idx) + " " + last[idx] + " → " + eff[ch].Value);
+                }
+                int wrote = batch.ChangeWb20Node(node, eff[0], eff[1], eff[2]);
+                for (int ch = 0; ch < 3; ch++) {
+                    if (eff[ch].HasValue) last[26 + node * 3 + ch] = eff[ch].Value;
+                }
+                Check();
+                return wrote;
+            }
+            for (int ch = 0; ch < 3; ch++) {
+                if (eff[ch].HasValue) Set(26 + node * 3 + ch, eff[ch].Value);
+            }
+            return count;
+        }
+
+        // Batch-verified write for up to 6 WB2 channels in a single WB2PointControl RPC when supported.
+        internal int SetWb2Batch(int?[] targets6) {
+            if (targets6 == null || targets6.Length != 6)
+                throw new ArgumentException("Attesi 6 canali WB2.");
+            Check();
+            var eff = new int?[6];
+            int count = 0;
+            for (int i = 0; i < 6; i++) {
+                if (!targets6[i].HasValue) continue;
+                int v = targets6[i].Value;
+                if (v < tv.MinBound(i) || v > tv.MaxBound(i))
+                    throw new ArgumentOutOfRangeException("v", "Valore fuori limiti per " + VirtualTv.Label(i));
+                if (last[i] == v) continue;
+                eff[i] = v;
+                count++;
+            }
+            if (count == 0) return 0;
+
+            var batch = tv as IBatchControls;
+            if (batch != null) {
+                for (int i = 0; i < 6; i++) {
+                    if (!eff[i].HasValue) continue;
+                    if (log != null)
+                        log((tv.IsRealHardware ? "TV · " : "SIM · ") + VirtualTv.Label(i) + " " + last[i] + " → " + eff[i].Value);
+                }
+                int wrote = batch.ChangeWb2Batch(eff);
+                for (int i = 0; i < 6; i++) {
+                    if (eff[i].HasValue) last[i] = eff[i].Value;
+                }
+                Check();
+                return wrote;
+            }
+            for (int i = 0; i < 6; i++) {
+                if (eff[i].HasValue) Set(i, eff[i].Value);
+            }
+            return count;
         }
 
         // Activates CMS Custom or WB20 On BEFORE optimizing those stages, reads real stored TV values into
@@ -150,7 +236,8 @@ namespace D65Cal {
             var real = tv as IVerifiedControlSession;
             last = (int[])(real == null ? tv.Snapshot() : real.RestoredSnapshot).Clone();
             LastRestoreLevel = real != null ? real.Certification : RestoreCertificationLevel.NotCertified;
-            LastRestoreCertified = LastRestoreLevel == RestoreCertificationLevel.FullCertified;
+            LastRestoreCertified = LastRestoreLevel == RestoreCertificationLevel.FullCertified ||
+                (allowPartialRestore && LastRestoreLevel == RestoreCertificationLevel.PartialCertified);
             if (!LastRestoreCertified) throw new IOException("Rollback hardware senza verifica integrale.");
         }
 

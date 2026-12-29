@@ -20,6 +20,8 @@ namespace D65Cal {
     public sealed class JointRun {
         public Wb22Step Experimental;
         internal V[][] FittedSlopes, MinusSlopes, PlusSlopes;
+        internal bool[] PositiveVerified;
+        internal int[] PositiveCeiling;
         public string[] Controls;
         public DisplayResponse Profile;
         public bool Reused, Selected, Unreliable, AtTarget, DirectSelection;
@@ -41,6 +43,8 @@ namespace D65Cal {
     // One local, discrete search. Supports both exact small-box enumeration and
     // multi-scale trust-region Gauss-Newton with directional slopes.
     internal sealed class JointWb2 {
+        internal const int MaxPositiveGainAllowance = 6;
+
         readonly Setup setup;
         readonly AdioGuards guards;
         readonly ResponseAxis[] axes;
@@ -54,10 +58,13 @@ namespace D65Cal {
         readonly CancellationToken stop;
         readonly HashSet<string> visited = new HashSet<string>(StringComparer.Ordinal);
         readonly int[] actual, lo, hi, initialNative;
+        readonly bool[] positiveVerified = new bool[3];
+        readonly int[] positiveCeiling = { int.MaxValue, int.MaxValue, int.MaxValue };
         readonly long combinations;
         readonly Score initial;
         readonly double startingLoss;
-        readonly bool restricted, multiScale, allowDirect;
+        readonly bool restricted, multiScale, allowDirect, finalRgb;
+        readonly Action<int?[]> applyWb2Batch;
 
         struct Score {
             public double Loss, De, Uv;
@@ -81,14 +88,47 @@ namespace D65Cal {
         public JointWb2(Setup cfg, AdioGuards limits, ResponseAxis[] controls, int[] grid,
             JointRun trace, CancellationToken token, ResponseScan previousBest = null,
             V[][] fitted = null, V[][] fittedMinus = null, V[][] fittedPlus = null,
-            int[] initialState = null, bool allowDirectSelection = false) {
+            int[] initialState = null, bool allowDirectSelection = false,
+            bool[] priorPositiveVerified = null, int[] priorPositiveCeiling = null,
+            Action<int?[]> batchApply = null) {
             restricted = trace.Experimental != null && trace.Experimental.Restricted;
+            finalRgb = trace.Experimental != null && trace.Experimental.FinalRgb;
+            applyWb2Batch = batchApply;
             int trust = trace.Experimental != null ? trace.Experimental.TrustRadius : 0;
             multiScale = trust > 0;
             allowDirect = allowDirectSelection;
             setup = cfg; guards = limits; axes = controls; levels = grid; run = trace; stop = token;
             run.TrustRadius = trust;
             initialNative = initialState;
+            for (int k = 0; k < 3; k++) {
+                if (priorPositiveVerified != null && k < priorPositiveVerified.Length && priorPositiveVerified[k])
+                    positiveVerified[k] = true;
+                if (priorPositiveCeiling != null && k < priorPositiveCeiling.Length)
+                    positiveCeiling[k] = Math.Min(positiveCeiling[k], priorPositiveCeiling[k]);
+            }
+            if (run.Profile != null && run.Profile.Jacobian != null) {
+                var baseScan = run.Profile.Scans != null && run.Profile.Scans.Count > 0 ? run.Profile.Scans[0] : null;
+                for (int k = 0; k < 3 && k < axes.Length; k++) {
+                    int probedCenter = axes[k].Center;
+                    if (baseScan != null && baseScan.State != null && baseScan.State.ContainsKey(axes[k].Id))
+                        probedCenter = baseScan.State[axes[k].Id];
+                    bool sawPosVerified = false, sawPosClipped = false;
+                    foreach (var sl in run.Profile.Jacobian) {
+                        if (sl.Control != axes[k].Id) continue;
+                        sawPosVerified |= sl.PositiveVerified;
+                        sawPosClipped |= sl.PositiveClipped;
+                    }
+                    if (sawPosClipped) {
+                        positiveCeiling[k] = Math.Min(positiveCeiling[k], probedCenter);
+                        int baseCap = initialNative != null && k < initialNative.Length ? Math.Max(0, initialNative[k]) : 0;
+                        if (positiveCeiling[k] <= baseCap) positiveVerified[k] = false;
+                    } else if (sawPosVerified) {
+                        positiveVerified[k] = true;
+                    }
+                }
+            }
+            run.PositiveVerified = (bool[])positiveVerified.Clone();
+            run.PositiveCeiling = (int[])positiveCeiling.Clone();
             whiteIndex = Array.IndexOf(levels, 100);
             if (whiteIndex < 0) whiteIndex = levels.Length - 1;
             actual = new int[axes.Length];
@@ -142,8 +182,14 @@ namespace D65Cal {
                     } else {
                         lo[j] = Math.Max(axes[j].Min - axes[j].Center, -box);
                         int maxHi = axes[j].Max - axes[j].Center;
-                        if (setup.Hardware && initialNative != null && j < 3 && j < initialNative.Length)
-                            maxHi = Math.Min(maxHi, Math.Max(0, initialNative[j]) - axes[j].Center);
+                        if (setup.Hardware && initialNative != null && j < 3 && j < initialNative.Length) {
+                            int baseCap = Math.Max(0, initialNative[j]);
+                            int allowedTop = positiveVerified[j]
+                                ? Math.Min(baseCap + MaxPositiveGainAllowance, positiveCeiling[j])
+                                : baseCap;
+                            if (allowedTop < axes[j].Center) allowedTop = axes[j].Center;
+                            maxHi = Math.Min(maxHi, allowedTop - axes[j].Center);
+                        }
                         hi[j] = Math.Min(maxHi, box);
                     }
                 } else {
@@ -173,16 +219,49 @@ namespace D65Cal {
             return Math.Max(0.08, 50 * point.SigmaY / point.Y);
         }
 
-        bool IsPassiveGain(int[] delta) {
-            if (initialNative == null || axes.Length < 3) return false;
+        bool IsPassiveGain(int[] delta, double dwW0Pct, ResponseScan scan = null) {
+            if (initialNative == null || axes.Length < 3 || dwW0Pct > 1e-6) return false;
             bool anyReduced = false;
-            for (int k = 0; k < 3; k++) {
-                int v = axes[k].Center + (delta == null ? 0 : delta[k]);
+            for (int k = 0; k < 3 && k < initialNative.Length; k++) {
+                int v;
+                if (delta != null) v = axes[k].Center + delta[k];
+                else if (scan != null && scan.State != null && scan.State.TryGetValue(axes[k].Id, out v)) { }
+                else v = axes[k].Center;
                 int cap = Math.Max(0, initialNative[k]);
-                if (v > cap) return false;
+                if (v > cap) {
+                    bool nonBoostingWhite = plusSlopes[whiteIndex][k].Norm > 0 && plusSlopes[whiteIndex][k].Y <= 0.0;
+                    bool allowedPos = v <= cap + MaxPositiveGainAllowance &&
+                        v <= positiveCeiling[k] &&
+                        (positiveVerified[k] || nonBoostingWhite);
+                    if (!allowedPos) return false;
+                }
                 if (v < initialNative[k]) anyReduced = true;
             }
             return anyReduced;
+        }
+
+        bool IsDegenerateCommonModeGain(int[] delta, Score score) {
+            if (!finalRgb || axes.Length < 3 || delta == null || delta.Length < 3) return false;
+            if (delta[0] == 0 || delta[0] != delta[1] || delta[1] != delta[2]) return false;
+            Score refScore;
+            bool anyOther = false;
+            for (int j = 3; j < delta.Length; j++) if (delta[j] != 0) { anyOther = true; break; }
+            if (!anyOther) {
+                refScore = initial;
+            } else {
+                var noCm = (int[])delta.Clone();
+                noCm[0] = 0; noCm[1] = 0; noCm[2] = 0;
+                var noCmPred = new V[levels.Length];
+                for (int i = 0; i < levels.Length; i++) {
+                    double unusedVar;
+                    noCmPred[i] = PredictPoint(i, noCm, out unusedVar);
+                }
+                refScore = Evaluate(noCmPred, noCm);
+                if (!refScore.Allowed) return false;
+            }
+            double deMin = Math.Max(0.10, margin);
+            double uvMin = Math.Max(0.25, 2.0 * margin);
+            return (refScore.De - score.De) < deMin || (refScore.Uv - score.Uv) < uvMin;
         }
 
         V PredictPoint(int levelIdx, int[] delta, out double stepVariance) {
@@ -206,7 +285,7 @@ namespace D65Cal {
             if (!(w > 5) || Math.Abs(w / start - 1) > 0.15) return new Score();
             double dwW0Pct = 100.0 * (w / setup.EffectiveWhite - 1.0);
             if (multiScale) {
-                bool passive = IsPassiveGain(delta);
+                bool passive = IsPassiveGain(delta, dwW0Pct, scan);
                 double minW = passive ? -9.8 : -4.8;
                 if (dwW0Pct < minW || dwW0Pct > 4.5) return new Score();
             }
@@ -257,7 +336,10 @@ namespace D65Cal {
                     l1 += Math.Abs(tot - initialNative[j]);
                     if (j < 3) {
                         int cap = Math.Max(0, initialNative[j]);
-                        if (tot > cap) posGain += (tot - cap);
+                        if (tot > cap) {
+                            bool nonBoostingWhite = plusSlopes[whiteIndex][j].Norm > 0 && plusSlopes[whiteIndex][j].Y <= 0.0;
+                            if (!nonBoostingWhite) posGain += (tot - cap);
+                        }
                     }
                 }
                 reg += 0.012 * posGain + 0.0012 * l1;
@@ -341,11 +423,15 @@ namespace D65Cal {
                         double[] diff = { (tgt.X - origin[i].X) * ws, (tgt.Y - origin[i].Y) * ws, (tgt.Z - origin[i].Z) * ws };
                         for (int c = 0; c < 3; c++) {
                             for (int j = 0; j < n; j++) {
-                                V sj = (minusSlopes[i][j] + plusSlopes[i][j]) * 0.5;
+                                V sj = hi[j] <= 0 ? minusSlopes[i][j]
+                                     : lo[j] >= 0 ? plusSlopes[i][j]
+                                     : (minusSlopes[i][j] + plusSlopes[i][j]) * 0.5;
                                 double aij = (c == 0 ? sj.X : c == 1 ? sj.Y : sj.Z) * ws;
                                 ATb[j] += aij * diff[c];
                                 for (int k = 0; k < n; k++) {
-                                    V sk = (minusSlopes[i][k] + plusSlopes[i][k]) * 0.5;
+                                    V sk = hi[k] <= 0 ? minusSlopes[i][k]
+                                         : lo[k] >= 0 ? plusSlopes[i][k]
+                                         : (minusSlopes[i][k] + plusSlopes[i][k]) * 0.5;
                                     double aik = (c == 0 ? sk.X : c == 1 ? sk.Y : sk.Z) * ws;
                                     ATA[j, k] += aij * aik;
                                 }
@@ -407,7 +493,7 @@ namespace D65Cal {
                         variance += sv;
                     }
                     var sc = Evaluate(pArr, d);
-                    double c = (!sc.Allowed || !(sc.De < initial.De && sc.Uv < initial.Uv))
+                    double c = (!sc.Allowed || !(sc.De < initial.De && sc.Uv < initial.Uv) || IsDegenerateCommonModeGain(d, sc))
                         ? 1e9
                         : CandidateCost(sc, d, variance, changed);
                     cached = Tuple.Create(sc, c, pArr);
@@ -504,7 +590,7 @@ namespace D65Cal {
                     variance += sv;
                 }
                 var score = Evaluate(pred, delta);
-                if (!score.Allowed || !(score.De < initial.De && score.Uv < initial.Uv)) continue;
+                if (!score.Allowed || !(score.De < initial.De && score.Uv < initial.Uv) || IsDegenerateCommonModeGain(delta, score)) continue;
                 double cost = CandidateCost(score, delta, variance, changed);
                 ConsiderCandidate(delta, pred, score, cost, best, ref rank, ref result);
             }
@@ -513,6 +599,20 @@ namespace D65Cal {
         }
 
         void Apply(int[] d) {
+            if (applyWb2Batch != null && axes.Length == 6) {
+                var targets6 = new int?[6];
+                bool any = false;
+                for (int j = 0; j < 6; j++) {
+                    stop.ThrowIfCancellationRequested();
+                    if (actual[j] == d[j]) continue;
+                    targets6[j] = axes[j].Center + d[j];
+                    any = true;
+                }
+                if (!any) return;
+                applyWb2Batch(targets6);
+                for (int j = 0; j < 6; j++) actual[j] = d[j];
+                return;
+            }
             for (int j = 0; j < axes.Length; j++) {
                 stop.ThrowIfCancellationRequested();
                 if (actual[j] == d[j]) continue;

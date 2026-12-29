@@ -366,6 +366,7 @@ namespace D65Cal {
         }
 
         void RestorePreCms(Transaction tx, int[] state, string reason) {
+            if (OnEnterTvIoStandby != null) OnEnterTvIoStandby();
             var run = LastCms;
             for (int i = 0; i < 18; i++) CmsWrite(tx,state,8+i,run.Initial[i]);
             tx.EndCms();
@@ -407,6 +408,7 @@ namespace D65Cal {
             }
             var beforeMode = run.BeforeMode = CmsRead(tx, colors, "prima della modalità CMS");
             CmsReady(tx);
+            if (OnEnterTvIoStandby != null) OnEnterTvIoStandby();
             tx.PrepareStage(false, true);
             var snapshot = tv.Snapshot();
             if (snapshot.Length != state.Length || !SameCmsContext(snapshot,state))

@@ -13,7 +13,7 @@ namespace D65Cal {
         internal CalProfile Profile;
         internal LightChoice Light;
         internal CalResult Result;
-        internal bool Extended, ProbeMap, PostBlack, HdrTone, HdrFine, AdioWb20, Wb20Include5Pct;
+        internal bool Extended, ProbeMap, PostBlack, HdrTone, HdrFine, AdioWb20, Wb20Include5Pct, SkipPreCalBackup;
         internal NitGoal Goal;
         internal AdioIterations Iterations;
         internal CmsPolicy CmsSettings = new CmsPolicy();
@@ -60,7 +60,8 @@ namespace D65Cal {
                 LightOnly = Profile == CalProfile.OnlyLight,
                 MeasurePostBlack = !Diagnostic && !cfg.Hdr && cfg.RelativeSdr && !cfg.OverrideSdrBlack && PostBlack,
                 DryRun = Diagnostic || Result == CalResult.Restore,
-                AskBeforeKeep = !Diagnostic && Result == CalResult.Ask
+                AskBeforeKeep = !Diagnostic && Result == CalResult.Ask,
+                SkipPreCalBackup = !Diagnostic && !UsesGoal(cfg) && cfg.Hardware && SkipPreCalBackup
             };
             if (o.JointSession) {
                 var limits = Iterations ?? new AdioIterations { Minutes = (HasWb || useAdioWb20) && !HasCms ? 120 : 90 };
@@ -87,7 +88,7 @@ namespace D65Cal {
         }
 
         internal string Summary(Setup cfg, CalibrationOptions o) {
-            var steps = new List<string> { "Backup" };
+            var steps = new List<string> { o.SkipPreCalBackup ? "Backup veloce (griglie saltate)" : "Backup" };
             if (!Map) steps.Add("misure iniziali");
             var g = o.Nits;
             if (g != null) steps.Add("luce ±" + NitGoal.Travel + " tacche");
@@ -127,8 +128,12 @@ namespace D65Cal {
             }
             string target = cfg.Hdr ? "HDR10 · PQ" : "SDR · D65 · " + cfg.GammaShortLabel;
             string warn5 = (o.UseJointWb20 && o.Wb20Include5Pct) ? MeterGuidance.Wb20Node5PctWarning(cfg.Meter) : null;
+            string warnFast = o.SkipPreCalBackup
+                ? "Backup integrale pre-AutoCal saltato (modalità veloce): nessuna scansione 60+18 celle; rollback locale sui soli controlli modificati."
+                : null;
             return target + (details.Count == 0 ? "" : " · " + string.Join(" · ",details)) + "\n" + string.Join(" → ", steps) +
-                (string.IsNullOrEmpty(warn5) ? "" : "\n⚠ " + warn5);
+                (string.IsNullOrEmpty(warn5) ? "" : "\n⚠ " + warn5) +
+                (string.IsNullOrEmpty(warnFast) ? "" : "\n⚠ " + warnFast);
         }
     }
 }

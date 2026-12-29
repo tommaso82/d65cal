@@ -9,7 +9,7 @@ using System.Windows.Controls;
 namespace D65Cal {
     public sealed partial class MainWindow {
         ComboBox calProfile, calTool, calLight, calResult, calGrid, calRb;
-        CheckBox useTools, hdrTone, hdrFine, sdrWb20, adioWb20Tool, wb20Include5, probeMap, measureBlack;
+        CheckBox useTools, hdrTone, hdrFine, sdrWb20, adioWb20Tool, wb20Include5, probeMap, measureBlack, skipPreCalBackup;
         string lastWb20MeterHint;
         TextBox nitWhite, nitLow, nitHigh, nitTol, nitWarn, nitMean, nitMeanWarn, nitMax, nitMaxWarn,
             nitShape, nitShapeWarn, wbMinutes, nitMinutes, calCandidates, calCmsPasses, calRefinements;
@@ -110,6 +110,7 @@ namespace D65Cal {
                 HdrTone = hdrTone.IsChecked == true, HdrFine = hdrFine.IsChecked == true,
                 AdioWb20 = adio20,
                 Wb20Include5Pct = wb20Include5 != null && wb20Include5.IsChecked == true,
+                SkipPreCalBackup = skipPreCalBackup != null && skipPreCalBackup.IsChecked == true,
                 RbIterations = calRb.SelectedIndex, Extended = calGrid.SelectedIndex == 0,
                 PostBlack = measureBlack.IsChecked == true, ProbeMap = probeMap.IsChecked == true
             };
@@ -258,6 +259,7 @@ namespace D65Cal {
                 ShowField(calGrid,plan.Map);
                 Visible(probeMap,plan.Map && setup.Hardware);
                 Visible(measureBlack,!plan.Diagnostic && !setup.Hdr && setup.RelativeSdr && !setup.OverrideSdrBlack);
+                Visible(skipPreCalBackup,setup.Hardware && !plan.Diagnostic && !light);
                 Visible(iterationFields,wb || adio20 || cms || light);
                 ShowField(calCandidates,wb || cms);
                 ShowField(wbMinutes,(wb || adio20) && !cms);
@@ -267,7 +269,7 @@ namespace D65Cal {
                 Visible(nitLimits,light);
                 ShowField(nitTol,plan.Light != LightChoice.Range);
                 Visible(advancedCal,wb || sdrToolWb20 || adio20 || cms || light || plan.Map || (setup.Hdr && plan.HasWb) ||
-                    measureBlack.Visibility == Visibility.Visible);
+                    measureBlack.Visibility == Visibility.Visible || skipPreCalBackup.Visibility == Visibility.Visible);
                 destination.Text = CalDestination();
                 if (setup.Hardware && !setup.PatternOnly && CalBlock(setup) == null)
                     destination.Text += " · scrittura abilitata";
@@ -335,6 +337,8 @@ namespace D65Cal {
             calGrid = Choice(choices, "Livelli della mappa", 170, "6 · estesa", "3 · base");
             measureBlack = ToggleField(choices, "Rimisura il nero finale");
             probeMap = ToggleField(choices, "Prova luce ±1 se disponibile");
+            skipPreCalBackup = ToggleField(choices, "Salta backup integrale pre-AutoCal (veloce)", false);
+            skipPreCalBackup.ToolTip = "Salta la lettura iniziale delle griglie WB20 (60 celle) e CMS (18 celle) risparmiando ~3 min.\nMantiene la verifica rapida del contesto TV, usa un eventuale backup SHA-256 recente come riferimento e registra nel journal solo i controlli toccati.";
             advanced.Children.Add(choices);
             nitLimits = new WrapPanel();
             nitTol = NumberField(nitLimits, "Tolleranza ± nit", "2", 92);

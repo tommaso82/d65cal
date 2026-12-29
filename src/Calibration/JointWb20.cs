@@ -557,13 +557,32 @@ namespace D65Cal {
             tx.VerifyCurrent();
         }
 
-        void Wb20Write(Transaction tx, int[] state, int wb20Offset, int value) {
-            int index = 26 + wb20Offset;
-            if (state[index] == value) return;
+        void Wb20Standby() {
+            if (OnEnterTvIoStandby != null) OnEnterTvIoStandby();
+        }
+
+        void Wb20WriteNode(Transaction tx, int[] state, int node, int? targetR, int? targetG, int? targetB) {
+            int?[] req = { targetR, targetG, targetB };
+            bool any = false;
+            for (int ch = 0; ch < 3; ch++) {
+                if (req[ch].HasValue && state[26 + node * 3 + ch] != req[ch].Value) any = true;
+            }
+            if (!any) return;
             Wb20Ready(tx);
-            tx.Set(index, value);
-            LastWb20.Writes++;
-            state[index] = value;
+            int wrote = tx.SetWb20Node(node, targetR, targetG, targetB);
+            LastWb20.Writes += wrote;
+            for (int ch = 0; ch < 3; ch++) {
+                if (req[ch].HasValue) state[26 + node * 3 + ch] = req[ch].Value;
+            }
+        }
+
+        void Wb20Write(Transaction tx, int[] state, int wb20Offset, int value) {
+            int node = wb20Offset / 3;
+            int ch = wb20Offset % 3;
+            Wb20WriteNode(tx, state, node,
+                ch == 0 ? (int?)value : null,
+                ch == 1 ? (int?)value : null,
+                ch == 2 ? (int?)value : null);
         }
 
         List<Reading> Wb20Read(Transaction tx, List<Patch> patches, string phase, bool offCenterProbe = false) {
@@ -608,13 +627,15 @@ namespace D65Cal {
         // Differential pre-WB20 partial rollback: rewrites ONLY modified intervals in ascending order,
         // restores WB20P.Interval & WB20PointMode via tx.EndWb20(), and reconfirms BeforeMode on {30, 80, 100}%.
         internal void RestorePreWb20(Transaction tx, int[] state, string reason) {
+            Wb20Standby();
             var run = LastWb20;
             for (int node = 0; node < JointWb20Math.KnotCount; node++) {
-                for (int ch = 0; ch < 3; ch++) {
-                    int off = node * 3 + ch;
-                    if (state[26 + off] != run.Initial[off]) {
-                        Wb20Write(tx, state, off, run.Initial[off]);
-                    }
+                int baseOff = node * 3;
+                int? tR = state[26 + baseOff] != run.Initial[baseOff] ? (int?)run.Initial[baseOff] : null;
+                int? tG = state[26 + baseOff + 1] != run.Initial[baseOff + 1] ? (int?)run.Initial[baseOff + 1] : null;
+                int? tB = state[26 + baseOff + 2] != run.Initial[baseOff + 2] ? (int?)run.Initial[baseOff + 2] : null;
+                if (tR.HasValue || tG.HasValue || tB.HasValue) {
+                    Wb20WriteNode(tx, state, node, tR, tG, tB);
                 }
             }
             tx.EndWb20();
@@ -655,6 +676,7 @@ namespace D65Cal {
             run.BeforeMode = Wb20Read(tx, anchorPatches, "prima della modalità WB20");
 
             Wb20Ready(tx);
+            Wb20Standby();
             tx.PrepareStage(true, false);
             var snapshot = tv.Snapshot();
             if (snapshot.Length != state.Length || !SameWb20Context(snapshot, state))
@@ -804,6 +826,7 @@ namespace D65Cal {
                 EmitProgress("WB20 ADIO 2.2", "Sonda a pettine " + (pass + 1) + "/2 (25/55/85%)", stage, stages, run.InitialRmsDe);
                 var appliedSteps = new int[3];
                 int writesBefore = run.Writes;
+                Wb20Standby();
                 for (int mi = 0; mi < 3; mi++) {
                     int k = combKnots[mi];
                     int ch = combChannels[pass, mi];
@@ -819,6 +842,7 @@ namespace D65Cal {
                 Trials++;
                 var combReads = Wb20Read(tx, combPatches, "pettine " + (pass + 1), true);
                 run.ProbeReads += combReads.Count;
+                Wb20Standby();
                 for (int mi = 0; mi < 3; mi++) {
                     int k = combKnots[mi];
                     int ch = combChannels[pass, mi];
@@ -856,11 +880,13 @@ namespace D65Cal {
                         int alt = (int)Science.Clamp(cur - st, tv.MinBound(idx), tv.MaxBound(idx)) - cur;
                         if (alt != 0 && Math.Sign(alt) != Math.Sign(st)) {
                             int w0 = run.Writes;
+                            Wb20Standby();
                             Wb20Write(tx, state, k * 3 + ch, cur + alt);
                             Trials++;
                             var triPatches = new List<Patch> { knotPatches[k - 1], knotPatches[k], knotPatches[k + 1] };
                             var altReads = Wb20Read(tx, triPatches, "pettine fallback " + ((k + 1) * 5) + "%", true);
                             run.ProbeReads += 3;
+                            Wb20Standby();
                             Wb20Write(tx, state, k * 3 + ch, run.Initial[k * 3 + ch]);
                             run.ProbeWrites += (run.Writes - w0);
 
@@ -947,18 +973,16 @@ namespace D65Cal {
 
             // 6) Write non-zero knots in strictly monotonic ascending order (5% -> 95%)
             EmitProgress("WB20 ADIO 2.2", "Applicazione curva regolarizzata Tikhonov", stage, stages, run.PredictedRmsDe);
+            Wb20Standby();
             var movedKnots = new HashSet<int>();
             var touchedKnots = new HashSet<int>();
             for (int k = 0; k < JointWb20Math.KnotCount - 1; k++) {
-                bool anyCh = false;
-                for (int ch = 0; ch < 3; ch++) {
-                    int off = k * 3 + ch;
-                    if (duFlat[off] != 0) {
-                        Wb20Write(tx, state, off, run.Initial[off] + duFlat[off]);
-                        anyCh = true;
-                    }
-                }
-                if (anyCh) {
+                int baseOff = k * 3;
+                int? tR = duFlat[baseOff] != 0 ? (int?)(run.Initial[baseOff] + duFlat[baseOff]) : null;
+                int? tG = duFlat[baseOff + 1] != 0 ? (int?)(run.Initial[baseOff + 1] + duFlat[baseOff + 1]) : null;
+                int? tB = duFlat[baseOff + 2] != 0 ? (int?)(run.Initial[baseOff + 2] + duFlat[baseOff + 2]) : null;
+                if (tR.HasValue || tG.HasValue || tB.HasValue) {
+                    Wb20WriteNode(tx, state, k, tR, tG, tB);
                     movedKnots.Add(k);
                     touchedKnots.Add(k);
                     if (k - 1 >= 0 && measuredRow[k - 1]) touchedKnots.Add(k - 1);
@@ -1010,10 +1034,14 @@ namespace D65Cal {
                     out trimW, out trimPred);
                 if (trimDu.Any(d => d != 0)) {
                     EmitProgress("WB20 ADIO 2.2", "Micro-ritocco rapido mezzitoni/alte luci (≥20%)", stage, stages, pass1CheckRms);
+                    Wb20Standby();
                     for (int k = 3; k < 19; k++) {
-                        for (int ch = 0; ch < 3; ch++) {
-                            int off = k * 3 + ch;
-                            if (trimDu[off] != 0) Wb20Write(tx, state, off, pass1State[off] + trimDu[off]);
+                        int baseOff = k * 3;
+                        int? tR = trimDu[baseOff] != 0 ? (int?)(pass1State[baseOff] + trimDu[baseOff]) : null;
+                        int? tG = trimDu[baseOff + 1] != 0 ? (int?)(pass1State[baseOff + 1] + trimDu[baseOff + 1]) : null;
+                        int? tB = trimDu[baseOff + 2] != 0 ? (int?)(pass1State[baseOff + 2] + trimDu[baseOff + 2]) : null;
+                        if (tR.HasValue || tG.HasValue || tB.HasValue) {
+                            Wb20WriteNode(tx, state, k, tR, tG, tB);
                         }
                     }
                     Trials++;
@@ -1038,10 +1066,14 @@ namespace D65Cal {
                         }
                     } else {
                         // Revert trim to Pass 1 state
+                        Wb20Standby();
                         for (int k = 3; k < 19; k++) {
-                            for (int ch = 0; ch < 3; ch++) {
-                                int off = k * 3 + ch;
-                                Wb20Write(tx, state, off, pass1State[off]);
+                            int baseOff = k * 3;
+                            int? tR = state[26 + baseOff] != pass1State[baseOff] ? (int?)pass1State[baseOff] : null;
+                            int? tG = state[26 + baseOff + 1] != pass1State[baseOff + 1] ? (int?)pass1State[baseOff + 1] : null;
+                            int? tB = state[26 + baseOff + 2] != pass1State[baseOff + 2] ? (int?)pass1State[baseOff + 2] : null;
+                            if (tR.HasValue || tG.HasValue || tB.HasValue) {
+                                Wb20WriteNode(tx, state, k, tR, tG, tB);
                             }
                         }
                     }

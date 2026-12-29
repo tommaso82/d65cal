@@ -50,7 +50,7 @@ namespace D65Cal {
     public sealed class ResponseSlope {
         public string Control;
         public int Level, Step, SignedStep;
-        public bool Unresolved, Curved, HasDirectional;
+        public bool Unresolved, Curved, HasDirectional, PositiveVerified, PositiveClipped;
         public double DX, DY, DZ, DYPercent, DuMilli, DvMilli, SigmaUvMilli, SigmaY, MidpointErrorUvMilli;
         public double MinusDX, MinusDY, MinusDZ, PlusDX, PlusDY, PlusDZ;
 
@@ -132,6 +132,48 @@ namespace D65Cal {
             }
         }
 
+        static bool DetectPositiveHighlightClip(ResponseScan baseline, ResponseScan probe, int[] levels) {
+            var p100 = probe.Points.FirstOrDefault(p => p.Level == 100);
+            if (p100 != null) {
+                var c100 = baseline.At(100);
+                if (100.0 * (p100.Y / c100.Y - 1.0) > 4.5) return true;
+            }
+            var p80 = probe.Points.FirstOrDefault(p => p.Level == 80);
+            if (p80 == null || p100 == null) return false;
+            var c80 = baseline.At(80);
+            var c100b = baseline.At(100);
+            double sigY80 = Math.Sqrt(p80.SigmaY * p80.SigmaY + c80.SigmaY * c80.SigmaY);
+            double sigUv80 = Math.Sqrt(p80.SigmaUvMilli * p80.SigmaUvMilli + c80.SigmaUvMilli * c80.SigmaUvMilli);
+            double sigY100 = Math.Sqrt(p100.SigmaY * p100.SigmaY + c100b.SigmaY * c100b.SigmaY);
+            double sigUv100 = Math.Sqrt(p100.SigmaUvMilli * p100.SigmaUvMilli + c100b.SigmaUvMilli * c100b.SigmaUvMilli);
+
+            V dUv80 = (Science.UV(p80.Vector()) - Science.UV(c80.Vector())) * 1000.0;
+            V dUv100 = (Science.UV(p100.Vector()) - Science.UV(c100b.Vector())) * 1000.0;
+            double norm80 = dUv80.Norm;
+            double norm100 = dUv100.Norm;
+
+            bool res80 = (p80.Vector() - c80.Vector()).Norm > Math.Max(0.002 * c80.Y, 3.0 * sigY80) ||
+                norm80 > Math.Max(0.35, 3.0 * sigUv80);
+            bool res100 = (p100.Vector() - c100b.Vector()).Norm > Math.Max(0.001 * c100b.Y, 2.0 * sigY100) ||
+                norm100 > Math.Max(0.20, 2.0 * sigUv100);
+            if (res80 && !res100) return true;
+
+            if (norm80 > Math.Max(0.5, 3.0 * sigUv80)) {
+                double proj100 = (dUv100.X * dUv80.X + dUv100.Y * dUv80.Y) / norm80;
+                if (proj100 + 2.0 * sigUv100 < 0.55 * norm80) return true;
+            }
+
+            double relY80 = (p80.Y - c80.Y) / c80.Y;
+            double relY100 = (p100.Y - c100b.Y) / c100b.Y;
+            double sigRel80 = sigY80 / c80.Y;
+            double sigRel100 = sigY100 / c100b.Y;
+            double sigRelDiff = Math.Sqrt(sigRel80 * sigRel80 + sigRel100 * sigRel100);
+            if (relY80 > Math.Max(0.003, 2.0 * sigRel80) &&
+                relY80 - relY100 > Math.Max(0.008, 3.0 * sigRelDiff)) return true;
+
+            return false;
+        }
+
         // Fast one-sided directional characterization on bright anchor levels, with automatic
         // opposite-direction fallback when a probed direction is clipped or unresolved.
         internal void AcquireDirectional(IList<ResponseAxis> axes, Func<int, ResponseSlope[], int> chooseStep,
@@ -188,16 +230,20 @@ namespace D65Cal {
                 var s1 = scan(a.Id + (d1 > 0 ? " +" : " ") + d1);
                 move(a, 0);
 
+                bool isGain = idx < 3 && a.Id.StartsWith("Gain", StringComparison.OrdinalIgnoreCase);
                 bool resolved1 = levels.Any(l => {
                     var p = s1.At(l); var c0 = baseline.At(l);
                     return (p.Vector() - c0.Vector()).Norm > 2 * Math.Sqrt(p.SigmaY * p.SigmaY + c0.SigmaY * c0.SigmaY) ||
                         1000 * (Science.UV(p.Vector()) - Science.UV(c0.Vector())).Norm >
                             2 * Math.Sqrt(p.SigmaUvMilli * p.SigmaUvMilli + c0.SigmaUvMilli * c0.SigmaUvMilli);
                 });
+                bool clipped1 = isGain && d1 > 0 && (!resolved1 || DetectPositiveHighlightClip(baseline, s1, levels));
 
                 ResponseScan s2 = null;
                 int d2 = 0;
-                if (!resolved1) {
+                bool resolved2 = false;
+                bool clipped2 = false;
+                if (!resolved1 || clipped1) {
                     int opp = -step;
                     d2 = opp < 0 ? Math.Max(minDelta, opp) : Math.Min(maxDelta, opp);
                     if (d2 != 0 && Math.Sign(d2) != Math.Sign(d1)) {
@@ -205,8 +251,18 @@ namespace D65Cal {
                         move(a, d2);
                         s2 = scan(a.Id + (d2 > 0 ? " +" : " ") + d2);
                         move(a, 0);
+                        resolved2 = levels.Any(l => {
+                            var p = s2.At(l); var c0 = baseline.At(l);
+                            return (p.Vector() - c0.Vector()).Norm > 2 * Math.Sqrt(p.SigmaY * p.SigmaY + c0.SigmaY * c0.SigmaY) ||
+                                1000 * (Science.UV(p.Vector()) - Science.UV(c0.Vector())).Norm >
+                                    2 * Math.Sqrt(p.SigmaUvMilli * p.SigmaUvMilli + c0.SigmaUvMilli * c0.SigmaUvMilli);
+                        });
+                        clipped2 = isGain && d2 > 0 && (!resolved2 || DetectPositiveHighlightClip(baseline, s2, levels));
                     }
                 }
+
+                bool posClipped = (d1 > 0 && clipped1) || (s2 != null && d2 > 0 && clipped2);
+                bool posVerified = isGain && ((d1 > 0 && resolved1 && !clipped1) || (s2 != null && d2 > 0 && resolved2 && !clipped2));
 
                 foreach (int l in levels) {
                     var c0 = baseline.At(l);
@@ -218,6 +274,8 @@ namespace D65Cal {
                     V slMinus = sl1, slPlus = sl1;
                     bool unresolved = !resolved1;
                     int effStep = Math.Abs(d1);
+                    int signedStep = d1;
+                    V sym = sl1;
 
                     if (s2 != null) {
                         var p2 = s2.At(l);
@@ -227,20 +285,32 @@ namespace D65Cal {
                         V sl2 = res2 ? (p2.Vector() - c0.Vector()) * (1.0 / d2) : new V();
                         if (d1 < 0) { slMinus = sl1; slPlus = sl2; }
                         else { slPlus = sl1; slMinus = sl2; }
-                        unresolved = !resolved1 && !res2;
-                        if (res2) {
+                        bool useS2Clean = (!resolved1 || clipped1) && resolved2 && !clipped2;
+                        unresolved = useS2Clean ? !res2 : (!resolved1 && !res2);
+                        if (useS2Clean) {
+                            sym = sl2;
                             effStep = Math.Abs(d2);
+                            signedStep = d2;
                             double k2 = 1.0 / Math.Abs(d2);
                             sigY = k2 * Math.Sqrt(p2.SigmaY * p2.SigmaY + c0.SigmaY * c0.SigmaY);
                             sigUv = k2 * Math.Sqrt(p2.SigmaUvMilli * p2.SigmaUvMilli + c0.SigmaUvMilli * c0.SigmaUvMilli);
+                        } else if (res2 && !clipped2) {
+                            sym = sl2;
+                            effStep = Math.Abs(d2);
+                            signedStep = d2;
+                            double k2 = 1.0 / Math.Abs(d2);
+                            sigY = k2 * Math.Sqrt(p2.SigmaY * p2.SigmaY + c0.SigmaY * c0.SigmaY);
+                            sigUv = k2 * Math.Sqrt(p2.SigmaUvMilli * p2.SigmaUvMilli + c0.SigmaUvMilli * c0.SigmaUvMilli);
+                        } else {
+                            sym = (slMinus + slPlus) * 0.5;
                         }
                     }
 
-                    V sym = s2 != null ? (slMinus + slPlus) * 0.5 : sl1;
                     V uvShift = (Science.UV(c0.Vector() + sym) - Science.UV(c0.Vector())) * 1000.0;
                     Jacobian.Add(new ResponseSlope {
-                        Control = a.Id, Level = l, Step = effStep, SignedStep = s2 != null && !resolved1 ? d2 : d1,
+                        Control = a.Id, Level = l, Step = effStep, SignedStep = signedStep,
                         Unresolved = unresolved, HasDirectional = !unresolved, Curved = false,
+                        PositiveVerified = posVerified, PositiveClipped = posClipped,
                         DX = sym.X, DY = sym.Y, DZ = sym.Z,
                         MinusDX = slMinus.X, MinusDY = slMinus.Y, MinusDZ = slMinus.Z,
                         PlusDX = slPlus.X, PlusDY = slPlus.Y, PlusDZ = slPlus.Z,

@@ -86,7 +86,8 @@ namespace D65Cal {
         Wb20Active = 3,
         CmsActivating = 4,
         CmsActive = 5,
-        Restoring = 6
+        Restoring = 6,
+        BackupSkipped = 7
     }
 
     public enum RestoreCertificationLevel {
@@ -161,6 +162,7 @@ namespace D65Cal {
         public string BackupStage;
         public string JournalState;
         public bool IsComplete;
+        public bool BackupSkippedByUser;
         public Dictionary<string, string> Values;
         public Dictionary<string, int[]> Wb20Grid;
         public Dictionary<string, int[]> CmsGrid;
@@ -326,6 +328,7 @@ namespace D65Cal {
                 WriteMetaField(ms, "stage", b.BackupStage);
                 WriteMetaField(ms, "jstate", b.JournalState);
                 WriteMetaField(ms, "complete", b.IsComplete ? "1" : "0");
+                if (b.BackupSkippedByUser) WriteMetaField(ms, "backupSkipped", "1");
 
                 WriteStringMap(ms, "VALUES", b.Values);
                 WriteGridMap(ms, "WB20", b.Wb20Grid);
@@ -1470,6 +1473,273 @@ namespace D65Cal {
                 { "after", confirmed },
                 { "verified", true }
             };
+        }
+
+        // Batch-verified WB20 node write: verifies context + WB20PointMode == On once at entry,
+        // switches WB20P.Interval only when needed (with mandatory readback), writes only changed
+        // channels with pre-read + expectedBefore check + mandatory readback, and re-verifies
+        // WB20PointMode + WB20P.Interval + active context once at exit (~4x fewer RPCs per node).
+        public int WriteWb20NodeVerified(string interval, int? targetR, int? targetG, int? targetB,
+            int?[] expectedBefore, string expectedContext, CancellationToken cancel) {
+            using (Operation(cancel)) return WriteWb20NodeVerifiedCore(interval, targetR, targetG, targetB, expectedBefore, expectedContext, cancel);
+        }
+
+        int WriteWb20NodeVerifiedCore(string interval, int? targetR, int? targetG, int? targetB,
+            int?[] expectedBefore, string expectedContext, CancellationToken cancel) {
+            if (!WriteUnlocked) {
+                throw new InvalidOperationException("Modalità scrittura TV bloccata. Sbloccare esplicitamente prima di modificare il TV.");
+            }
+            if (string.IsNullOrWhiteSpace(expectedContext) || expectedContext.Split('|').Length != 3 ||
+                expectedContext.Split('|').Any(part => string.IsNullOrWhiteSpace(part) || part == "?")) {
+                throw new IOException("Contesto incompleto. Scrittura bloccata.");
+            }
+            var intSpec = SamsungProtocol.FindSpec("WB20P.Interval");
+            if (string.IsNullOrWhiteSpace(interval) || intSpec == null ||
+                !intSpec.AllowedValues.Any(v => IsEq(v, interval))) {
+                throw new ArgumentException("Intervallo WB20 non valido: " + (interval ?? "null"));
+            }
+            int?[] targets = { targetR, targetG, targetB };
+            string[] chKeys = { "WB20P.Red", "WB20P.Green", "WB20P.Blue" };
+            var chSpecs = new ControlSpec[3];
+            bool anyTarget = false;
+            for (int ch = 0; ch < 3; ch++) {
+                if (!targets[ch].HasValue) continue;
+                anyTarget = true;
+                var spec = SamsungProtocol.FindSpec(chKeys[ch]);
+                if (spec == null || !spec.Writable || !CanWriteKey(spec.Key)) {
+                    throw new InvalidOperationException("Controllo non scrivibile: " + chKeys[ch]);
+                }
+                int tvVal = targets[ch].Value;
+                if (tvVal < spec.Min || tvVal > spec.Max) {
+                    throw new ArgumentOutOfRangeException(chKeys[ch], "Valore fuori limiti [" + spec.Min + ".." + spec.Max + "]: " + tvVal);
+                }
+                chSpecs[ch] = spec;
+            }
+            if (!anyTarget) return 0;
+
+            cancel.ThrowIfCancellationRequested();
+            // 1) Entry check: active context + WB20PointMode == On (1x per node)
+            string liveCtx = ReadActiveContext(cancel);
+            if (!string.Equals(liveCtx, expectedContext, StringComparison.OrdinalIgnoreCase)) {
+                throw new IOException("Contesto TV cambiato (" + expectedContext + " → " + liveCtx + "). Scrittura bloccata per sicurezza.");
+            }
+            if (!IsEq(ReadSingleValue("WB20PointMode", cancel), "On")) {
+                throw new IOException("Selettore WB20 bloccato. Modalità 20 punti non attiva.");
+            }
+
+            // 2) Select WB20P.Interval ONLY if different from active interval, with mandatory readback
+            string liveInt = ReadSingleValue("WB20P.Interval", cancel);
+            if (!IsEq(liveInt, interval)) {
+                int intId = Interlocked.Increment(ref serial);
+                var intPacket = SamsungProtocol.WritePacket("WB20P.IntervalControl", intId, grant, new Fields { { "WB20P.Interval", interval } });
+                SendPacket("WB20P.IntervalControl", intPacket, cancel, null);
+                string confirmedInt = ReadSingleValue("WB20P.Interval", cancel);
+                if (!IsEq(confirmedInt, interval)) {
+                    throw new IOException("Verifica rilettura fallita per WB20P.Interval.");
+                }
+                if (LastSnapshot != null) LastSnapshot.Values["WB20P.Interval"] = confirmedInt;
+            }
+
+            // 3) Per-changed-channel pre-read + expected check + write + mandatory readback
+            int wroteCount = 0;
+            for (int ch = 0; ch < 3; ch++) {
+                if (!targets[ch].HasValue) continue;
+                cancel.ThrowIfCancellationRequested();
+                var spec = chSpecs[ch];
+                string before = ReadSingleValue(spec.Key, cancel);
+                if (string.IsNullOrWhiteSpace(before)) {
+                    throw new IOException("Valore iniziale assente per " + spec.Key);
+                }
+                if (expectedBefore != null && ch < expectedBefore.Length && expectedBefore[ch].HasValue &&
+                    !IsEq(before, expectedBefore[ch].Value.ToString(CultureInfo.InvariantCulture))) {
+                    throw new IOException("Valore TV cambiato (" + spec.Key + "). Rileggere il TV prima di riprovare.");
+                }
+                string expectedStr = targets[ch].Value.ToString(CultureInfo.InvariantCulture);
+                if (!IsEq(before, expectedStr)) {
+                    int id = Interlocked.Increment(ref serial);
+                    var packet = SamsungProtocol.WritePacket(spec.Method, id, grant, new Fields { { spec.Key, targets[ch].Value } });
+                    SendPacket(spec.Method, packet, cancel, null);
+                    string confirmed = ReadSingleValue(spec.Key, cancel);
+                    if (!IsEq(confirmed, expectedStr)) {
+                        throw new IOException("Verifica rilettura fallita per " + spec.Key + ".");
+                    }
+                    wroteCount++;
+                    if (LastSnapshot != null) LastSnapshot.Values[spec.Key] = confirmed;
+                } else if (LastSnapshot != null) {
+                    LastSnapshot.Values[spec.Key] = before;
+                }
+            }
+
+            // 4) Exit check: WB20PointMode == On + WB20P.Interval == interval + active context (1x per node)
+            if (!IsEq(ReadSingleValue("WB20PointMode", cancel), "On")) {
+                throw new IOException("Modalità WB20 cambiata durante la scrittura del nodo " + interval + ".");
+            }
+            if (!IsEq(ReadSingleValue("WB20P.Interval", cancel), interval)) {
+                throw new IOException("Intervallo WB20 cambiato durante la scrittura del nodo " + interval + ".");
+            }
+            if (!IsEq(ReadActiveContext(cancel), expectedContext)) {
+                throw new IOException("Contesto cambiato dopo la scrittura del nodo WB20 " + interval + ".");
+            }
+            return wroteCount;
+        }
+
+        // Idempotent transient-network-retry wrapper for WB20 node rollback:
+        // always re-reads live channel values before writing so an already-applied write is never resent.
+        internal void WriteWb20NodeIdempotentWithRetry(string interval, int? targetR, int? targetG, int? targetB,
+            string expectedContext, CancellationToken cancel, Action<string> log, out int wroteCount) {
+            using (Operation(cancel)) WriteWb20NodeIdempotentWithRetryCore(interval, targetR, targetG, targetB, expectedContext, cancel, log, out wroteCount);
+        }
+
+        void WriteWb20NodeIdempotentWithRetryCore(string interval, int? targetR, int? targetG, int? targetB,
+            string expectedContext, CancellationToken cancel, Action<string> log, out int wroteCount) {
+            wroteCount = 0;
+            int?[] desired = { targetR, targetG, targetB };
+            string[] chKeys = { "WB20P.Red", "WB20P.Green", "WB20P.Blue" };
+            int maxAttempts = 3;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+                cancel.ThrowIfCancellationRequested();
+                try {
+                    if (!IsEq(ReadActiveContext(cancel), expectedContext)) {
+                        throw new IOException("Contesto cambiato prima del ripristino nodo WB20 " + interval + ".");
+                    }
+                    if (!IsEq(ReadSingleValue("WB20PointMode", cancel), "On")) {
+                        WriteVerified("WB20PointMode", "On", expectedContext, cancel);
+                    }
+                    if (!IsEq(ReadSingleValue("WB20P.Interval", cancel), interval)) {
+                        SelectWb20IntervalFast(interval, expectedContext, cancel);
+                    }
+                    var diffTargets = new int?[3];
+                    var liveBefore = new int?[3];
+                    bool anyDiff = false;
+                    for (int ch = 0; ch < 3; ch++) {
+                        if (!desired[ch].HasValue) continue;
+                        string liveStr = ReadSingleValue(chKeys[ch], cancel);
+                        int liveIv;
+                        if (!int.TryParse(liveStr ?? "", NumberStyles.Integer, CultureInfo.InvariantCulture, out liveIv)) {
+                            throw new IOException("Lettura WB20 non valida per " + chKeys[ch] + " su " + interval + ".");
+                        }
+                        if (liveIv != desired[ch].Value) {
+                            diffTargets[ch] = desired[ch].Value;
+                            liveBefore[ch] = liveIv;
+                            anyDiff = true;
+                        }
+                    }
+                    if (!anyDiff) return;
+                    wroteCount += WriteWb20NodeVerifiedCore(interval, diffTargets[0], diffTargets[1], diffTargets[2], liveBefore, expectedContext, cancel);
+                    return;
+                } catch (Exception ex) {
+                    if (!IsTransientNetworkError(ex) || attempt >= maxAttempts || cancel.IsCancellationRequested) {
+                        throw;
+                    }
+                    if (log != null) {
+                        log("Rete transitoria su WB20 " + interval + " (tentativo " + attempt + "/" + maxAttempts + "): " + ex.GetBaseException().Message + " — rilettura e nuovo tentativo…");
+                    }
+                    int delayMs = customTransport != null ? 10 : (250 * attempt);
+                    if (cancel.WaitHandle.WaitOne(delayMs)) cancel.ThrowIfCancellationRequested();
+                }
+            }
+            throw new IOException("Impossibile completare il ripristino sul nodo WB20 " + interval);
+        }
+
+        // Fast verified interval selection assuming WB20PointMode == On: skips write if already at interval.
+        internal void SelectWb20IntervalFast(string interval, string expectedContext, CancellationToken cancel) {
+            if (!CanWriteKey("WB20P.Interval")) {
+                throw new InvalidOperationException("Scrittura selettore WB20P.Interval bloccata.");
+            }
+            var intSpec = SamsungProtocol.FindSpec("WB20P.Interval");
+            if (string.IsNullOrWhiteSpace(interval) || intSpec == null || !intSpec.AllowedValues.Any(v => IsEq(v, interval))) {
+                throw new ArgumentException("Intervallo WB20 non valido: " + (interval ?? "null"));
+            }
+            if (!IsEq(ReadSingleValue("WB20P.Interval", cancel), interval)) {
+                int intId = Interlocked.Increment(ref serial);
+                var intPacket = SamsungProtocol.WritePacket("WB20P.IntervalControl", intId, grant, new Fields { { "WB20P.Interval", interval } });
+                SendPacket("WB20P.IntervalControl", intPacket, cancel, null);
+                string confirmed = ReadSingleValue("WB20P.Interval", cancel);
+                if (!IsEq(confirmed, interval)) {
+                    throw new IOException("Verifica rilettura fallita per WB20P.Interval.");
+                }
+                if (LastSnapshot != null) LastSnapshot.Values["WB20P.Interval"] = confirmed;
+            }
+        }
+
+        // Atomic 6-channel verified WB2 write: sends all 6 channels in a single WB2PointControl RPC
+        // with pre-read expected check, mandatory full 6-channel readback, and entry/exit context verification.
+        public int WriteWb2BatchVerified(int?[] targets6, int?[] expectedBefore6, string expectedContext, CancellationToken cancel) {
+            using (Operation(cancel)) return WriteWb2BatchVerifiedCore(targets6, expectedBefore6, expectedContext, cancel);
+        }
+
+        int WriteWb2BatchVerifiedCore(int?[] targets6, int?[] expectedBefore6, string expectedContext, CancellationToken cancel) {
+            if (!WriteUnlocked) {
+                throw new InvalidOperationException("Modalità scrittura TV bloccata. Sbloccare esplicitamente prima di modificare il TV.");
+            }
+            if (targets6 == null || targets6.Length != 6) {
+                throw new ArgumentException("Attesi 6 canali WB2.");
+            }
+            if (string.IsNullOrWhiteSpace(expectedContext) || expectedContext.Split('|').Length != 3 ||
+                expectedContext.Split('|').Any(part => string.IsNullOrWhiteSpace(part) || part == "?")) {
+                throw new IOException("Contesto incompleto. Scrittura bloccata.");
+            }
+            string[] wb2Keys = { "R-Gain", "G-Gain", "B-Gain", "R-Offset", "G-Offset", "B-Offset" };
+            bool anyTarget = false;
+            for (int k = 0; k < 6; k++) {
+                if (!targets6[k].HasValue) continue;
+                anyTarget = true;
+                var spec = SamsungProtocol.FindSpec(wb2Keys[k]);
+                if (spec == null || !spec.Writable || !CanWriteKey(spec.Key)) {
+                    throw new InvalidOperationException("Controllo non scrivibile: " + wb2Keys[k]);
+                }
+                if (targets6[k].Value < spec.Min || targets6[k].Value > spec.Max) {
+                    throw new ArgumentOutOfRangeException(wb2Keys[k], "Valore WB2 fuori limiti.");
+                }
+            }
+            if (!anyTarget) return 0;
+
+            cancel.ThrowIfCancellationRequested();
+            string liveCtx = ReadActiveContext(cancel);
+            if (!string.Equals(liveCtx, expectedContext, StringComparison.OrdinalIgnoreCase)) {
+                throw new IOException("Contesto TV cambiato (" + expectedContext + " → " + liveCtx + "). Scrittura bloccata per sicurezza.");
+            }
+
+            var currentWb = ReadWb2Point(cancel);
+            var paramDict = new Fields();
+            var expectedAfter = new int[6];
+            int changedCount = 0;
+            for (int k = 0; k < 6; k++) {
+                string raw;
+                int iv;
+                if (!currentWb.TryGetValue(wb2Keys[k], out raw) ||
+                    !int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv)) {
+                    throw new IOException("WB2 incompleto. Scrittura annullata.");
+                }
+                if (targets6[k].HasValue) {
+                    if (expectedBefore6 != null && k < expectedBefore6.Length && expectedBefore6[k].HasValue && iv != expectedBefore6[k].Value) {
+                        throw new IOException("Valore WB2 cambiato (" + wb2Keys[k] + "). Rileggere il TV.");
+                    }
+                    if (iv != targets6[k].Value) changedCount++;
+                    iv = targets6[k].Value;
+                }
+                paramDict[wb2Keys[k]] = iv;
+                expectedAfter[k] = iv;
+            }
+            if (changedCount == 0) return 0;
+
+            int id = Interlocked.Increment(ref serial);
+            var packet = SamsungProtocol.WritePacket("WB2PointControl", id, grant, paramDict);
+            SendPacket("WB2PointControl", packet, cancel, null);
+
+            var confirmedWb = ReadWb2Point(cancel);
+            for (int k = 0; k < 6; k++) {
+                string raw;
+                if (!confirmedWb.TryGetValue(wb2Keys[k], out raw) ||
+                    !IsEq(raw, expectedAfter[k].ToString(CultureInfo.InvariantCulture))) {
+                    throw new IOException("Verifica rilettura fallita per " + wb2Keys[k] + ".");
+                }
+                if (LastSnapshot != null) LastSnapshot.Values[wb2Keys[k]] = raw;
+            }
+            if (!IsEq(ReadActiveContext(cancel), expectedContext)) {
+                throw new IOException("Contesto cambiato dopo la scrittura WB2.");
+            }
+            return changedCount;
         }
 
         // Safe 1-step reversible test: backlight +1 (or -1 if 50), verify readback, restore, verify readback.
@@ -2825,7 +3095,7 @@ namespace D65Cal {
     // Adapter exposing a real paired & unlocked Samsung TV to the Staged Calibration Engine (IControls).
     // Enforces the core invariant: NO modifiable parameter can EVER be written unless its real original value
     // has been acquired from the TV, validated in-range, persisted to disk (SchemaVersion=2 SHA-256), and reloaded/verified.
-    public sealed partial class SamsungTvControls : ICalibrationContinuity, ILightState, IVerifiedControlSession, IPanelLightProbe, ITargetPanelLight {
+    public sealed partial class SamsungTvControls : ICalibrationContinuity, ILightState, IVerifiedControlSession, IPanelLightProbe, ITargetPanelLight, IBatchControls {
         static readonly string[] Wb2Keys = { "R-Gain", "G-Gain", "B-Gain", "R-Offset", "G-Offset", "B-Offset" };
         static readonly string[] CmsAxes = { "Red", "Green", "Blue", "Cyan", "Magenta", "Yellow" };
         static readonly string[] CmsChKeys = { "colorSpace.Red", "colorSpace.Green", "colorSpace.Blue" };
@@ -2854,8 +3124,10 @@ namespace D65Cal {
         string gammaMode = "";
         string journalPath = "";
         string contextBackupPath = "";
+        string lastJournalDigest = "";
         TvBackupRecord verifiedPreCalBackup;
         bool backupIsComplete;
+        bool skipPreCalBackupMode;
         int observedFullCaptureMs;
         bool panelLightTouched, panelLightBound, allowPanelLight, allowTargetLight;
         int panelLightOriginal, panelLightCurrent;
@@ -2912,7 +3184,7 @@ namespace D65Cal {
         public RestoreCertificationLevel Certification {
             get { return LastRestoreVerification == null ? RestoreCertificationLevel.NotCertified : LastRestoreVerification.Level; }
         }
-        public string BackupIdentity { get { return verifiedPreCalBackup == null ? "" : verifiedPreCalBackup.Digest; } }
+        public string BackupIdentity { get { return verifiedPreCalBackup != null ? verifiedPreCalBackup.Digest : (lastJournalDigest ?? ""); } }
         public bool IsRealHardware { get { return true; } }
 
         // Control index layout matches VirtualTv:
@@ -3238,6 +3510,47 @@ namespace D65Cal {
                 throw new InvalidOperationException("AutoCal BLOCCATA (0 scritture inviate al TV) · parametri base mancanti o fuori intervallo: " + string.Join("; ", preIssues));
             }
 
+            // Explicit opt-in fast path: skips the ~3 min 60-cell WB20 + 18-cell CMS pre-scan while keeping
+            // live context check, SHA-256 session journal (BackupSkippedByUser = true), and touched-control rollback.
+            if (opts != null && opts.SkipPreCalBackup) {
+                if (opts.LightOnly || opts.MapPanelLight || opts.Nits != null) {
+                    throw new InvalidOperationException("Salta backup integrale non consentito con regolazione della retroilluminazione.");
+                }
+                string liveCtx = tv.ReadActiveContext(ct);
+                if (!string.Equals(liveCtx, tvContext, StringComparison.OrdinalIgnoreCase)) {
+                    throw new IOException("Contesto TV cambiato prima dell'avvio veloce (" + tvContext + " → " + liveCtx + ").");
+                }
+                SamsungClient.ValidateSignalForCalibration(gammaMode, cfg.Hdr);
+
+                string ctxDirFast = SamsungClient.BuildContextBackupFolder(tvSignalMode, inputSource, pictureMode);
+                string reusedPath;
+                var reusedRef = TryFindRecentVerifiedContextBackup(ctxDirFast, ct, out reusedPath);
+                if (reusedRef != null) {
+                    contextBackupPath = reusedPath;
+                }
+
+                skipPreCalBackupMode = true;
+                backupIsComplete = false;
+                verifiedPreCalBackup = null;
+                panelLightTouched = panelLightBound = allowPanelLight = allowTargetLight = false;
+                for (int i = 0; i < 8; i++) {
+                    verifiedInBackup[i] = known[i];
+                }
+                PersistJournal(JournalStage.BackupSkipped);
+
+                if (log != null) {
+                    if (reusedRef != null) {
+                        log("AVVISO · Backup integrale pre-AutoCal SALTATO su richiesta utente (modalità veloce, nessuna scansione griglie 60+18) · backup SHA-256 di riferimento disponibile per questo contesto (" +
+                            (reusedRef.Timestamp ?? "?") + ") → " + reusedPath);
+                    } else {
+                        log("AVVISO · Backup integrale pre-AutoCal SALTATO su richiesta utente (modalità veloce, nessun backup integrale in archivio per " +
+                            tvContext + "): rollback locale attivo e verificato sui soli controlli modificati.");
+                    }
+                }
+                return;
+            }
+
+            skipPreCalBackupMode = false;
             // Capture ALL accessible grids (both WB20 and CMS when exposed by the TV) so the pre-AutoCal backup is truly integral!
             bool readWb20 = needWb20 || journalValues.ContainsKey("WB20PointMode");
             bool readCms = needCms || journalValues.ContainsKey("colorSpace");
@@ -3302,6 +3615,29 @@ namespace D65Cal {
             }
         }
 
+        TvBackupRecord TryFindRecentVerifiedContextBackup(string ctxDir, CancellationToken token, out string foundPath) {
+            foundPath = null;
+            if (string.IsNullOrEmpty(ctxDir) || !Directory.Exists(ctxDir)) return null;
+            var candidates = new List<string>();
+            string latest = Path.Combine(ctxDir, "latest-pre-autocal.json");
+            if (File.Exists(latest)) candidates.Add(latest);
+            try {
+                foreach (var f in Directory.GetFiles(ctxDir, "tv-backup-*.json").OrderByDescending(x => x, StringComparer.OrdinalIgnoreCase).Take(5)) {
+                    candidates.Add(f);
+                }
+            } catch { }
+            foreach (var file in candidates) {
+                try {
+                    var rec = tv.LoadBackup(file);
+                    if (rec == null || !rec.IsComplete || rec.BackupSkippedByUser) continue;
+                    tv.ValidateBackupIdentityAndContext(rec, token);
+                    foundPath = file;
+                    return rec;
+                } catch { }
+            }
+            return null;
+        }
+
         static string FormatJournalStage(JournalStage stage, string detail) {
             string name;
             switch (stage) {
@@ -3312,15 +3648,13 @@ namespace D65Cal {
                 case JournalStage.CmsActivating: name = "cms-activating"; break;
                 case JournalStage.CmsActive: name = "cms-active"; break;
                 case JournalStage.Restoring: name = "restoring"; break;
+                case JournalStage.BackupSkipped: name = "backup-skipped-by-user"; break;
                 default: name = "incomplete"; break;
             }
             return string.IsNullOrEmpty(detail) ? name : (name + ":" + detail);
         }
 
-        // Fail-closed write-ahead persistent SHA-256 journal (SchemaVersion=3, backward compatible with SamsungClient.LoadBackup / RestoreBackup).
-        // Operational journal state (JournalState) is tracked distinctly from backup inventory completeness (IsComplete / BackupStage).
-        void PersistJournal(JournalStage opStage, string detail = null) {
-            if (string.IsNullOrEmpty(journalPath)) return;
+        TvBackupRecord BuildSessionBackupRecord(JournalStage opStage, string detail) {
             if (!string.IsNullOrEmpty(initialColorSpace)) journalValues["colorSpace"] = initialColorSpace;
             if (!string.IsNullOrEmpty(initialCmsAxis)) journalValues["colorSpace.Color"] = initialCmsAxis;
             if (!string.IsNullOrEmpty(initialWb20Mode)) journalValues["WB20PointMode"] = initialWb20Mode;
@@ -3343,6 +3677,7 @@ namespace D65Cal {
                 GammaMode = gammaMode,
                 Context = tvContext,
                 JournalState = FormatJournalStage(opStage, detail),
+                BackupSkippedByUser = skipPreCalBackupMode,
                 Values = new Dictionary<string, string>(journalValues, StringComparer.Ordinal),
                 Wb20Grid = journalWb20.ToDictionary(kv => kv.Key, kv => (int[])kv.Value.Clone(), StringComparer.Ordinal),
                 CmsGrid = journalCms.ToDictionary(kv => kv.Key, kv => (int[])kv.Value.Clone(), StringComparer.Ordinal),
@@ -3351,6 +3686,7 @@ namespace D65Cal {
             };
             // Completeness is NEVER deduced from the stage name alone: always validate full control/grid inventory.
             bool inventoryComplete = opStage != JournalStage.PreGridProbe
+                && !skipPreCalBackupMode
                 && backupIsComplete
                 && verifiedPreCalBackup != null
                 && SamsungClient.ComputeMissingExpectedControls(rec).Count == 0;
@@ -3358,7 +3694,18 @@ namespace D65Cal {
             rec.BackupStage = inventoryComplete
                 ? "complete"
                 : (opStage == JournalStage.PreGridProbe ? "pre-grid-probe" : "incomplete");
-            tv.PersistVerifiedBackup(rec, journalPath);
+            rec.Digest = TvBackupRecord.ComputeDigest(rec);
+            return rec;
+        }
+
+        // Fail-closed write-ahead persistent SHA-256 journal (SchemaVersion=3, backward compatible with SamsungClient.LoadBackup / RestoreBackup).
+        // Operational journal state (JournalState) is tracked distinctly from backup inventory completeness (IsComplete / BackupStage).
+        void PersistJournal(JournalStage opStage, string detail = null) {
+            var rec = BuildSessionBackupRecord(opStage, detail);
+            lastJournalDigest = rec.Digest ?? "";
+            if (string.IsNullOrEmpty(journalPath)) return;
+            var saved = tv.PersistVerifiedBackup(rec, journalPath);
+            lastJournalDigest = saved.Digest ?? lastJournalDigest;
         }
 
         // Activates WB20 or CMS mode BEFORE optimizing those stages. Original values were ALREADY captured and verified
@@ -3369,18 +3716,20 @@ namespace D65Cal {
 
         void PrepareStageCore(bool enableWb20, bool enableCms, Action<string> log) {
             if (enableWb20 && cache.Length > 26 && !wb20ModeActivated && !string.Equals(initialWb20Mode, "On", StringComparison.OrdinalIgnoreCase)) {
-                if (string.IsNullOrEmpty(initialWb20Mode) || verifiedPreCalBackup == null) {
+                if (string.IsNullOrEmpty(initialWb20Mode) || (verifiedPreCalBackup == null && !skipPreCalBackupMode)) {
                     throw new InvalidOperationException("Attivazione WB20 bloccata: stato originale non verificato nel backup.");
                 }
                 wb20ModeActivated = true; // Write-intent BEFORE mode mutation!
                 PersistJournal(JournalStage.Wb20Activating);
-                tv.WriteVerified("WB20PointMode", "On", tvContext, ct);
+                if (!string.Equals(tv.ReadSingleValue("WB20PointMode", ct), "On", StringComparison.OrdinalIgnoreCase)) {
+                    tv.WriteVerified("WB20PointMode", "On", tvContext, ct);
+                }
                 if (string.IsNullOrEmpty(initialWb20Interval)) {
                     initialWb20Interval = tv.ReadSingleValue("WB20P.Interval", ct) ?? "";
                 }
                 for (int node = 0; node < 20; node++) {
                     string interval = ((node + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
-                    tv.WriteVerified("WB20P.Interval", interval, tvContext, ct);
+                    tv.SelectWb20IntervalFast(interval, tvContext, ct);
                     activeWbInterval = interval;
                     int[] rgb = new int[3];
                     for (int ch = 0; ch < 3; ch++) {
@@ -3392,25 +3741,62 @@ namespace D65Cal {
                         if (!known[idx]) initialOnActivate[idx] = iv;
                         cache[idx] = iv;
                         known[idx] = true;
+                        if (skipPreCalBackupMode) verifiedInBackup[idx] = true;
+                        rgb[ch] = initialOnActivate[idx];
+                    }
+                    if (!journalWb20.ContainsKey(interval)) journalWb20[interval] = rgb;
+                }
+                if (!string.Equals(tv.ReadActiveContext(ct), tvContext, StringComparison.OrdinalIgnoreCase)) {
+                    throw new IOException("Contesto TV cambiato durante attivazione WB20.");
+                }
+                PersistJournal(JournalStage.Wb20Active);
+                if (log != null) log(skipPreCalBackupMode
+                    ? "TV · WB20 attivato per lo stadio (valori originali dei 20 nodi letti e registrati nel journal di sessione)."
+                    : "TV · WB20 attivato per lo stadio (valori originali già sigillati nel backup SHA-256).");
+            } else if (enableWb20 && cache.Length > 26 && skipPreCalBackupMode && string.Equals(initialWb20Mode, "On", StringComparison.OrdinalIgnoreCase)) {
+                // WB20 was already On when fast mode started: capture all 20 nodes once before solver computes u0Flat.
+                if (string.IsNullOrEmpty(initialWb20Interval)) {
+                    initialWb20Interval = tv.ReadSingleValue("WB20P.Interval", ct) ?? "";
+                }
+                for (int node = 0; node < 20; node++) {
+                    string interval = ((node + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
+                    if (known[26 + node * 3] && known[26 + node * 3 + 1] && known[26 + node * 3 + 2] &&
+                        verifiedInBackup[26 + node * 3] && verifiedInBackup[26 + node * 3 + 1] && verifiedInBackup[26 + node * 3 + 2]) continue;
+                    tv.SelectWb20IntervalFast(interval, tvContext, ct);
+                    activeWbInterval = interval;
+                    int[] rgb = new int[3];
+                    for (int ch = 0; ch < 3; ch++) {
+                        int iv;
+                        if (!TryParseInt(tv.ReadSingleValue(Wb20ChKeys[ch], ct), out iv) || iv < -50 || iv > 50) {
+                            throw new IOException("Lettura WB20 fallita o fuori intervallo su " + interval + " " + Wb20ChKeys[ch]);
+                        }
+                        int idx = 26 + node * 3 + ch;
+                        if (!known[idx]) initialOnActivate[idx] = iv;
+                        cache[idx] = iv;
+                        known[idx] = true;
+                        verifiedInBackup[idx] = true;
                         rgb[ch] = initialOnActivate[idx];
                     }
                     if (!journalWb20.ContainsKey(interval)) journalWb20[interval] = rgb;
                 }
                 PersistJournal(JournalStage.Wb20Active);
-                if (log != null) log("TV · WB20 attivato per lo stadio (valori originali già sigillati nel backup SHA-256).");
             }
             if (enableCms && !cmsModeActivated && !string.Equals(initialColorSpace, "Custom", StringComparison.OrdinalIgnoreCase)) {
-                if (string.IsNullOrEmpty(initialColorSpace) || verifiedPreCalBackup == null) {
+                if (string.IsNullOrEmpty(initialColorSpace) || (verifiedPreCalBackup == null && !skipPreCalBackupMode)) {
                     throw new InvalidOperationException("Attivazione CMS bloccata: stato originale non verificato nel backup.");
                 }
                 cmsModeActivated = true; // Write-intent BEFORE mode mutation!
                 PersistJournal(JournalStage.CmsActivating);
-                tv.WriteVerified("colorSpace", "Custom", tvContext, ct);
+                if (!string.Equals(tv.ReadSingleValue("colorSpace", ct), "Custom", StringComparison.OrdinalIgnoreCase)) {
+                    tv.WriteVerified("colorSpace", "Custom", tvContext, ct);
+                }
                 if (string.IsNullOrEmpty(initialCmsAxis)) {
                     initialCmsAxis = tv.ReadSingleValue("colorSpace.Color", ct) ?? "";
                 }
                 for (int ax = 0; ax < 6; ax++) {
-                    tv.WriteVerified("colorSpace.Color", CmsAxes[ax], tvContext, ct);
+                    if (!string.Equals(tv.ReadSingleValue("colorSpace.Color", ct), CmsAxes[ax], StringComparison.OrdinalIgnoreCase)) {
+                        tv.WriteVerified("colorSpace.Color", CmsAxes[ax], tvContext, ct);
+                    }
                     activeCmsAxis = CmsAxes[ax];
                     int[] rgb = new int[3];
                     for (int ch = 0; ch < 3; ch++) {
@@ -3422,12 +3808,42 @@ namespace D65Cal {
                         if (!known[idx]) initialOnActivate[idx] = iv;
                         cache[idx] = iv;
                         known[idx] = true;
+                        if (skipPreCalBackupMode) verifiedInBackup[idx] = true;
                         rgb[ch] = initialOnActivate[idx];
                     }
                     if (!journalCms.ContainsKey(CmsAxes[ax])) journalCms[CmsAxes[ax]] = rgb;
                 }
                 PersistJournal(JournalStage.CmsActive);
-                if (log != null) log("TV · CMS Custom attivato per lo stadio (valori originali già sigillati nel backup SHA-256).");
+                if (log != null) log(skipPreCalBackupMode
+                    ? "TV · CMS Custom attivato per lo stadio (valori originali dei 6 assi letti e registrati nel journal di sessione)."
+                    : "TV · CMS Custom attivato per lo stadio (valori originali già sigillati nel backup SHA-256).");
+            } else if (enableCms && skipPreCalBackupMode && string.Equals(initialColorSpace, "Custom", StringComparison.OrdinalIgnoreCase)) {
+                if (string.IsNullOrEmpty(initialCmsAxis)) {
+                    initialCmsAxis = tv.ReadSingleValue("colorSpace.Color", ct) ?? "";
+                }
+                for (int ax = 0; ax < 6; ax++) {
+                    if (known[8 + ax * 3] && known[8 + ax * 3 + 1] && known[8 + ax * 3 + 2] &&
+                        verifiedInBackup[8 + ax * 3] && verifiedInBackup[8 + ax * 3 + 1] && verifiedInBackup[8 + ax * 3 + 2]) continue;
+                    if (!string.Equals(tv.ReadSingleValue("colorSpace.Color", ct), CmsAxes[ax], StringComparison.OrdinalIgnoreCase)) {
+                        tv.WriteVerified("colorSpace.Color", CmsAxes[ax], tvContext, ct);
+                    }
+                    activeCmsAxis = CmsAxes[ax];
+                    int[] rgb = new int[3];
+                    for (int ch = 0; ch < 3; ch++) {
+                        int iv;
+                        if (!TryParseInt(tv.ReadSingleValue(CmsChKeys[ch], ct), out iv) || iv < 0 || iv > 100) {
+                            throw new IOException("Lettura CMS fallita o fuori intervallo su " + CmsAxes[ax] + " " + CmsChKeys[ch]);
+                        }
+                        int idx = 8 + ax * 3 + ch;
+                        if (!known[idx]) initialOnActivate[idx] = iv;
+                        cache[idx] = iv;
+                        known[idx] = true;
+                        verifiedInBackup[idx] = true;
+                        rgb[ch] = initialOnActivate[idx];
+                    }
+                    if (!journalCms.ContainsKey(CmsAxes[ax])) journalCms[CmsAxes[ax]] = rgb;
+                }
+                PersistJournal(JournalStage.CmsActive);
             }
         }
 
@@ -3536,17 +3952,42 @@ namespace D65Cal {
 
         void EnsureCmsAxisKnown(int ax, CancellationToken token) {
             string axis = CmsAxes[ax];
-            if (activeCmsAxis != axis || tv.ReadSingleValue("colorSpace.Color", token) != axis) {
-                if (!string.Equals(initialColorSpace, "Custom", StringComparison.OrdinalIgnoreCase)) {
-                    cmsModeActivated = true; // Write-intent BEFORE mode write!
-                    PersistJournal(JournalStage.CmsActivating, axis);
+            string liveMode = tv.ReadSingleValue("colorSpace", token);
+            bool modeWasCustom = string.Equals(liveMode, "Custom", StringComparison.OrdinalIgnoreCase);
+            if (!modeWasCustom || activeCmsAxis != axis || !string.Equals(tv.ReadSingleValue("colorSpace.Color", token), axis, StringComparison.OrdinalIgnoreCase)) {
+                if (!modeWasCustom) {
+                    if (!string.Equals(initialColorSpace, "Custom", StringComparison.OrdinalIgnoreCase)) {
+                        cmsModeActivated = true; // Write-intent BEFORE mode write!
+                        PersistJournal(JournalStage.CmsActivating, axis);
+                    }
+                    tv.WriteVerified("colorSpace", "Custom", tvContext, token);
                 }
-                tv.WriteVerified("colorSpace", "Custom", tvContext, token);
                 if (string.IsNullOrEmpty(initialCmsAxis)) {
                     initialCmsAxis = tv.ReadSingleValue("colorSpace.Color", token) ?? "";
                 }
-                tv.WriteVerified("colorSpace.Color", axis, tvContext, token);
+                if (!string.Equals(tv.ReadSingleValue("colorSpace.Color", token), axis, StringComparison.OrdinalIgnoreCase)) {
+                    tv.WriteVerified("colorSpace.Color", axis, tvContext, token);
+                }
                 activeCmsAxis = axis;
+            }
+            bool needLazyRead = skipPreCalBackupMode && (!known[8 + ax * 3] || !verifiedInBackup[8 + ax * 3] ||
+                !known[8 + ax * 3 + 1] || !verifiedInBackup[8 + ax * 3 + 1] || !known[8 + ax * 3 + 2] || !verifiedInBackup[8 + ax * 3 + 2]);
+            if (needLazyRead) {
+                int[] rgb = new int[3];
+                for (int ch = 0; ch < 3; ch++) {
+                    int iv;
+                    if (!TryParseInt(tv.ReadSingleValue(CmsChKeys[ch], token), out iv) || iv < 0 || iv > 100) {
+                        throw new IOException("Lettura CMS fallita o fuori intervallo su " + axis + " " + CmsChKeys[ch]);
+                    }
+                    int idx = 8 + ax * 3 + ch;
+                    if (!known[idx]) initialOnActivate[idx] = iv;
+                    cache[idx] = iv;
+                    known[idx] = true;
+                    verifiedInBackup[idx] = true;
+                    rgb[ch] = initialOnActivate[idx];
+                }
+                if (!journalCms.ContainsKey(axis)) journalCms[axis] = rgb;
+                PersistJournal(JournalStage.CmsActive, axis);
             }
             for (int ch = 0; ch < 3; ch++) {
                 int idx = 8 + ax * 3 + ch;
@@ -3558,17 +3999,42 @@ namespace D65Cal {
 
         void EnsureWb20NodeKnown(int node, CancellationToken token) {
             string interval = ((node + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
-            if (activeWbInterval != interval || tv.ReadSingleValue("WB20P.Interval", token) != interval) {
-                if (!string.Equals(initialWb20Mode, "On", StringComparison.OrdinalIgnoreCase)) {
-                    wb20ModeActivated = true; // Write-intent BEFORE mode write!
-                    PersistJournal(JournalStage.Wb20Activating, interval);
+            string liveMode = tv.ReadSingleValue("WB20PointMode", token);
+            bool modeWasOn = string.Equals(liveMode, "On", StringComparison.OrdinalIgnoreCase);
+            if (!modeWasOn || activeWbInterval != interval || !string.Equals(tv.ReadSingleValue("WB20P.Interval", token), interval, StringComparison.OrdinalIgnoreCase)) {
+                if (!modeWasOn) {
+                    if (!string.Equals(initialWb20Mode, "On", StringComparison.OrdinalIgnoreCase)) {
+                        wb20ModeActivated = true; // Write-intent BEFORE mode write!
+                        PersistJournal(JournalStage.Wb20Activating, interval);
+                    }
+                    tv.WriteVerified("WB20PointMode", "On", tvContext, token);
                 }
-                tv.WriteVerified("WB20PointMode", "On", tvContext, token);
                 if (string.IsNullOrEmpty(initialWb20Interval)) {
                     initialWb20Interval = tv.ReadSingleValue("WB20P.Interval", token) ?? "";
                 }
-                tv.WriteVerified("WB20P.Interval", interval, tvContext, token);
+                if (!string.Equals(tv.ReadSingleValue("WB20P.Interval", token), interval, StringComparison.OrdinalIgnoreCase)) {
+                    tv.SelectWb20IntervalFast(interval, tvContext, token);
+                }
                 activeWbInterval = interval;
+            }
+            bool needLazyRead = skipPreCalBackupMode && (!known[26 + node * 3] || !verifiedInBackup[26 + node * 3] ||
+                !known[26 + node * 3 + 1] || !verifiedInBackup[26 + node * 3 + 1] || !known[26 + node * 3 + 2] || !verifiedInBackup[26 + node * 3 + 2]);
+            if (needLazyRead) {
+                int[] rgb = new int[3];
+                for (int ch = 0; ch < 3; ch++) {
+                    int iv;
+                    if (!TryParseInt(tv.ReadSingleValue(Wb20ChKeys[ch], token), out iv) || iv < -50 || iv > 50) {
+                        throw new IOException("Lettura WB20 fallita o fuori intervallo su " + interval + " " + Wb20ChKeys[ch]);
+                    }
+                    int idx = 26 + node * 3 + ch;
+                    if (!known[idx]) initialOnActivate[idx] = iv;
+                    cache[idx] = iv;
+                    known[idx] = true;
+                    verifiedInBackup[idx] = true;
+                    rgb[ch] = initialOnActivate[idx];
+                }
+                if (!journalWb20.ContainsKey(interval)) journalWb20[interval] = rgb;
+                PersistJournal(JournalStage.Wb20Active, interval);
             }
             for (int ch = 0; ch < 3; ch++) {
                 int idx = 26 + node * 3 + ch;
@@ -3584,7 +4050,10 @@ namespace D65Cal {
 
         void ChangeCore(int index, int value) {
             if (value < MinBound(index) || value > MaxBound(index)) throw new ArgumentOutOfRangeException("value");
-            if (!known[index] || !verifiedInBackup[index] || verifiedPreCalBackup == null) {
+            if (verifiedPreCalBackup == null && !skipPreCalBackupMode) {
+                throw new InvalidOperationException("Scrittura TV BLOCCATA · valore originale non acquisito, salvato e verificato per " + VirtualTv.Label(index) + ".");
+            }
+            if (index < 8 && (!known[index] || !verifiedInBackup[index])) {
                 throw new InvalidOperationException("Scrittura TV BLOCCATA · valore originale non acquisito, salvato e verificato per " + VirtualTv.Label(index) + ".");
             }
             ct.ThrowIfCancellationRequested();
@@ -3615,6 +4084,110 @@ namespace D65Cal {
                 if (liveCur != value) tv.WriteVerified(Wb20ChKeys[(index - 26) % 3], value, tvContext, ct, activeWbInterval, liveCur);
             }
             cache[index] = value;
+        }
+
+        int IBatchControls.ChangeWb20Node(int node, int? targetR, int? targetG, int? targetB) {
+            using (tv.Operation(ct)) return ChangeWb20NodeCore(node, targetR, targetG, targetB);
+        }
+
+        int ChangeWb20NodeCore(int node, int? targetR, int? targetG, int? targetB) {
+            if (node < 0 || node >= 20 || 26 + node * 3 + 2 >= cache.Length)
+                throw new ArgumentOutOfRangeException("node");
+            if (verifiedPreCalBackup == null && !skipPreCalBackupMode)
+                throw new InvalidOperationException("Scrittura WB20 BLOCCATA · backup originale non verificato.");
+            ct.ThrowIfCancellationRequested();
+
+            int?[] req = { targetR, targetG, targetB };
+            for (int ch = 0; ch < 3; ch++) {
+                if (!req[ch].HasValue) continue;
+                int idx = 26 + node * 3 + ch;
+                if (req[ch].Value < MinBound(idx) || req[ch].Value > MaxBound(idx))
+                    throw new ArgumentOutOfRangeException("value");
+            }
+            string interval = ((node + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
+
+            // Ensure WB20PointMode is On without rewriting when already verified On, and lazily read node if SkipPreCalBackup.
+            bool needLazy = skipPreCalBackupMode && (!known[26 + node * 3] || !verifiedInBackup[26 + node * 3] ||
+                !known[26 + node * 3 + 1] || !verifiedInBackup[26 + node * 3 + 1] ||
+                !known[26 + node * 3 + 2] || !verifiedInBackup[26 + node * 3 + 2]);
+            if (needLazy || (!wb20ModeActivated && !string.Equals(initialWb20Mode, "On", StringComparison.OrdinalIgnoreCase))) {
+                EnsureWb20NodeKnown(node, ct);
+            } else {
+                for (int ch = 0; ch < 3; ch++) {
+                    int idx = 26 + node * 3 + ch;
+                    if (!known[idx] || !verifiedInBackup[idx]) {
+                        throw new InvalidOperationException("Scrittura WB20 bloccata: valore originale non salvato/verificato per " + interval + " " + Wb20ChKeys[ch]);
+                    }
+                }
+            }
+
+            var eff = new int?[3];
+            var expectedBefore = new int?[3];
+            bool anyChange = false;
+            for (int ch = 0; ch < 3; ch++) {
+                if (!req[ch].HasValue) continue;
+                int idx = 26 + node * 3 + ch;
+                int liveCur = touched[idx] ? cache[idx] : initialOnActivate[idx];
+                if (liveCur == req[ch].Value) continue;
+                eff[ch] = req[ch].Value;
+                expectedBefore[ch] = liveCur;
+                anyChange = true;
+            }
+            if (!anyChange) return 0;
+
+            // Record write-intent on ALL modified channels BEFORE sending any RPC!
+            for (int ch = 0; ch < 3; ch++) {
+                if (eff[ch].HasValue) touched[26 + node * 3 + ch] = true;
+            }
+            int wrote;
+            try {
+                wrote = tv.WriteWb20NodeVerified(interval, eff[0], eff[1], eff[2], expectedBefore, tvContext, ct);
+            } catch {
+                activeWbInterval = "";
+                throw;
+            }
+            activeWbInterval = interval;
+            for (int ch = 0; ch < 3; ch++) {
+                if (eff[ch].HasValue) cache[26 + node * 3 + ch] = eff[ch].Value;
+            }
+            return wrote;
+        }
+
+        int IBatchControls.ChangeWb2Batch(int?[] targets6) {
+            using (tv.Operation(ct)) return ChangeWb2BatchCore(targets6);
+        }
+
+        int ChangeWb2BatchCore(int?[] targets6) {
+            if (targets6 == null || targets6.Length != 6) throw new ArgumentException("Attesi 6 canali WB2.");
+            if (verifiedPreCalBackup == null && !skipPreCalBackupMode)
+                throw new InvalidOperationException("Scrittura WB2 BLOCCATA · backup originale non verificato.");
+            ct.ThrowIfCancellationRequested();
+
+            var eff = new int?[6];
+            var expectedBefore = new int?[6];
+            bool anyChange = false;
+            for (int k = 0; k < 6; k++) {
+                if (!targets6[k].HasValue) continue;
+                int v = targets6[k].Value;
+                if (v < MinBound(k) || v > MaxBound(k)) throw new ArgumentOutOfRangeException("value");
+                if (!known[k] || !verifiedInBackup[k])
+                    throw new InvalidOperationException("Scrittura WB2 BLOCCATA · valore originale non verificato per " + Wb2Keys[k]);
+                if (cache[k] == v) continue;
+                eff[k] = v;
+                expectedBefore[k] = cache[k];
+                anyChange = true;
+            }
+            if (!anyChange) return 0;
+
+            // Record write-intent on ALL modified WB2 channels BEFORE sending the single batch RPC!
+            for (int k = 0; k < 6; k++) {
+                if (eff[k].HasValue) touched[k] = true;
+            }
+            int wrote = tv.WriteWb2BatchVerified(eff, expectedBefore, tvContext, ct);
+            for (int k = 0; k < 6; k++) {
+                if (eff[k].HasValue) cache[k] = eff[k].Value;
+            }
+            return wrote;
         }
 
         // Hardware-safe atomic rollback using FRESH independent SEQUENTIAL operation-sized CancellationTokens
@@ -3679,6 +4252,19 @@ namespace D65Cal {
                     throw new InvalidOperationException("Rollback incoerente tra stato in memoria e backup verificato (" +
                         string.Join("; ", divergences) + "). Nessuna scrittura inviata al TV. " + recoveryAdvice);
                 }
+            } else if (skipPreCalBackupMode) {
+                var divergences = new List<string>();
+                for (int i = 0; i < 8; i++) {
+                    authoritative[i] = initialOnActivate[i];
+                    if (known[i] && targetValues[i] != initialOnActivate[i]) {
+                        divergences.Add(VirtualTv.Label(i) + ": targetValues=" + targetValues[i] + " vs stato iniziale sessione=" + initialOnActivate[i]);
+                    }
+                }
+                if (divergences.Count > 0) {
+                    tv.InvalidateRestore();
+                    throw new InvalidOperationException("Rollback incoerente in modalità veloce (" + string.Join("; ", divergences) + "). Nessuna scrittura inviata al TV.");
+                }
+                for (int i = 8; i < cache.Length; i++) authoritative[i] = initialOnActivate[i];
             } else {
                 for (int i = 0; i < 8; i++) authoritative[i] = targetValues[i];
                 for (int i = 8; i < cache.Length; i++) authoritative[i] = initialOnActivate[i];
@@ -3694,9 +4280,9 @@ namespace D65Cal {
             for (int node = 0; node < 20 && 26 + node * 3 + 2 < touched.Length; node++) {
                 if (touched[26 + node * 3] || touched[26 + node * 3 + 1] || touched[26 + node * 3 + 2]) touchedWb20Nodes++;
             }
-            int verifyBase = (verifiedPreCalBackup != null && verifiedPreCalBackup.Values != null) ? verifiedPreCalBackup.Values.Count : 22;
-            int verifyWb20 = (verifiedPreCalBackup != null && verifiedPreCalBackup.Wb20Grid != null) ? verifiedPreCalBackup.Wb20Grid.Count : 0;
-            int verifyCms = (verifiedPreCalBackup != null && verifiedPreCalBackup.CmsGrid != null) ? verifiedPreCalBackup.CmsGrid.Count : 0;
+            int verifyBase = (verifiedPreCalBackup != null && verifiedPreCalBackup.Values != null) ? verifiedPreCalBackup.Values.Count : Math.Max(22, journalValues.Count);
+            int verifyWb20 = (verifiedPreCalBackup != null && verifiedPreCalBackup.Wb20Grid != null) ? verifiedPreCalBackup.Wb20Grid.Count : journalWb20.Count;
+            int verifyCms = (verifiedPreCalBackup != null && verifiedPreCalBackup.CmsGrid != null) ? verifiedPreCalBackup.CmsGrid.Count : journalCms.Count;
 
             // Operation-sized independent budgets: restore writes sized on touched items, verify sized on full backup inventory
             // and auto-adapted to the actual CaptureFullWithGrids duration measured on this TV/LAN.
@@ -3894,19 +4480,25 @@ namespace D65Cal {
                         }
                         int nodeIdx = node;
                         safeStep("WB20 " + interval, () => {
-                            bool wMode, wInt;
-                            tv.WriteVerifiedIdempotentWithRetry("WB20PointMode", "On", tvContext, rct, log, out wMode);
-                            tv.WriteVerifiedIdempotentWithRetry("WB20P.Interval", interval, tvContext, rct, log, out wInt);
+                            int bOff = 26 + nodeIdx * 3;
+                            int? tR = (touched[bOff] && known[bOff]) ? (int?)authoritative[bOff] : null;
+                            int? tG = (touched[bOff + 1] && known[bOff + 1]) ? (int?)authoritative[bOff + 1] : null;
+                            int? tB = (touched[bOff + 2] && known[bOff + 2]) ? (int?)authoritative[bOff + 2] : null;
+                            if (!tR.HasValue && !tG.HasValue && !tB.HasValue) return;
+                            int wroteNode;
+                            tv.WriteWb20NodeIdempotentWithRetry(interval, tR, tG, tB, tvContext, rct, log, out wroteNode);
                             activeWbInterval = interval;
-                            for (int ch = 0; ch < 3; ch++) {
-                                rct.ThrowIfCancellationRequested();
-                                int idx = 26 + nodeIdx * 3 + ch;
-                                if (!touched[idx] || !known[idx]) continue;
-                                int tgt = authoritative[idx];
-                                bool wrote;
-                                tv.WriteVerifiedIdempotentWithRetry(Wb20ChKeys[ch], tgt, tvContext, rct, log, out wrote, interval);
-                                if (wrote && log != null) log("TV · ripristino WB20 " + interval + " " + Wb20ChKeys[ch] + " → " + tgt);
-                                cache[idx] = tgt;
+                            if (tR.HasValue) {
+                                if (wroteNode > 0 && log != null) log("TV · ripristino WB20 " + interval + " " + Wb20ChKeys[0] + " → " + tR.Value);
+                                cache[bOff] = tR.Value;
+                            }
+                            if (tG.HasValue) {
+                                if (wroteNode > 0 && log != null) log("TV · ripristino WB20 " + interval + " " + Wb20ChKeys[1] + " → " + tG.Value);
+                                cache[bOff + 1] = tG.Value;
+                            }
+                            if (tB.HasValue) {
+                                if (wroteNode > 0 && log != null) log("TV · ripristino WB20 " + interval + " " + Wb20ChKeys[2] + " → " + tB.Value);
+                                cache[bOff + 2] = tB.Value;
                             }
                         });
                     }
@@ -3935,11 +4527,12 @@ namespace D65Cal {
                 // 4) SEQUENTIAL verification phase: timer starts ONLY NOW so a long/cancelled restore never starves certification!
                 RestoreVerificationReport cert = null;
                 LastVerifyPhaseStartedUtc = DateTimeOffset.UtcNow;
+                TvBackupRecord verifyRecord = verifiedPreCalBackup ?? (skipPreCalBackupMode ? BuildSessionBackupRecord(JournalStage.Restoring, "verify") : null);
                 using (var verifyCts = new CancellationTokenSource(verifyBudgetMs)) {
                     CancellationToken vct = verifyCts.Token;
-                    if (verifiedPreCalBackup != null) {
+                    if (verifyRecord != null) {
                         try {
-                            cert = tv.VerifyRestoredStateCore(verifiedPreCalBackup, vct, null, null, true, false);
+                            cert = tv.VerifyRestoredStateCore(verifyRecord, vct, null, null, true, false);
                         } catch (OperationCanceledException) {
                             cancelled = true;
                             interrupted.Add("Verifica finale");
@@ -3955,8 +4548,8 @@ namespace D65Cal {
                             Timestamp = DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture),
                             Context = tvContext,
                             SignalMode = tvSignalMode,
-                            DeviceId = verifiedPreCalBackup != null ? (verifiedPreCalBackup.DeviceId ?? "") : "",
-                            DeviceModel = verifiedPreCalBackup != null ? (verifiedPreCalBackup.DeviceModel ?? "") : "",
+                            DeviceId = verifyRecord != null ? (verifyRecord.DeviceId ?? "") : "",
+                            DeviceModel = verifyRecord != null ? (verifyRecord.DeviceModel ?? "") : "",
                             Level = RestoreCertificationLevel.NotCertified,
                             LevelName = "NotCertified",
                             Certified = false,
@@ -3967,7 +4560,10 @@ namespace D65Cal {
                     cert.NotAttempted = new List<string>(notAttempted);
                     cert.Interrupted = new List<string>(interrupted);
 
-                    if (hasIncompleteOutcome || !cert.FullCertified) {
+                    bool certAccepted = skipPreCalBackupMode
+                        ? (cert.Certified && cert.Mismatches.Count == 0 && cert.Unverified.Count == 0)
+                        : cert.FullCertified;
+                    if (hasIncompleteOutcome || !certAccepted) {
                         // Never declare certified in the presence of cancellation, skipped/interrupted controls, or errors!
                         cert.Level = RestoreCertificationLevel.NotCertified;
                         cert.LevelName = "NotCertified";

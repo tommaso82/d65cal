@@ -26,7 +26,7 @@ namespace D65Cal {
             return UseJointWb2 ? JointCms.MinimumTrials : JointCms.SweepBudget;
         } }
         public bool DryRun;
-        public bool MapResponse, MapExtended, MapPanelLight, UseJointWb2, UseJointWb20, Wb20Include5Pct;
+        public bool MapResponse, MapExtended, MapPanelLight, UseJointWb2, UseJointWb20, Wb20Include5Pct, SkipPreCalBackup;
         // Only WB2 uses RB. Zero requests both maps without RB.
         public int? RbIterations;
         internal void ValidateWb22(Setup cfg) {
@@ -1090,6 +1090,7 @@ namespace D65Cal {
             ClearAnchorCache(); // Never reuse pre-DDC cached readings during AutoCal!
 
             string expectedContext = tv.IsRealHardware ? tv.Context : C.Context;
+            if (OnEnterTvIoStandby != null) OnEnterTvIoStandby();
             var tx = new Transaction(tv, expectedContext, file, Log, opts);
             if (opts.MapResponse) {
                 MapDisplay(tv, tx, opts, expectedContext);
@@ -1201,6 +1202,7 @@ namespace D65Cal {
                         RunJointWb20(tv, tx, opts, state, ++currentStage, totalStages, lim);
                     } else {
                     VerifySignalBetweenStages("WB 20 Punti");
+                    if (OnEnterTvIoStandby != null) OnEnterTvIoStandby();
                     tx.PrepareStage(true, false);
                     state = tv.Snapshot();
                     currentStage++;
@@ -1253,6 +1255,7 @@ namespace D65Cal {
                     RunJointCms(tv, tx, state, ++currentStage, totalStages, opts.Iterations, opts.Cms22);
                 } else if (opts.RunCms && Trials < cmsLimit) {
                     VerifySignalBetweenStages("CMS 6 Assi");
+                    if (OnEnterTvIoStandby != null) OnEnterTvIoStandby();
                     tx.PrepareStage(false, true);
                     state = tv.Snapshot();
                     currentStage++;
@@ -1351,11 +1354,8 @@ namespace D65Cal {
                     Stop.ThrowIfCancellationRequested();
 
                     PostAnchor = MeasurePostAnchor(PreAnchor, opts.MeasurePostBlack);
-                    bool passiveGain = opts.FixedWbPolicy && state.Length >= 3 && tx.Original.Length >= 3 &&
-                        state[0] <= Math.Max(0, tx.Original[0]) &&
-                        state[1] <= Math.Max(0, tx.Original[1]) &&
-                        state[2] <= Math.Max(0, tx.Original[2]) &&
-                        (state[0] < tx.Original[0] || state[1] < tx.Original[1] || state[2] < tx.Original[2]);
+                    bool passiveGain = opts.FixedWbPolicy &&
+                        PhotometricReview.IsPassiveWhiteAttenuation(tx.Original, state, PreAnchor, PostAnchor, LastJoint);
                     bool useDomainGate = opts.EnforceDomainGate || opts.DomainGate != null || opts.JointSession;
                     var gateCriteria = opts.DomainGate ?? (opts.AdioGuards != null ? opts.AdioGuards.ToDomainGateCriteria() : DomainGateCriteria.AdioSdrV1PreRegistered());
                     if (opts.FixedWbPolicy) gateCriteria = PhotometricReview.FixedWbCriteria(passiveGain);
@@ -1426,14 +1426,17 @@ namespace D65Cal {
                                 tx.VerifyCurrent();
                                 PostAnchor = MeasurePostAnchor(PreAnchor, opts.MeasurePostBlack);
                             }
+                            bool finalPassiveGain = opts.FixedWbPolicy &&
+                                PhotometricReview.IsPassiveWhiteAttenuation(tx.Original, state, PreAnchor, PostAnchor, LastJoint);
+                            var finalCriteria = opts.FixedWbPolicy ? PhotometricReview.FixedWbCriteria(finalPassiveGain) : gateCriteria;
                             var finalGate = cms22 ? Metrics.MeasureDomains(C,PreAnchor,PostAnchor,preIndep,finalIndep) :
-                                Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, finalIndep, gateCriteria);
+                                Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, finalIndep, finalCriteria);
                             LastDomainVerification = finalGate;
                             LastPhotometricDecomposition = finalGate.Photometry;
-                            bool finalWarning = opts.Nits == null ? PhotometricReview.Eligible(finalGate, independent.Count, passiveGain)
+                            bool finalWarning = opts.Nits == null ? PhotometricReview.Eligible(finalGate, independent.Count, finalPassiveGain)
                                 : CheckNitGate(finalGate, finalIndep, independent.Count, "Conferma");
                             finalWarning = cms22 ? CheckCms22(finalGate,preIndep,finalIndep,"Conferma") :
-                                CheckSessionQuality(opts,finalGate,preIndep,finalIndep,"Conferma",finalWarning,passiveGain);
+                                CheckSessionQuality(opts,finalGate,preIndep,finalIndep,"Conferma",finalWarning,finalPassiveGain);
                             if (recoverWb && !finalGate.Passed) {
                                 RestorePreCms(tx,state,"Veto CMS alla conferma");
                                 continue;

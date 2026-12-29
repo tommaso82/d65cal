@@ -8,6 +8,45 @@ namespace D65Cal {
     internal static class PhotometricReview {
         internal const double WhiteLimit = 5, PassiveWhiteLossLimit = 10, TotalYLimit = 2, EotfLimit = 1.5;
 
+        // Physical passive white attenuation at fixed backlight:
+        // W_post <= W_pre (no net white luminance rise), at least one Gain channel reduced below
+        // initialNative, and any Gain channel above Math.Max(0, initialNative[k]) strictly within
+        // the empirically verified unclipped moderate positive allowance (e.g. firmware white-normalized R-Gain).
+        internal static bool IsPassiveWhiteAttenuation(int[] initialState, int[] finalState,
+            PhotometricAnchor preAnchor, PhotometricAnchor postAnchor, JointRun lastJoint) {
+            if (initialState == null || finalState == null || initialState.Length < 3 || finalState.Length < 3)
+                return false;
+            if (preAnchor == null || postAnchor == null || !(preAnchor.White > 0.0) || !(postAnchor.White > 0.0))
+                return false;
+            if (postAnchor.White > preAnchor.White + 1e-6) return false;
+            var posVerified = new bool[3];
+            var posCeiling = new[] { int.MaxValue, int.MaxValue, int.MaxValue };
+            if (lastJoint != null) {
+                var runs = lastJoint.Earlier != null ? lastJoint.Earlier.Concat(new[] { lastJoint }) : new[] { lastJoint };
+                foreach (var r in runs) {
+                    if (r == null) continue;
+                    for (int k = 0; k < 3; k++) {
+                        if (r.PositiveVerified != null && k < r.PositiveVerified.Length && r.PositiveVerified[k])
+                            posVerified[k] = true;
+                        if (r.PositiveCeiling != null && k < r.PositiveCeiling.Length)
+                            posCeiling[k] = Math.Min(posCeiling[k], r.PositiveCeiling[k]);
+                    }
+                }
+            }
+            bool anyReduced = false;
+            for (int k = 0; k < 3; k++) {
+                int baseCap = Math.Max(0, initialState[k]);
+                if (finalState[k] > baseCap) {
+                    if (!posVerified[k] ||
+                        finalState[k] > baseCap + JointWb2.MaxPositiveGainAllowance ||
+                        finalState[k] > posCeiling[k])
+                        return false;
+                }
+                if (finalState[k] < initialState[k]) anyReduced = true;
+            }
+            return anyReduced;
+        }
+
         internal static DomainGateCriteria FixedWbCriteria(bool passiveGainAttenuation = false) {
             var criteria = DomainGateCriteria.AdioSdrV1PreRegistered();
             if (passiveGainAttenuation) {

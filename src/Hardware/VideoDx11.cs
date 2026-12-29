@@ -548,8 +548,7 @@ namespace D65Cal {
         internal void InterruptBlack() { blackSince = -1; }
 
         internal void EnterBlackStandby(long now) {
-            hotSince = -1;
-            blackSince = now;
+            if (blackSince < 0) blackSince = now;
             Due = 0;
         }
 

@@ -473,6 +473,138 @@ namespace D65Cal {
             }
         }
 
+        static void CheckWb20StandbyAndNode5PctRespect() {
+            // Replicates real QE65Q90T + Spyder 2024 session (Black = 0.044 nit, 5% IRE ~ 0.20 nit):
+            // 1) Verifies OnEnterTvIoStandby is invoked BEFORE every WB20 multi-write block (PrepareStage, CombProbe write/restore, Pass 1, Trim, RestorePreWb20).
+            // 2) Verifies Wb20Include5Pct == false strictly locks node 5% (lockReasons[0] == "5% IRE disattivato", Delta == 0),
+            //    while Wb20Include5Pct == true frees and corrects node 5% when valid.
+            string saved = Report.Archive;
+            try {
+                Report.Archive = Path.Combine("verifiche", "wb20-standby-5pct-" + Guid.NewGuid().ToString("N"));
+                foreach (bool include5 in new[] { false, true }) {
+                    var cfg = new Setup { Delay = 0, Hardware = true, Multipoint = true, Meter = "Datacolor Spyder 2024", White = 147.0, Black = 0.044, OverrideSdrBlack = true, Limit = 90 };
+                    var fake = new FaultableMockQ90T();
+                    var transport = new SamsungClient(fake.Handle, "tok", "CERT_WB20_STDBY_" + include5);
+                    transport.SetWriteUnlocked(true);
+                    int standbyCalls = 0;
+                    int wb20WritesWithoutPriorStandby = 0;
+                    bool standbyArmedForWriteBlock = false;
+                    int wb20ModeWriteCount = 0;
+                    fake.OnBeforeCall = (meth, p, isW) => {
+                        if (isW && meth == "WB20PointModeControl" && p.ContainsKey("WB20PointMode") && Convert.ToString(p["WB20PointMode"]) == "On")
+                            wb20ModeWriteCount++;
+                        if (isW && (meth == "WB20P.RedControl" || meth == "WB20P.GreenControl" || meth == "WB20P.BlueControl")) {
+                            if (!standbyArmedForWriteBlock) wb20WritesWithoutPriorStandby++;
+                        }
+                        return null;
+                    };
+
+                    using (var rep = new Report(cfg, "WB20 Standby e 5Pct " + include5)) {
+                        var ctrl = new SamsungTvControls(transport, cfg, CancellationToken.None);
+                        var meter = new ScriptedMeter { Next = (p, seq) => {
+                            // Any patch read represents a PaintPatch() re-arming the watchdog, resetting standby latch.
+                            standbyArmedForWriteBlock = false;
+                            double s = Science.Clamp(p.Codes.Map(cfg.Signal).Max, 0.0, 1.0);
+                            V rgb = cfg.Inverse.Apply(p.Target);
+                            double[] c = { rgb.X, rgb.Y, rgb.Z };
+                            // Strong error at 5%..25% + midtone ripple so both 5% (when enabled) and 20-80% need correction + trim.
+                            double lowErr = Math.Max(0.0, 1.0 - s / 0.30);
+                            c[0] *= (1.0 - 0.14 * lowErr);
+                            c[2] *= (1.0 + 0.08 * Math.Sin(s * Math.PI));
+                            if (Convert.ToString(fake.Store["WB20PointMode"]) == "On") {
+                                for (int j = 0; j < 20; j++) {
+                                    string key = ((j + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
+                                    int[] w = fake.Wb20[key];
+                                    double hat = Math.Max(0.0, 1.0 - Math.Abs(s * 20.0 - j - 1.0) / 1.5);
+                                    if (hat > 0.0) {
+                                        for (int ch = 0; ch < 3; ch++) c[ch] *= Math.Exp(0.008 * w[ch] * hat);
+                                    }
+                                }
+                            }
+                            return cfg.RGB.Apply(new V(c[0], c[1], c[2]));
+                        }};
+                        var plan = new AutoCalPlan { Profile = CalProfile.OnlyWb20, Wb20Include5Pct = include5, SkipPreCalBackup = true, Result = CalResult.Keep };
+                        var opts = plan.Build(cfg);
+                        var eng = new Engine {
+                            C = cfg, Meter = meter, Log = rep.Log, Record = rep.Record,
+                            OnEnterTvIoStandby = () => { standbyCalls++; standbyArmedForWriteBlock = true; }
+                        };
+                        eng.Auto(ctrl, rep.FileName("backup.json"), opts);
+
+                        Assert(eng.Accepted && eng.LastWb20 != null && eng.LastWb20.Accepted,
+                            "WB20 Standby/5% · accettato (include5=" + include5 + ", reason=" + (eng.LastWb20 == null ? "" : eng.LastWb20.StopReason) + ")");
+                        Assert(wb20WritesWithoutPriorStandby == 0 && standbyCalls >= 7,
+                            "WB20 Standby · OnEnterTvIoStandby chiamato prima di OGNI blocco scritture WB20 (calls=" + standbyCalls + ", unguarded=" + wb20WritesWithoutPriorStandby + ")");
+                        Assert(wb20ModeWriteCount == 1,
+                            "WB20 Ottimizzazione · WB20PointMode=On scritto UNA sola volta in tutta la sessione (scritto " + wb20ModeWriteCount + "x)");
+
+                        var k5 = eng.LastWb20.Knots[0];
+                        Assert(k5.Ire == 5, "WB20 Nodo 5% · diagnostica presente");
+                        if (!include5) {
+                            Assert(!k5.Free && !k5.Measured && k5.LockReason == "5% IRE disattivato" &&
+                                k5.Delta.All(v => v == 0) && fake.Wb20["5%"].All(v => v == 0),
+                                "WB20 Nodo 5% · bloccato rigidamente quando Wb20Include5Pct=false (lock='" + k5.LockReason + "')");
+                        } else {
+                            Assert(k5.Free && k5.Measured && fake.Wb20["5%"].Any(v => v != 0),
+                                "WB20 Nodo 5% · libero e corretto quando Wb20Include5Pct=true su Spyder 2024");
+                        }
+                    }
+                }
+
+                // Also verify OnEnterTvIoStandby fires before RestorePreWb20 (in-stage WB20 rollback)
+                {
+                    var cfg = new Setup { Delay = 0, Hardware = true, Multipoint = true, Meter = "Datacolor Spyder 2024", White = 120, Black = 0.044, OverrideSdrBlack = true, Limit = 80 };
+                    var fake = new FaultableMockQ90T();
+                    var transport = new SamsungClient(fake.Handle, "tok", "CERT_WB20_STDBY_RB");
+                    transport.SetWriteUnlocked(true);
+                    bool standbyArmed = false;
+                    int unguardedWrites = 0;
+                    fake.OnBeforeCall = (meth, p, isW) => {
+                        if (isW && (meth == "WB20P.RedControl" || meth == "WB20P.GreenControl" || meth == "WB20P.BlueControl")) {
+                            if (!standbyArmed) unguardedWrites++;
+                        }
+                        return null;
+                    };
+                    using (var rep = new Report(cfg, "WB20 Standby Rollback")) {
+                        var ctrl = new SamsungTvControls(transport, cfg, CancellationToken.None);
+                        var meter = new ScriptedMeter { Next = (p, seq) => {
+                            standbyArmed = false;
+                            double s = Science.Clamp(p.Codes.Map(cfg.Signal).Max, 0.0, 1.0);
+                            V rgb = cfg.Inverse.Apply(p.Target);
+                            double[] c = { rgb.X, rgb.Y, rgb.Z };
+                            c[2] *= (1.0 + 0.05 * Math.Sin(s * Math.PI));
+                            if (Convert.ToString(fake.Store["WB20PointMode"]) == "On") {
+                                for (int j = 0; j < 20; j++) {
+                                    string key = ((j + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
+                                    int[] w = fake.Wb20[key];
+                                    double hat = Math.Max(0.0, 1.0 - Math.Abs(s * 20.0 - j - 1.0) / 1.5);
+                                    if (hat > 0.0) {
+                                        for (int ch = 0; ch < 3; ch++) c[ch] *= Math.Exp(0.008 * w[ch] * hat);
+                                    }
+                                }
+                                // Trigger in-stage white guard (>4.2%) after Pass 1 writes so RestorePreWb20 executes!
+                                if (p.Ire >= 99.5 && fake.Wb20.Values.Any(arr => arr.Any(v => v != 0))) {
+                                    return cfg.RGB.Apply(new V(c[0], c[1], c[2])) * 1.07;
+                                }
+                            }
+                            return cfg.RGB.Apply(new V(c[0], c[1], c[2]));
+                        }};
+                        var opts = new AutoCalPlan { Profile = CalProfile.OnlyWb20, Wb20Include5Pct = false, SkipPreCalBackup = true, Result = CalResult.Keep }.Build(cfg);
+                        var eng = new Engine {
+                            C = cfg, Meter = meter, Log = rep.Log, Record = rep.Record,
+                            OnEnterTvIoStandby = () => { standbyArmed = true; }
+                        };
+                        eng.Auto(ctrl, rep.FileName("backup.json"), opts);
+                        Assert(!eng.Accepted && eng.LastWb20 != null && eng.LastWb20.PreWb20Restored && unguardedWrites == 0 &&
+                            Convert.ToString(fake.Store["WB20PointMode"]) == "Off",
+                            "WB20 Standby Rollback · RestorePreWb20 protetto da OnEnterTvIoStandby e ripristinato a Off");
+                    }
+                }
+            } finally {
+                Report.Archive = saved;
+            }
+        }
+
         static void Wb20Tests() {
             CheckWb20PiecewiseLabJacobian();
             CheckWb20CombModelMultiplicativeAdditiveAndZeroBleed();
@@ -480,6 +612,7 @@ namespace D65Cal {
             CheckWb20White100StabilityWith95PctError();
             CheckWb20CascadeFallbackPreservesWb2();
             CheckWb20Spyder5ShadowOnlyImprovementAccepted();
+            CheckWb20StandbyAndNode5PctRespect();
             CheckWb20VirtualTvInterKnotAndMeter5PctPolicy();
         }
     }

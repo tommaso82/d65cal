@@ -46,6 +46,37 @@ namespace D65Cal {
                     trAt.Profile.Jacobian.Add(new ResponseSlope { Control = a.Id, Level = l, Step = 2, DX = 0.01 });
             var checkAt = new JointWb2(cfg, new AdioGuards(), axes, levels, trAt, CancellationToken.None);
             Assert(checkAt.AtTarget(scanAt20), "AtTarget · tolleranza 2.0 m-u'v' estesa al 20% IRE");
+
+            // Verify FinalRgb filters degenerate common-mode (-1, -1, -1) Gain shifts inside noise.
+            var cmScan = new ResponseScan();
+            foreach (int l in levels) {
+                var t = Patterns.Gray(cfg, l).Target;
+                V xyz = t * 0.92 + new V(0.002 * t.Y, 0, 0);
+                cmScan.Points.Add(new ResponsePoint { Level = l, X = xyz.X, Y = xyz.Y, Z = xyz.Z, Replicas = 3, SigmaUvMilli = 0.12 });
+            }
+            var cmRun = new JointRun { Profile = new DisplayResponse(), Baseline = cmScan,
+                Experimental = new Wb22Step { FinalRgb = true, TrustRadius = 1 }, Limits = new AdioIterations() };
+            var cmSlopes = levels.Select(l => new V[6]).ToArray();
+            for (int i = 0; i < levels.Length; i++) {
+                var t = Patterns.Gray(cfg, levels[i]).Target;
+                cmSlopes[i][0] = new V(-0.005 * t.Y, -0.006 * t.Y, -0.007 * t.Y);
+                cmSlopes[i][1] = new V(0.002 * t.Y, 0.003 * t.Y, 0.001 * t.Y);
+                cmSlopes[i][2] = new V(0.001 * t.Y, 0.0005 * t.Y, 0.0055 * t.Y);
+            }
+            var cmAxes = new[] {
+                new ResponseAxis("Gain R", 0, -25, 25, 2, v => { }),
+                new ResponseAxis("Gain G", -8, -25, 25, 2, v => { }),
+                new ResponseAxis("Gain B", -21, -25, 25, 2, v => { }),
+                new ResponseAxis("Offset R", 0, -25, 25, 2, v => { }),
+                new ResponseAxis("Offset G", 0, -25, 25, 2, v => { }),
+                new ResponseAxis("Offset B", 0, -25, 25, 2, v => { })
+            };
+            var cmSearch = new JointWb2(cfg, new AdioGuards(), cmAxes, levels, cmRun, CancellationToken.None,
+                null, cmSlopes, cmSlopes, cmSlopes, new[] { 0, 0, 0, 0, 0, 0 }, true,
+                new[] { true, false, false }, new[] { int.MaxValue, int.MaxValue, int.MaxValue });
+            cmSearch.Search(1, name => cmScan);
+            Assert(cmRun.Trials.Count == 0 || !cmRun.Trials.First().Delta.Take(3).SequenceEqual(new[] { -1, -1, -1 }),
+                "FinalRgb · rifiuto deriva degenerata di modo comune (-1,-1,-1) nel rumore");
         }
 
         static void CheckFixedWbPolicy() {
@@ -260,11 +291,154 @@ namespace D65Cal {
             }
         }
 
+        static void CheckQ90tInternalNormalizedPositiveRedGain() {
+            // Faithful QE65Q90T offline model:
+            // Starts at Reset (0,0,0 | 0,0,0), ~8050 K, W0 = 147.14 nit, RGB ~ 89.8 / 100.9 / 121.1%.
+            // R-Gain uses firmware internal white normalization (dY/dGainR < 0, zero clipping up to +6),
+            // true D65 optimum near (+4, -8, -20 | +2, +1, +1) with W_post ~ 135.08 nit (DeltaW ~ -8.2%),
+            // while excessive R-Offset (> +4) introduces realistic 30-50% midtone / 97% highlight distortion.
+            var cfg = new Setup { Delay = 0, Hardware = true, White = 147.14, Gamma = 0.0, OverrideSdrBlack = true, Black = 0.0 };
+            var fake = new FaultableMockQ90T();
+            fake.Store["R-Gain"] = 0; fake.Store["G-Gain"] = 0; fake.Store["B-Gain"] = 0;
+            fake.Store["R-Offset"] = 0; fake.Store["G-Offset"] = 0; fake.Store["B-Offset"] = 0;
+            var transport = new SamsungClient(fake.Handle, "tok", "CERT_Q90T_NORM_R");
+            transport.SetWriteUnlocked(true);
+
+            using (var rep = new Report(cfg, "Q90T R-Gain normalizzato internamente")) {
+                var tv = new SamsungTvControls(transport, cfg, CancellationToken.None);
+                var meter = new ScriptedMeter { Next = (patch, seq) => {
+                    int gr = Convert.ToInt32(fake.Store["R-Gain"]);
+                    int gg = Convert.ToInt32(fake.Store["G-Gain"]);
+                    int gb = Convert.ToInt32(fake.Store["B-Gain"]);
+                    int or_ = Convert.ToInt32(fake.Store["R-Offset"]);
+                    int og = Convert.ToInt32(fake.Store["G-Offset"]);
+                    int ob = Convert.ToInt32(fake.Store["B-Offset"]);
+                    double s = Math.Max(0.15, cfg.Signal(patch.Codes.Max));
+                    double offW = (1.0 - s) / Math.Max(0.18, s);
+
+                    // Firmware white-normalized R-Gain: dY/dGainR < 0 (attenuates G and B cleanly up to +6).
+                    double grEff = gr <= 6 ? gr : 6.0 + 0.15 * (gr - 6);
+                    double mR = 0.898 * (1.0 + 0.0055 * grEff);
+                    double mG = 1.009 * (1.0 - 0.0082 * grEff + 0.0072 * gg);
+                    double mB = 1.211 * (1.0 - 0.0082 * grEff + 0.01046 * gb);
+
+                    // Realistic Offset response + midtone/highlight distortion if R-Offset is overdriven (> +4).
+                    double offR = (or_ - 2) * 0.0045 * offW;
+                    double offG = (og - 1) * 0.0040 * offW;
+                    double offB = (ob - 1) * 0.0045 * offW;
+                    if (or_ > 4) {
+                        double excess = or_ - 4;
+                        if (s >= 0.25 && s <= 0.55) offR += 0.0045 * excess * excess;
+                        if (s >= 0.90 && s < 0.995) {
+                            double crush = 0.012 * excess;
+                            mR *= (1.0 - crush); mG *= (1.0 - crush); mB *= (1.0 - crush);
+                        }
+                    }
+
+                    // Above +6, soft 100% highlight compression on R.
+                    if (gr > 6 && s > 0.92) mR *= (1.0 - 0.015 * (gr - 6));
+
+                    V rgb = cfg.Inverse.Apply(patch.Target);
+                    V outRgb = new V(
+                        rgb.X * Math.Max(0.05, mR + offR),
+                        rgb.Y * Math.Max(0.05, mG + offG),
+                        rgb.Z * Math.Max(0.05, mB + offB));
+                    return cfg.RGB.Apply(outRgb);
+                }};
+                var opts = new AutoCalPlan { Profile = CalProfile.Balance, Result = CalResult.Keep }.Build(cfg);
+                var e = new Engine { C = cfg, Meter = meter, Log = rep.Log, Record = rep.Record };
+                e.Auto(tv, rep.FileName("backup.json"), opts);
+
+                int finalGr = Convert.ToInt32(fake.Store["R-Gain"]);
+                int finalGg = Convert.ToInt32(fake.Store["G-Gain"]);
+                int finalGb = Convert.ToInt32(fake.Store["B-Gain"]);
+                int finalOr = Convert.ToInt32(fake.Store["R-Offset"]);
+                Assert(e.Accepted && Convert.ToInt32(fake.Store["backlight"]) == 13,
+                    "Q90T R-Gain normalizzato · calibrazione accettata: " + string.Join(" | ", e.LastDomainVerification.RejectionReasons));
+                Assert(finalGr >= 2 && finalGr <= 6,
+                    string.Format("Q90T R-Gain normalizzato · esplorato R-Gain > 0 nella zona ottima (ottenuto R={0}, G={1}, B={2}, oR={3})",
+                        finalGr, finalGg, finalGb, finalOr));
+                Assert(finalGg <= -5 && finalGg >= -11 && finalGb <= -16 && finalGb >= -24 && finalOr <= 4,
+                    string.Format("Q90T R-Gain normalizzato · convergenza senza overshoot Offset R (ottenuto R={0}, G={1}, B={2}, oR={3})",
+                        finalGr, finalGg, finalGb, finalOr));
+                Assert(e.LastDomainVerification.Passed &&
+                    e.LastDomainVerification.Warnings.Any(w => w.Contains("attenuazione passiva")),
+                    "Q90T R-Gain normalizzato · riconosciuta attenuazione passiva con dY/dGainR < 0");
+                Assert(e.LastPhotometricDecomposition.DeltaWhitePct < -5.0 && e.LastPhotometricDecomposition.DeltaWhitePct > -9.8,
+                    "Q90T R-Gain normalizzato · ΔW passivo oltre -5% accettato nel budget -10% (ΔW=" +
+                    e.LastPhotometricDecomposition.DeltaWhitePct + "%)");
+                Assert(e.LastDomainVerification.PostGrayRmsDe < 1.8 && e.LastDomainVerification.PostGrayRmsUvMilli < 1.0,
+                    string.Format("Q90T R-Gain normalizzato · qualità finale grigi ΔE={0:F2}, u'v'={1:F2}",
+                        e.LastDomainVerification.PostGrayRmsDe, e.LastDomainVerification.PostGrayRmsUvMilli));
+                Assert(Math.Abs(e.LastPhotometricDecomposition.DeltaPureEotfMeanAbsYPct) <= 0.8,
+                    "Q90T R-Gain normalizzato · EOTF pura piatta senza distorsione (delta=" +
+                    e.LastPhotometricDecomposition.DeltaPureEotfMeanAbsYPct + " pp)");
+            }
+        }
+
+        static void CheckPositiveGainHighlightClipProtected() {
+            // Classic digital-LUT display starting at (0,0,0 | 0,0,0) with deficient Red (~91%):
+            // R-Gain > 0 works linearly at 30% and 80% IRE, but hard-clips at 100% IRE!
+            // ADIO 2.2 must detect 100% highlight clipping on the +2 probe, fall back to -2,
+            // lock PositiveCeiling[0] = 0 across all phases, and converge cleanly with R-Gain <= 0.
+            var cfg = new Setup { Delay = 0, Hardware = true, White = 135.0, Gamma = 0.0, OverrideSdrBlack = true, Black = 0.0 };
+            var fake = new FaultableMockQ90T();
+            fake.Store["R-Gain"] = 0; fake.Store["G-Gain"] = 0; fake.Store["B-Gain"] = 0;
+            fake.Store["R-Offset"] = 0; fake.Store["G-Offset"] = 0; fake.Store["B-Offset"] = 0;
+            var transport = new SamsungClient(fake.Handle, "tok", "CERT_CLIP100_PROT");
+            transport.SetWriteUnlocked(true);
+
+            using (var rep = new Report(cfg, "Protezione clipping 100% su Gain positivo")) {
+                var tv = new SamsungTvControls(transport, cfg, CancellationToken.None);
+                var meter = new ScriptedMeter { Next = (patch, seq) => {
+                    int gr = Convert.ToInt32(fake.Store["R-Gain"]);
+                    int gg = Convert.ToInt32(fake.Store["G-Gain"]);
+                    int gb = Convert.ToInt32(fake.Store["B-Gain"]);
+                    int or_ = Convert.ToInt32(fake.Store["R-Offset"]);
+                    int og = Convert.ToInt32(fake.Store["G-Offset"]);
+                    int ob = Convert.ToInt32(fake.Store["B-Offset"]);
+                    double s = Math.Max(0.15, cfg.Signal(patch.Codes.Max));
+
+                    // R-Gain > 0 boosts 30%/80% linearly (+1.2%/tick), but clips completely at 100% IRE!
+                    double effR = gr <= 0 ? gr * 0.010 : (s >= 0.98 ? 0.0 : gr * 0.012);
+                    double effG = (gg + 10) * 0.0085 + og * 0.003 * (1.0 - s) / s;
+                    double effB = (gb + 20) * 0.0095 + (ob + 1) * 0.004 * (1.0 - s) / s;
+                    double effROff = or_ * 0.003 * (1.0 - s) / s;
+                    V rgb = cfg.Inverse.Apply(patch.Target * 0.925);
+                    V outRgb = new V(
+                        rgb.X * Math.Max(0.05, 1.0 + effR + effROff),
+                        rgb.Y * Math.Max(0.05, 1.0 + effG),
+                        rgb.Z * Math.Max(0.05, 1.0 + effB));
+                    return cfg.RGB.Apply(outRgb);
+                }};
+                var opts = new AutoCalPlan { Profile = CalProfile.Balance, Result = CalResult.Keep }.Build(cfg);
+                var e = new Engine { C = cfg, Meter = meter, Log = rep.Log, Record = rep.Record };
+                e.Auto(tv, rep.FileName("backup.json"), opts);
+
+                int finalGr = Convert.ToInt32(fake.Store["R-Gain"]);
+                int finalGg = Convert.ToInt32(fake.Store["G-Gain"]);
+                int finalGb = Convert.ToInt32(fake.Store["B-Gain"]);
+                var firstRun = e.LastJoint.Earlier != null && e.LastJoint.Earlier.Count > 0 ? e.LastJoint.Earlier.First() : e.LastJoint;
+                Assert(firstRun.Profile.Jacobian.Any(j => j.Control == "Gain R" && j.PositiveClipped),
+                    "Clipping 100% · rilevamento PositiveClipped su Gain R nella mappa direzionale");
+                Assert(e.LastJoint.PositiveCeiling != null && e.LastJoint.PositiveCeiling[0] == 0,
+                    "Clipping 100% · PositiveCeiling[0] mantenuto a 0 fino allo stadio finale");
+                Assert(e.Accepted && finalGr <= 0 && finalGg <= -8 && finalGg >= -12 && finalGb <= -17 && finalGb >= -23,
+                    string.Format("Clipping 100% · convergenza protetta senza clippare (R={0}, G={1}, B={2}, motivi={3})",
+                        finalGr, finalGg, finalGb, string.Join(" | ", e.LastDomainVerification.RejectionReasons)));
+                Assert(e.LastDomainVerification.PostGrayRmsUvMilli < 1.8,
+                    "Clipping 100% · cromaticità finale pulita (< 1.8 m-u'v', ottenuto " +
+                    e.LastDomainVerification.PostGrayRmsUvMilli + ")");
+            }
+        }
+
         static void JointWb2Tests() {
             FixedLightTests();
             CheckReusedSlopeBounds();
             CheckFixedWbPolicy();
             CheckMultiScaleQ90tLongHorizon();
+            CheckQ90tInternalNormalizedPositiveRedGain();
+            CheckPositiveGainHighlightClipProtected();
             CheckZeroChangeStage5FastSkip();
 
             var c = new Setup { Delay = 0 };

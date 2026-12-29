@@ -11,7 +11,7 @@ namespace D65Cal {
 
     public sealed partial class SamsungTvControls : ICmsMode, IWb20Mode {
         void ICmsMode.RestoreColourMode() {
-            if (verifiedPreCalBackup == null || string.IsNullOrEmpty(initialColorSpace))
+            if ((verifiedPreCalBackup == null && !skipPreCalBackupMode) || string.IsNullOrEmpty(initialColorSpace))
                 throw new IOException("Modalità CMS iniziale sconosciuta.");
             if (!string.IsNullOrEmpty(initialCmsAxis) && activeCmsAxis != initialCmsAxis) {
                 tv.WriteVerified("colorSpace.Color",initialCmsAxis,tvContext,ct);
@@ -26,7 +26,7 @@ namespace D65Cal {
         }
 
         void IWb20Mode.RestoreWb20Mode() {
-            if (verifiedPreCalBackup == null || string.IsNullOrEmpty(initialWb20Mode))
+            if ((verifiedPreCalBackup == null && !skipPreCalBackupMode) || string.IsNullOrEmpty(initialWb20Mode))
                 throw new IOException("Modalità WB20 iniziale sconosciuta.");
             if (!string.IsNullOrEmpty(initialWb20Interval) && SamsungProtocol.IsValidWb20Interval(initialWb20Interval) &&
                 activeWbInterval != initialWb20Interval) {

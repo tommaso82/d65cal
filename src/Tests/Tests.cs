@@ -4211,6 +4211,26 @@ namespace D65Cal {
                 Assert(guard.Schedule(budget.Due), "Guard cleanly re-arms on next patch after standby");
             }
 
+            // 2b. HDR hot patch standby: < 1000ms does NOT bypass 45s cap, >= 1000ms black dwell resets hotSince cleanly
+            {
+                var hdrBudget = new ExposureBudget();
+                long t = 1000;
+                hdrBudget.Arm(t, true, false, 20000); // hotSince = 1000
+                t = 30000;
+                hdrBudget.EnterBlackStandby(t);
+                Assert(hdrBudget.Due == 0, "HDR EnterBlackStandby clears deadline");
+                // Short standby (200 ms < BlackDwellMs 1000 ms): hotSince must stay 1000 -> capped at 46000!
+                t = 30200;
+                hdrBudget.Arm(t, true, false, 25000);
+                Assert(hdrBudget.Due == 46000, "HDR standby < 1s non aggira il tetto di esposizione 45s");
+                // Real black dwell standby (2000 ms >= BlackDwellMs 1000 ms): resets hotSince cleanly!
+                t = 35000;
+                hdrBudget.EnterBlackStandby(t);
+                t = 37000;
+                hdrBudget.Arm(t, true, false, 25000);
+                Assert(hdrBudget.Due == 62000, "HDR standby >= 1s riarma completamente il budget 45s");
+            }
+
             // 3. Engine invokes OnEnterTvIoStandby before restore on DryRun
             var cfg = new Setup { Hdr = false, RelativeSdr = true, Limit = 20, Repeat = 2, DarkRepeat = 2, Meter = "SIM" };
             var tv = new VirtualTv(cfg);
@@ -4223,6 +4243,213 @@ namespace D65Cal {
                 eng.Auto(tv, rep.FileName("backup.json"), new CalibrationOptions { RunEotf = false, RunWb2 = true, RunWb20 = false, RunCms = false, DryRun = true });
                 Assert(standbyCalls >= 1, "OnEnterTvIoStandby invoked before restore");
                 rep.Complete("OK");
+            }
+
+            CheckBatchWb20AndWb2Writes();
+            CheckSkipPreCalBackupMode();
+        }
+
+        static void CheckBatchWb20AndWb2Writes() {
+            var ct = CancellationToken.None;
+            var cfg = new Setup { Hdr = false, Multipoint = true, Hardware = true };
+
+            // 1) WriteWb20NodeVerified: drastic RPC count reduction vs 3x WriteVerified + zero redundant WB20PointMode=On writes
+            {
+                var m = new FaultableMockQ90T();
+                m.Store["WB20PointMode"] = "On";
+                m.Store["WB20P.Interval"] = "5%";
+                var tv = new SamsungClient(m.Handle, "tok", "CERT_BATCH_WB20");
+                tv.SetWriteUnlocked(true);
+                string ctx = tv.ReadActiveContext(ct);
+
+                int r0 = m.ReadCount, w0 = m.WriteCount;
+                int modeWrites = 0;
+                m.OnBeforeCall = (meth, p, isW) => {
+                    if (isW && meth == "WB20PointModeControl") modeWrites++;
+                    return null;
+                };
+                int wrote = tv.WriteWb20NodeVerified("25%", 3, -2, 4, new int?[] { 0, 0, 0 }, ctx, ct);
+                int batchRpcs = (m.ReadCount - r0) + (m.WriteCount - w0);
+                Assert(wrote == 3 && modeWrites == 0 && batchRpcs <= 20 &&
+                    m.Wb20["25%"][0] == 3 && m.Wb20["25%"][1] == -2 && m.Wb20["25%"][2] == 4,
+                    "WriteWb20NodeVerified · 3 canali scritti con ~18 RPC totali (ottenuti " + batchRpcs + ") e 0 riscritture WB20PointMode");
+
+                // Compare against 3x individual WriteVerified on another node ("30%")
+                m.OnBeforeCall = null;
+                int r1 = m.ReadCount, w1 = m.WriteCount;
+                tv.WriteVerified("WB20P.Interval", "30%", ctx, ct);
+                tv.WriteVerified("WB20P.Red", 2, ctx, ct, "30%", 0);
+                tv.WriteVerified("WB20P.Green", -1, ctx, ct, "30%", 0);
+                tv.WriteVerified("WB20P.Blue", 5, ctx, ct, "30%", 0);
+                int legacyRpcs = (m.ReadCount - r1) + (m.WriteCount - w1);
+                Assert(batchRpcs * 2 < legacyRpcs,
+                    "WriteWb20NodeVerified · netta riduzione RPC rispetto a WriteVerified (" + batchRpcs + " vs " + legacyRpcs + ")");
+
+                // Safety: abort if WB20P.Interval changes mid-node
+                m.OnAfterApply = (meth, p, isW) => {
+                    if (isW && meth == "WB20P.RedControl") m.Store["WB20P.Interval"] = "40%";
+                };
+                Throws<IOException>(() => tv.WriteWb20NodeVerified("35%", 1, 2, 3, new int?[] { 0, 0, 0 }, ctx, ct));
+                m.OnAfterApply = null;
+
+                // Safety: abort if context changes mid-node
+                m.Store["WB20P.Interval"] = "45%";
+                m.OnAfterApply = (meth, p, isW) => {
+                    if (isW && meth == "WB20P.RedControl") m.Store["pictureMode"] = "Dynamic";
+                };
+                Throws<IOException>(() => tv.WriteWb20NodeVerified("45%", 1, 0, 0, new int?[] { 0, 0, 0 }, ctx, ct));
+                m.OnAfterApply = null;
+                m.Store["pictureMode"] = "Movie";
+
+                // Safety: abort if readback fails on channel G
+                m.OnBeforeCall = (meth, p, isW) => {
+                    if (!isW && meth == "WB20P.GreenControl" && m.Wb20["50%"][1] == -3)
+                        return new Dictionary<string, object> { { "WB20P.Green", 99 } };
+                    return null;
+                };
+                Throws<IOException>(() => tv.WriteWb20NodeVerified("50%", 1, -3, 2, new int?[] { 0, 0, 0 }, ctx, ct));
+                m.OnBeforeCall = null;
+            }
+
+            // 2) Pre-RPC write-intent on SamsungTvControls.ChangeWb20Node: if channel G drops after R is written, rollback restores R!
+            {
+                var m = new FaultableMockQ90T();
+                var tv = new SamsungClient(m.Handle, "tok", "CERT_BATCH_INTENT");
+                tv.SetWriteUnlocked(true);
+                using (var rep = new Report(cfg, "Batch WB20 Write-Intent")) {
+                    var ctrl = new SamsungTvControls(tv, cfg, ct);
+                    var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log);
+                    tx.PrepareStage(true, false);
+                    m.OnBeforeCall = (meth, p, isW) => {
+                        if (isW && meth == "WB20P.GreenControl") throw new SocketException((int)SocketError.ConnectionReset);
+                        return null;
+                    };
+                    Throws<SocketException>(() => tx.SetWb20Node(4, 5, -4, 3)); // 25%: R=5 applied, then G drops!
+                    m.OnBeforeCall = null;
+                    Assert(m.Wb20["25%"][0] == 5, "Batch WB20 Write-Intent · R scritto prima del drop su G");
+                    tx.Restore(tx.Original);
+                    Assert(tx.LastRestoreCertified && m.Wb20["25%"][0] == 0 && Convert.ToString(m.Store["WB20PointMode"]) == "Off",
+                        "Batch WB20 Write-Intent · rollback ripristina R e certifica FullCertified dopo drop a metà nodo");
+                }
+            }
+
+            // 3) WriteWb2BatchVerified: single WB2PointControl write packet for all 6 channels with readback + context check
+            {
+                var m = new FaultableMockQ90T();
+                var tv = new SamsungClient(m.Handle, "tok", "CERT_BATCH_WB2");
+                tv.SetWriteUnlocked(true);
+                string ctx = tv.ReadActiveContext(ct);
+                int r0 = m.ReadCount, w0 = m.WriteCount;
+                int wrote = tv.WriteWb2BatchVerified(
+                    new int?[] { 12, -4, -15, 2, 1, -3 },
+                    new int?[] { 10, 0, -2, 1, 0, -1 }, ctx, ct);
+                Assert(wrote == 6 && (m.WriteCount - w0) == 1 && (m.ReadCount - r0) == 6 &&
+                    Convert.ToInt32(m.Store["R-Gain"]) == 12 && Convert.ToInt32(m.Store["B-Gain"]) == -15 &&
+                    Convert.ToInt32(m.Store["B-Offset"]) == -3,
+                    "WriteWb2BatchVerified · 6 canali WB2 scritti in 1 solo pacchetto RPC con rilettura completa (writes=" + (m.WriteCount - w0) + ", reads=" + (m.ReadCount - r0) + ")");
+                // ExpectedBefore mismatch blocks with 0 writes
+                int wBefore = m.WriteCount;
+                Throws<IOException>(() => tv.WriteWb2BatchVerified(
+                    new int?[] { 14, null, null, null, null, null },
+                    new int?[] { 99, null, null, null, null, null }, ctx, ct));
+                Assert(m.WriteCount == wBefore, "WriteWb2BatchVerified · expectedBefore divergente blocca con 0 scritture");
+            }
+        }
+
+        static void CheckSkipPreCalBackupMode() {
+            string saved = Report.Archive;
+            try {
+                Report.Archive = Path.Combine("verifiche", "skip-bkp-" + Guid.NewGuid().ToString("N"));
+                var ct = CancellationToken.None;
+                var cfg = new Setup { Hdr = false, Multipoint = true, Hardware = true, Delay = 0 };
+
+                // 1) Default SkipPreCalBackup == false remains completely unchanged (full 60+18 scan, IsComplete=true, FullCertified)
+                {
+                    var mDef = new FaultableMockQ90T();
+                    var tvDef = new SamsungClient(mDef.Handle, "tok", "CERT_SKIP_DEF");
+                    tvDef.SetWriteUnlocked(true);
+                    using (var rep = new Report(cfg, "SkipBackup Default False")) {
+                        var ctrl = new SamsungTvControls(tvDef, cfg, ct);
+                        var opts = new AutoCalPlan { Profile = CalProfile.Balance, Result = CalResult.Restore }.Build(cfg);
+                        Assert(!opts.SkipPreCalBackup, "SkipPreCalBackup disattivato di default");
+                        var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log, opts);
+                        var j = tvDef.LoadBackup(rep.FileName("tv-journal.json"));
+                        Assert(j.IsComplete && !j.BackupSkippedByUser && j.Wb20Grid.Count == 20 && j.CmsGrid.Count == 6,
+                            "Default · backup integrale SHA-256 completo (20 WB20 + 6 CMS)");
+                        tx.Set(0, 12);
+                        tx.Restore(tx.Original);
+                        Assert(tx.LastRestoreCertified && tx.LastRestoreLevel == RestoreCertificationLevel.FullCertified,
+                            "Default · ripristino FullCertified invariato");
+                    }
+                }
+
+                // 2) SkipPreCalBackup == true: ZERO 60+18 grid scans in PrepareForCalibration, journal records BackupSkippedByUser=true
+                //    protected by V3 SHA-256, preserves live starting state even if archive backup has older WB2, and lazy-captures + restores touched WB20 nodes!
+                {
+                    var mFast = new FaultableMockQ90T();
+                    mFast.Store["R-Gain"] = 14; // Simulate live TV already modified after earlier archive backup (which had R-Gain=10)
+                    var tvFast = new SamsungClient(mFast.Handle, "tok", "CERT_SKIP_DEF"); // Same cert/context as archive backup from step 1!
+                    tvFast.SetWriteUnlocked(true);
+                    int gridCursorWritesDuringPrepare = 0;
+                    using (var rep = new Report(cfg, "SkipBackup Fast True")) {
+                        var ctrl = new SamsungTvControls(tvFast, cfg, ct);
+                        mFast.OnBeforeCall = (meth, p, isW) => {
+                            if (isW && (meth == "WB20P.IntervalControl" || meth == "colorSpace.ColorControl" ||
+                                meth == "WB20PointModeControl" || meth == "colorSpaceControl")) {
+                                gridCursorWritesDuringPrepare++;
+                            }
+                            return null;
+                        };
+                        var plan = new AutoCalPlan { Profile = CalProfile.OnlyWb20, SkipPreCalBackup = true, Result = CalResult.Restore };
+                        var opts = plan.Build(cfg);
+                        Assert(opts.SkipPreCalBackup && plan.Summary(cfg, opts).Contains("Backup integrale pre-AutoCal saltato"),
+                            "SkipPreCalBackup · flag propagato e avviso esplicito nell'anteprima");
+                        var tx = new Transaction(ctrl, ctrl.InitialTvContext, rep.FileName("backup.json"), rep.Log, opts);
+                        mFast.OnBeforeCall = null;
+                        Assert(gridCursorWritesDuringPrepare == 0,
+                            "SkipPreCalBackup · 0 scritture/scansioni griglie 60+18 durante PrepareForCalibration (ottenute " + gridCursorWritesDuringPrepare + ")");
+
+                        string jPath = rep.FileName("tv-journal.json");
+                        var j = tvFast.LoadBackup(jPath);
+                        Assert(j.BackupSkippedByUser && !j.IsComplete && j.JournalState == "backup-skipped-by-user",
+                            "SkipPreCalBackup · tv-journal.json registra BackupSkippedByUser=true con SHA-256 valido");
+                        // Tampering BackupSkippedByUser breaks V3 SHA-256 digest!
+                        string tampered = Path.Combine(Path.GetDirectoryName(jPath), "tampered-skip.json");
+                        File.WriteAllText(tampered, File.ReadAllText(jPath).Replace("\"BackupSkippedByUser\":true", "\"BackupSkippedByUser\":false"), new UTF8Encoding(false));
+                        Throws<InvalidDataException>(() => tvFast.LoadBackup(tampered));
+
+                        // Context change still blocks writes in fast mode!
+                        mFast.Store["pictureMode"] = "Standard";
+                        Throws<IOException>(() => tx.Set(0, 15));
+                        mFast.Store["pictureMode"] = "Movie";
+
+                        // Touch base control (R-Gain 14 -> 16) + lazy WB20 node write (30%: 0 -> 3/-2/1) WITHOUT full 60-cell scan
+                        tx.Set(0, 16);
+                        tx.SetWb20Node(5, 3, -2, 1); // 30% lazy capture + write
+                        Assert(Convert.ToInt32(mFast.Store["R-Gain"]) == 16 && mFast.Wb20["30%"][0] == 3,
+                            "SkipPreCalBackup · scrittura base e nodo WB20 lazy applicate");
+
+                        // Rollback must restore to THIS session's live baseline (R-Gain=14, NOT old archive 10!) and touched WB20 node (0/0/0) + WB20PointMode=Off!
+                        tx.Restore(tx.Original);
+                        Assert(tx.LastRestoreCertified && tx.LastRestoreLevel == RestoreCertificationLevel.PartialCertified &&
+                            Convert.ToInt32(mFast.Store["R-Gain"]) == 14 &&
+                            mFast.Wb20["30%"].All(v => v == 0) &&
+                            Convert.ToString(mFast.Store["WB20PointMode"]) == "Off",
+                            "SkipPreCalBackup · rollback locale certificato PartialCertified su tutti i controlli toccati (R-Gain=14, WB20 30%=0, mode=Off)");
+                    }
+                }
+
+                // 3) SkipPreCalBackup rejected with LightOnly / backlight changes (fail-closed)
+                {
+                    var mLight = new FaultableMockQ90T();
+                    var tvLight = new SamsungClient(mLight.Handle, "tok", "CERT_SKIP_LIGHT");
+                    tvLight.SetWriteUnlocked(true);
+                    var ctrl = new SamsungTvControls(tvLight, cfg, ct);
+                    var lightOpts = new CalibrationOptions { LightOnly = true, SkipPreCalBackup = true, RunWb2 = false, RunCms = false, RunEotf = false };
+                    Throws<InvalidOperationException>(() => ctrl.PrepareForCalibration(lightOpts, "", null));
+                }
+            } finally {
+                Report.Archive = saved;
             }
         }
 

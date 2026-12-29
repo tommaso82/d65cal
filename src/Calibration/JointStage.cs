@@ -69,23 +69,49 @@ namespace D65Cal {
             }
         }
 
-        static int[] PreferredProbeSigns(Setup cfg, ResponseScan baseScan, int[] state, bool realHardware) {
+        static int[] PreferredProbeSigns(Setup cfg, ResponseScan baseScan, int[] state, bool realHardware,
+            int[] initialNative = null, int[] positiveCeiling = null) {
             V rgb100 = cfg.Inverse.Apply(baseScan.At(100).Vector());
             V rgb30 = cfg.Inverse.Apply(baseScan.At(30).Vector());
+            double y100 = baseScan.At(100).Y;
             double mean100 = (rgb100.X + rgb100.Y + rgb100.Z) / 3.0;
             double mean30 = (rgb30.X + rgb30.Y + rgb30.Z) / 3.0;
             double[] hi = { rgb100.X, rgb100.Y, rgb100.Z };
             double[] lo = { rgb30.X, rgb30.Y, rgb30.Z };
             var signs = new int[6];
             for (int c = 0; c < 3; c++) {
-                if (hi[c] >= mean100 * 0.998) signs[c] = -1;
-                else signs[c] = (realHardware && state[c] >= 0) ? -1 : 1;
+                if (realHardware && state[c] >= 0) {
+                    double ref100 = y100 > 0 ? y100 : mean100;
+                    bool clearlyDeficient = hi[c] < ref100 * 0.990 && hi[c] < mean100 * 0.995;
+                    int baseCap = initialNative != null && c < initialNative.Length ? Math.Max(0, initialNative[c]) : 0;
+                    int topCap = baseCap + JointWb2.MaxPositiveGainAllowance;
+                    if (positiveCeiling != null && c < positiveCeiling.Length) topCap = Math.Min(topCap, positiveCeiling[c]);
+                    signs[c] = (clearlyDeficient && state[c] < topCap) ? 1 : -1;
+                } else {
+                    signs[c] = (hi[c] >= mean100 * 0.998) ? -1 : 1;
+                }
 
                 double relLo = mean30 > 0 ? lo[c] / mean30 : 1.0;
                 double relHi = mean100 > 0 ? hi[c] / mean100 : 1.0;
                 signs[3 + c] = (relLo >= relHi) ? -1 : 1;
             }
             return signs;
+        }
+
+        static void MergePositiveGainEvidence(IEnumerable<JointRun> priorRuns,
+            out bool[] positiveVerified, out int[] positiveCeiling) {
+            positiveVerified = new bool[3];
+            positiveCeiling = new[] { int.MaxValue, int.MaxValue, int.MaxValue };
+            if (priorRuns == null) return;
+            foreach (var h in priorRuns) {
+                if (h == null) continue;
+                for (int k = 0; k < 3; k++) {
+                    if (h.PositiveVerified != null && k < h.PositiveVerified.Length && h.PositiveVerified[k])
+                        positiveVerified[k] = true;
+                    if (h.PositiveCeiling != null && k < h.PositiveCeiling.Length)
+                        positiveCeiling[k] = Math.Min(positiveCeiling[k], h.PositiveCeiling[k]);
+                }
+            }
         }
 
         static void ProjectSlopesTo6Levels(ResponseScan chk6, V[][] sym3, V[][] min3, V[][] plus3,
@@ -186,12 +212,13 @@ namespace D65Cal {
 
             double maxUv0 = FastWb2ProbeLevels.Max(l =>
                 1000.0 * (Science.UV(base6.At(l).Vector()) - Science.UV(Patterns.Gray(C, l).Target)).Norm);
-            int[] signs = PreferredProbeSigns(C, base6, state, tv.IsRealHardware);
+            int[] signs = PreferredProbeSigns(C, base6, state, tv.IsRealHardware, initialNative, null);
 
             // 2. Self-calibrating directional Jacobian on {30, 80, 100%}
             AcquireDirectionalResponse(run.Profile, tx, axes, (idx, prior) => {
                 int s = signs[idx < signs.Length ? idx : 0];
                 if (idx == 0) return 2 * s;
+                if (tv.IsRealHardware && idx < 3 && s > 0 && state[idx] >= 0) return 2;
                 double g0 = prior == null || prior.Length == 0 ? 0.0
                     : prior.Where(p => !p.Unresolved).Select(p => Math.Sqrt(p.DuMilli * p.DuMilli + p.DvMilli * p.DvMilli)).DefaultIfEmpty(0.0).Max();
                 if (maxUv0 > 4.0 && g0 > 0.05 && maxUv0 / g0 > 8.0) {
@@ -225,8 +252,12 @@ namespace D65Cal {
             cap = Math.Min(cap, (guards.MaxPatchReads - run.DecisionReads) / FastWb2ProbeLevels.Length);
             if (cap < 1) return stop(AdaptiveSearch.Budget, false);
 
+            Action<int?[]> applyBatch = targets6 => {
+                tx.SetWb2Batch(targets6);
+                for (int k = 0; k < 6; k++) if (targets6[k].HasValue) state[k] = targets6[k].Value;
+            };
             var optimizer = new JointWb2(C, guards, axes, FastWb2ProbeLevels, run, Stop,
-                null, null, null, null, initialNative, true);
+                null, null, null, null, initialNative, true, null, null, applyBatch);
             bool selected = optimizer.Search(cap, name => {
                 if (name.StartsWith("Prova", StringComparison.Ordinal)) Trials++;
                 var delta = run.Trials.Count > 0 ? run.Trials.Last().Delta : null;
@@ -260,6 +291,11 @@ namespace D65Cal {
             var axes = BindAxes(tv, tx, opts, state, run.Profile);
             run.Controls = axes.Select(a => a.Id).ToArray();
             run.Baseline = previous.Selected ? previous.Trials.Last().Measurement : previous.Baseline;
+            bool[] priorPosVerified;
+            int[] priorPosCeiling;
+            MergePositiveGainEvidence(history.Take(history.Count - 1), out priorPosVerified, out priorPosCeiling);
+            run.PositiveVerified = (bool[])priorPosVerified.Clone();
+            run.PositiveCeiling = (int[])priorPosCeiling.Clone();
 
             Func<string, bool, bool> stop = (reason, unreliable) => {
                 run.Unreliable = unreliable;
@@ -279,10 +315,14 @@ namespace D65Cal {
 
             var slopeSrc = history.Last(h => h.FittedSlopes != null && h.FittedSlopes.Length == FastWb2ProbeLevels.Length);
             var priorBest = history.LastOrDefault(h => h.Selected);
+            Action<int?[]> applyBatch = targets6 => {
+                tx.SetWb2Batch(targets6);
+                for (int k = 0; k < 6; k++) if (targets6[k].HasValue) state[k] = targets6[k].Value;
+            };
             var optimizer = new JointWb2(C, guards, axes, FastWb2ProbeLevels, run, Stop,
                 priorBest == null ? null : priorBest.Trials.Last().Measurement,
                 slopeSrc.FittedSlopes, slopeSrc.MinusSlopes, slopeSrc.PlusSlopes,
-                initialNative, true);
+                initialNative, true, priorPosVerified, priorPosCeiling, applyBatch);
             foreach (var earlier in history.Take(history.Count - 1))
                 if (earlier.Baseline != null && earlier.Baseline.State != null)
                     optimizer.Exclude(axes.Select(a => earlier.Baseline.State[a.Id]).ToArray());
@@ -323,6 +363,11 @@ namespace D65Cal {
 
             var axes = BindAxes(tv, tx, opts, state, run.Profile);
             run.Controls = axes.Select(a => a.Id).ToArray();
+            bool[] priorPosVerified;
+            int[] priorPosCeiling;
+            MergePositiveGainEvidence(history.Take(history.Count - 1), out priorPosVerified, out priorPosCeiling);
+            run.PositiveVerified = (bool[])priorPosVerified.Clone();
+            run.PositiveCeiling = (int[])priorPosCeiling.Clone();
 
             Func<string, bool, bool> stop = (reason, unreliable) => {
                 run.Unreliable = unreliable;
@@ -370,9 +415,17 @@ namespace D65Cal {
 
             V[][] sym3, min3, plus3;
             if (needRefresh && limit - Trials >= axes.Count(a => a.Min < a.Max) + 2) {
-                int[] signs = PreferredProbeSigns(C, chk6, state, tv.IsRealHardware);
+                int[] signs = PreferredProbeSigns(C, chk6, state, tv.IsRealHardware, initialNative, priorPosCeiling);
                 AcquireDirectionalResponse(run.Profile, tx, axes,
-                    (idx, prior) => (idx < 3 ? 2 : 3) * signs[idx < signs.Length ? idx : 0],
+                    (idx, prior) => {
+                        int s = signs[idx < signs.Length ? idx : 0];
+                        if (tv.IsRealHardware && idx < 3 && s > 0 && state[idx] >= 0) {
+                            int baseCap = initialNative != null && idx < initialNative.Length ? Math.Max(0, initialNative[idx]) : 0;
+                            int topCap = Math.Min(baseCap + JointWb2.MaxPositiveGainAllowance, priorPosCeiling[idx]);
+                            return Math.Min(2, Math.Max(1, topCap - state[idx]));
+                        }
+                        return (idx < 3 ? 2 : 3) * s;
+                    },
                     FastWb2ProbeLevels, chk6);
                 int probeMoves = Math.Max(1, run.Profile.Scans.Count - 2);
                 Trials += probeMoves;
@@ -416,8 +469,12 @@ namespace D65Cal {
             cap = Math.Min(cap, (guards.MaxPatchReads - run.DecisionReads) / FullWb2EvalLevels.Length);
             if (cap < 1) return stop(AdaptiveSearch.Budget, false);
 
+            Action<int?[]> applyBatch = targets6 => {
+                tx.SetWb2Batch(targets6);
+                for (int k = 0; k < 6; k++) if (targets6[k].HasValue) state[k] = targets6[k].Value;
+            };
             var optimizer = new JointWb2(C, guards, axes, FullWb2EvalLevels, run, Stop,
-                null, sym6, min6, plus6, initialNative, true);
+                null, sym6, min6, plus6, initialNative, true, priorPosVerified, priorPosCeiling, applyBatch);
             bool selected = optimizer.Search(cap, name => {
                 if (name.StartsWith("Prova", StringComparison.Ordinal)) Trials++;
                 var delta = run.Trials.Count > 0 ? run.Trials.Last().Delta : null;
