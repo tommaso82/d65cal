@@ -407,9 +407,13 @@ namespace D65Cal {
                         wb20InterGrayRms.ToString("F3", CultureInfo.InvariantCulture) + " ΔE00)");
 
                     int[] snap = tv2.Snapshot();
-                    Assert(snap[26] == 0 && snap[27] == 0 && snap[28] == 0 &&
-                           snap[83] == 0 && snap[84] == 0 && snap[85] == 0,
-                        "VirtualTv · nodi 5% (disattivato) e 100% (picco) intatti a zero");
+                    var k19Sim = eng2.LastWb20.Knots[19];
+                    Assert(snap[26] == 0 && snap[27] == 0 && snap[28] == 0,
+                        "VirtualTv · nodo 5% (disattivato) intatto a zero");
+                    Assert(snap[83] <= 0 && snap[84] <= 0 && snap[85] <= 0 &&
+                           (!k19Sim.Free || k19Sim.PostDe < k19Sim.PreDe) &&
+                           eng2.LastDomainVerification.PassDeltaWhite && eng2.LastDomainVerification.PassPureEotf,
+                        "VirtualTv · nodo 100% strettamente passivo anti-clipping con miglioramento e guardie fotometriche OK");
 
                     rep2.Joint = eng2.LastJoint;
                     rep2.Wb20 = eng2.LastWb20;
@@ -605,6 +609,338 @@ namespace D65Cal {
             }
         }
 
+        static void CheckWb20Knot100UnlockAndGuards() {
+            string saved = Report.Archive;
+            try {
+                Report.Archive = Path.Combine("verifiche", "wb20-k100-" + Guid.NewGuid().ToString("N"));
+
+                // 0) Pure chromatic error helper ignores uniform WB2 passive white attenuation (-8% on exact D65)
+                {
+                    var cfg0 = new Setup { Hdr = false, RelativeSdr = true, White = 147.0, Black = 0.044, OverrideSdrBlack = true };
+                    V t100 = Patterns.Gray(cfg0, 100.0).Target;
+                    double deAtten = JointWb20Math.ChromaDeAtWhite(cfg0, t100 * 0.92, t100);
+                    Assert(deAtten < 1e-6, "WB20 Nodo 100% · ChromaDeAtWhite immune a pura attenuazione uniforme W (" + deAtten + ")");
+                }
+
+                // 1A) Cool/Blue excess at 100% (R=99.4%, G=100.2%, B=105.0%, dE ~ 1.85) + mild midtone ripple:
+                //     Must unlock k=19, apply strictly passive <= 0 ticks, reduce 100% < 0.35 dE, keep |dW_100| <= 1.45% and PassPureEotf!
+                {
+                    var cfg = new Setup { Delay = 0, Hardware = true, Multipoint = true, Meter = "Datacolor Spyder 2024", White = 135.0, Black = 0.044, OverrideSdrBlack = true, Limit = 90 };
+                    var fake = new FaultableMockQ90T();
+                    var transport = new SamsungClient(fake.Handle, "tok", "CERT_WB20_K100_BLUE");
+                    transport.SetWriteUnlocked(true);
+                    using (var rep = new Report(cfg, "WB20 Nodo 100% Eccesso Blu")) {
+                        var ctrl = new SamsungTvControls(transport, cfg, CancellationToken.None);
+                        Func<Patch, V> evalPanel = p => {
+                            double s = Science.Clamp(p.Codes.Map(cfg.Signal).Max, 0.0, 1.0);
+                            V rgb = cfg.Inverse.Apply(p.Target);
+                            double[] c = { rgb.X, rgb.Y, rgb.Z };
+                            double hiRamp = Math.Max(0.0, (s - 0.90) / 0.10);
+                            c[0] *= (1.0 - 0.006 * hiRamp);
+                            c[1] *= (1.0 + 0.002 * hiRamp);
+                            c[2] *= (1.0 + 0.050 * hiRamp + 0.025 * Math.Sin(s * Math.PI));
+                            if (Convert.ToString(fake.Store["WB20PointMode"]) == "On") {
+                                for (int j = 0; j < 20; j++) {
+                                    string key = ((j + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
+                                    int[] w = fake.Wb20[key];
+                                    double hat = Math.Max(0.0, 1.0 - Math.Abs(s * 20.0 - j - 1.0) / 1.5);
+                                    if (hat > 0.0) {
+                                        for (int ch = 0; ch < 3; ch++) c[ch] *= Math.Exp(0.007 * w[ch] * hat);
+                                    }
+                                }
+                            }
+                            return cfg.RGB.Apply(new V(c[0], c[1], c[2]));
+                        };
+                        var meter = new ScriptedMeter { Next = (p, seq) => evalPanel(p) };
+                        var opts = new AutoCalPlan { Profile = CalProfile.OnlyWb20, Wb20Include5Pct = false, SkipPreCalBackup = true, Result = CalResult.Keep }.Build(cfg);
+                        var eng = new Engine { C = cfg, Meter = meter, Log = rep.Log, Record = rep.Record };
+                        eng.Auto(ctrl, rep.FileName("backup.json"), opts);
+
+                        Assert(eng.Accepted && eng.LastWb20 != null && eng.LastWb20.Accepted,
+                            "WB20 Nodo 100% Blu · calibrazione accettata (" + (eng.LastWb20 == null ? "" : eng.LastWb20.StopReason) + ")");
+                        var k19 = eng.LastWb20.Knots[19];
+                        var k18 = eng.LastWb20.Knots[18];
+                        Assert(k19.Ire == 100 && k19.Free && k19.PreDe > 1.2 && k19.PostDe < 0.35,
+                            "WB20 Nodo 100% Blu · nodo 100% sbloccato e corretto (" +
+                            k19.PreDe.ToString("F2", CultureInfo.InvariantCulture) + " -> " +
+                            k19.PostDe.ToString("F2", CultureInfo.InvariantCulture) + " ΔE00)");
+                        Assert(fake.Wb20["100%"].All(v => v <= 0) && fake.Wb20["100%"][2] < 0,
+                            "WB20 Nodo 100% Blu · box strettamente passivo anti-clipping (<= 0)");
+                        Assert(k18.PostDe < 0.50 && cfg.Delta(evalPanel(Patterns.Gray(cfg, 97.0)), Patterns.Gray(cfg, 97.0).Target) < 0.65,
+                            "WB20 Nodo 100% Blu · 95% e 97% puliti senza scalini");
+                        Assert(eng.LastDomainVerification != null && eng.LastDomainVerification.Passed &&
+                            eng.LastDomainVerification.PassPureEotf &&
+                            Math.Abs(eng.LastDomainVerification.Photometry.DeltaWhitePct) <= 1.45,
+                            "WB20 Nodo 100% Blu · Stage 5 PassPureEotf & |ΔW| <= 1.45% (ΔW=" +
+                            eng.LastDomainVerification.Photometry.DeltaWhitePct.ToString("F2", CultureInfo.InvariantCulture) + "%, dEOTF=" +
+                            eng.LastDomainVerification.Photometry.DeltaPureEotfMeanAbsYPct.ToString("F2", CultureInfo.InvariantCulture) + " pp)");
+                    }
+                }
+
+                // 1B) Real Samsung QE65Q90T 4ef5d 100% profile (R=97.9%, G=100.3%, B=103.2%, dE ~ 1.82):
+                //     Passive box + |dY_100| <= 1.35% EOTF guard must neutralize B, trim G mildly, keep R=0, drop dE < 0.75, and pass Stage 5!
+                {
+                    var cfg = new Setup { Delay = 0, Hardware = true, Multipoint = true, Meter = "Datacolor Spyder 2024", White = 135.0, Black = 0.044, OverrideSdrBlack = true, Limit = 90 };
+                    var fake = new FaultableMockQ90T();
+                    var transport = new SamsungClient(fake.Handle, "tok", "CERT_WB20_K100_Q90T");
+                    transport.SetWriteUnlocked(true);
+                    using (var rep = new Report(cfg, "WB20 Nodo 100% Q90T 4ef5d")) {
+                        var ctrl = new SamsungTvControls(transport, cfg, CancellationToken.None);
+                        Func<Patch, V> evalPanel = p => {
+                            double s = Science.Clamp(p.Codes.Map(cfg.Signal).Max, 0.0, 1.0);
+                            V rgb = cfg.Inverse.Apply(p.Target);
+                            double[] c = { rgb.X, rgb.Y, rgb.Z };
+                            double hiRamp = Math.Max(0.0, (s - 0.92) / 0.08);
+                            c[0] *= (1.0 - 0.021 * hiRamp);
+                            c[1] *= (1.0 + 0.003 * hiRamp);
+                            c[2] *= (1.0 + 0.032 * hiRamp + 0.024 * Math.Sin(s * Math.PI));
+                            if (Convert.ToString(fake.Store["WB20PointMode"]) == "On") {
+                                for (int j = 0; j < 20; j++) {
+                                    string key = ((j + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
+                                    int[] w = fake.Wb20[key];
+                                    double hat = Math.Max(0.0, 1.0 - Math.Abs(s * 20.0 - j - 1.0) / 1.5);
+                                    if (hat > 0.0) {
+                                        for (int ch = 0; ch < 3; ch++) c[ch] *= Math.Exp(0.007 * w[ch] * hat);
+                                    }
+                                }
+                            }
+                            return cfg.RGB.Apply(new V(c[0], c[1], c[2]));
+                        };
+                        var meter = new ScriptedMeter { Next = (p, seq) => evalPanel(p) };
+                        var opts = new AutoCalPlan { Profile = CalProfile.OnlyWb20, Wb20Include5Pct = false, SkipPreCalBackup = true, Result = CalResult.Keep }.Build(cfg);
+                        var eng = new Engine { C = cfg, Meter = meter, Log = rep.Log, Record = rep.Record };
+                        eng.Auto(ctrl, rep.FileName("backup.json"), opts);
+
+                        Assert(eng.Accepted && eng.LastWb20 != null && eng.LastWb20.Accepted,
+                            "WB20 Nodo 100% Q90T · calibrazione accettata (" + (eng.LastWb20 == null ? "" : eng.LastWb20.StopReason) + ")");
+                        var k19 = eng.LastWb20.Knots[19];
+                        var k18 = eng.LastWb20.Knots[18];
+                        Assert(k19.Free && k19.PreDe > 1.4 && k19.PostDe < 0.75,
+                            "WB20 Nodo 100% Q90T · errore 100% abbattuto sotto guardia EOTF (" +
+                            k19.PreDe.ToString("F2", CultureInfo.InvariantCulture) + " -> " +
+                            k19.PostDe.ToString("F2", CultureInfo.InvariantCulture) + " ΔE00)");
+                        Assert(fake.Wb20["100%"][0] == 0 && fake.Wb20["100%"][1] <= 0 && fake.Wb20["100%"][2] < 0,
+                            "WB20 Nodo 100% Q90T · R=0, G<=0, B<0 (zero clipping, solo attenuazione passiva)");
+                        Assert(k18.PostDe < 0.55 && cfg.Delta(evalPanel(Patterns.Gray(cfg, 97.0)), Patterns.Gray(cfg, 97.0).Target) < 0.85,
+                            "WB20 Nodo 100% Q90T · 95% e 97% non degradati");
+                        Assert(eng.LastDomainVerification != null && eng.LastDomainVerification.Passed &&
+                            eng.LastDomainVerification.PassPureEotf &&
+                            Math.Abs(eng.LastDomainVerification.Photometry.DeltaWhitePct) <= 1.45,
+                            "WB20 Nodo 100% Q90T · Stage 5 superato con PassPureEotf (ΔW=" +
+                            eng.LastDomainVerification.Photometry.DeltaWhitePct.ToString("F2", CultureInfo.InvariantCulture) + "%, dEOTF=" +
+                            eng.LastDomainVerification.Photometry.DeltaPureEotfMeanAbsYPct.ToString("F2", CultureInfo.InvariantCulture) + " pp)");
+                    }
+                }
+
+                // 1C) 100% already in target (dE ~ 0.22 <= 0.45): must stay locked at [0, 0, 0]
+                {
+                    var cfg = new Setup { Delay = 0, Hardware = true, Multipoint = true, Meter = "Datacolor Spyder 2024", White = 135.0, Black = 0.044, OverrideSdrBlack = true, Limit = 90 };
+                    var fake = new FaultableMockQ90T();
+                    var transport = new SamsungClient(fake.Handle, "tok", "CERT_WB20_K100_LOCK");
+                    transport.SetWriteUnlocked(true);
+                    using (var rep = new Report(cfg, "WB20 Nodo 100% In Target")) {
+                        var ctrl = new SamsungTvControls(transport, cfg, CancellationToken.None);
+                        var meter = new ScriptedMeter { Next = (p, seq) => {
+                            double s = Science.Clamp(p.Codes.Map(cfg.Signal).Max, 0.0, 1.0);
+                            V rgb = cfg.Inverse.Apply(p.Target);
+                            double[] c = { rgb.X, rgb.Y, rgb.Z };
+                            c[2] *= (1.0 + 0.005 * s + 0.035 * Math.Sin(s * Math.PI));
+                            if (Convert.ToString(fake.Store["WB20PointMode"]) == "On") {
+                                for (int j = 0; j < 20; j++) {
+                                    string key = ((j + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
+                                    int[] w = fake.Wb20[key];
+                                    double hat = Math.Max(0.0, 1.0 - Math.Abs(s * 20.0 - j - 1.0) / 1.5);
+                                    if (hat > 0.0) {
+                                        for (int ch = 0; ch < 3; ch++) c[ch] *= Math.Exp(0.007 * w[ch] * hat);
+                                    }
+                                }
+                            }
+                            return cfg.RGB.Apply(new V(c[0], c[1], c[2]));
+                        }};
+                        var opts = new AutoCalPlan { Profile = CalProfile.OnlyWb20, Wb20Include5Pct = false, SkipPreCalBackup = true, Result = CalResult.Keep }.Build(cfg);
+                        var eng = new Engine { C = cfg, Meter = meter, Log = rep.Log, Record = rep.Record };
+                        eng.Auto(ctrl, rep.FileName("backup.json"), opts);
+
+                        Assert(eng.Accepted && eng.LastWb20 != null && eng.LastWb20.Accepted,
+                            "WB20 Nodo 100% Bloccato · calibrazione accettata");
+                        var k19 = eng.LastWb20.Knots[19];
+                        Assert(!k19.Free && k19.LockReason == "Picco 100% già in target" &&
+                            fake.Wb20["100%"].All(v => v == 0),
+                            "WB20 Nodo 100% Bloccato · resta fermo a [0,0,0] quando già in target (reason='" + k19.LockReason + "')");
+                    }
+                }
+
+                // 1D-i) Adversarial anomalous 100% (4.5x steeper gain at 100% causes |dW_100| > 1.45%):
+                //       Isolated knot-19 rollback must restore ONLY 100% to [0,0,0] while 10-95% still succeeds!
+                {
+                    var cfg = new Setup { Delay = 0, Hardware = true, Multipoint = true, Meter = "Datacolor Spyder 2024", White = 135.0, Black = 0.044, OverrideSdrBlack = true, Limit = 90 };
+                    var fake = new FaultableMockQ90T();
+                    var transport = new SamsungClient(fake.Handle, "tok", "CERT_WB20_K100_ADV_MIX");
+                    transport.SetWriteUnlocked(true);
+                    using (var rep = new Report(cfg, "WB20 Nodo 100% Avversariale Isolato")) {
+                        var ctrl = new SamsungTvControls(transport, cfg, CancellationToken.None);
+                        var meter = new ScriptedMeter { Next = (p, seq) => {
+                            double s = Science.Clamp(p.Codes.Map(cfg.Signal).Max, 0.0, 1.0);
+                            V rgb = cfg.Inverse.Apply(p.Target);
+                            double[] c = { rgb.X, rgb.Y, rgb.Z };
+                            double hiRamp = Math.Max(0.0, (s - 0.94) / 0.06);
+                            c[1] *= (1.0 + 0.015 * hiRamp);
+                            c[2] *= (1.0 + 0.048 * hiRamp + 0.045 * Math.Sin(s * Math.PI));
+                            if (Convert.ToString(fake.Store["WB20PointMode"]) == "On") {
+                                for (int j = 0; j < 20; j++) {
+                                    string key = ((j + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
+                                    int[] w = fake.Wb20[key];
+                                    double hat = Math.Max(0.0, 1.0 - Math.Abs(s * 20.0 - j - 1.0) / 1.5);
+                                    if (hat > 0.0) {
+                                        // Anomalous 5x luminance/gain multiplier ONLY on knot 19 (unobservable at 25/55/85% CombProbe!)
+                                        double gainPerTick = (j == 19) ? 0.035 : 0.007;
+                                        for (int ch = 0; ch < 3; ch++) c[ch] *= Math.Exp(gainPerTick * w[ch] * hat);
+                                    }
+                                }
+                            }
+                            return cfg.RGB.Apply(new V(c[0], c[1], c[2]));
+                        }};
+                        var opts = new AutoCalPlan { Profile = CalProfile.OnlyWb20, Wb20Include5Pct = false, SkipPreCalBackup = true, Result = CalResult.Keep }.Build(cfg);
+                        var eng = new Engine { C = cfg, Meter = meter, Log = rep.Log, Record = rep.Record };
+                        eng.Auto(ctrl, rep.FileName("backup.json"), opts);
+
+                        Assert(eng.Accepted && eng.LastWb20 != null && eng.LastWb20.Accepted,
+                            "WB20 Nodo 100% Avversariale · 10-95% salvati e accettati nonostante 100% anomalo");
+                        var k19 = eng.LastWb20.Knots[19];
+                        Assert(!k19.Free && k19.LockReason.Contains("ripristinato") &&
+                            eng.LastWb20.Warnings.Any(w => w.Contains("100%")) &&
+                            fake.Wb20["100%"].All(v => v == 0),
+                            "WB20 Nodo 100% Avversariale · rollback isolato del solo nodo 100% con warning esplicito");
+                        Assert(eng.LastDomainVerification != null && eng.LastDomainVerification.Passed &&
+                            Math.Abs(eng.LastDomainVerification.Photometry.DeltaWhitePct) <= 1.5,
+                            "WB20 Nodo 100% Avversariale · W100 finale protetto dopo ripristino isolato");
+                    }
+                }
+
+                // 1D-ii) Sole-knot adversarial 100% (5-95% already perfect, only 100% anomalous -> clean full PreWb20Restored)
+                {
+                    var cfg = new Setup { Delay = 0, Hardware = true, Multipoint = true, Meter = "Datacolor Spyder 2024", White = 135.0, Black = 0.044, OverrideSdrBlack = true, Limit = 90 };
+                    var fake = new FaultableMockQ90T();
+                    var transport = new SamsungClient(fake.Handle, "tok", "CERT_WB20_K100_ADV_SOLE");
+                    transport.SetWriteUnlocked(true);
+                    using (var rep = new Report(cfg, "WB20 Nodo 100% Avversariale Solo Picco")) {
+                        var ctrl = new SamsungTvControls(transport, cfg, CancellationToken.None);
+                        var meter = new ScriptedMeter { Next = (p, seq) => {
+                            double s = Science.Clamp(p.Codes.Map(cfg.Signal).Max, 0.0, 1.0);
+                            V rgb = cfg.Inverse.Apply(p.Target);
+                            double[] c = { rgb.X, rgb.Y, rgb.Z };
+                            if (s > 0.985) {
+                                c[1] *= 1.015;
+                                c[2] *= 1.050;
+                            }
+                            if (Convert.ToString(fake.Store["WB20PointMode"]) == "On") {
+                                for (int j = 0; j < 20; j++) {
+                                    string key = ((j + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
+                                    int[] w = fake.Wb20[key];
+                                    double hat = Math.Max(0.0, 1.0 - Math.Abs(s * 20.0 - j - 1.0) / 1.5);
+                                    if (hat > 0.0) {
+                                        double gainPerTick = (j == 19) ? 0.035 : 0.007;
+                                        for (int ch = 0; ch < 3; ch++) c[ch] *= Math.Exp(gainPerTick * w[ch] * hat);
+                                    }
+                                }
+                            }
+                            return cfg.RGB.Apply(new V(c[0], c[1], c[2]));
+                        }};
+                        var opts = new AutoCalPlan { Profile = CalProfile.OnlyWb20, Wb20Include5Pct = false, SkipPreCalBackup = true, Result = CalResult.Keep }.Build(cfg);
+                        var eng = new Engine { C = cfg, Meter = meter, Log = rep.Log, Record = rep.Record };
+                        eng.Auto(ctrl, rep.FileName("backup.json"), opts);
+
+                        Assert(!eng.Accepted && eng.LastWb20 != null && !eng.LastWb20.Accepted &&
+                            eng.LastWb20.PreWb20Restored &&
+                            Convert.ToString(fake.Store["WB20PointMode"]) == "Off" &&
+                            fake.Wb20["100%"].All(v => v == 0),
+                            "WB20 Nodo 100% Avversariale Solo Picco · rollback pulito a stato pre-WB20 Off");
+                    }
+                }
+            } finally {
+                Report.Archive = saved;
+            }
+        }
+
+        static void CheckWb20SecondPassDeadband() {
+            // Replicates real 2nd-pass WB20 session (4ef5d -> efe21) on an already-calibrated non-zero smooth WB20 grid:
+            // - Knots 45%, 75%, 95% have non-zero initial registers and dE <= 0.22 -> must lock in "Deadband (già calibrato)"
+            //   and remain completely untouched (zero regression!).
+            // - Knots 35% and 40% (and inter-knot 37.5%) have residual ~0.70 dE -> must stay free and improve cleanly.
+            // - A jagged sawtooth non-zero section would NOT lock (|D2| > 4), verified separately via non-zero curvature check.
+            string saved = Report.Archive;
+            try {
+                Report.Archive = Path.Combine("verifiche", "wb20-pass2-db-" + Guid.NewGuid().ToString("N"));
+                var cfg = new Setup { Delay = 0, Hardware = true, Multipoint = true, Meter = "Datacolor Spyder 2024", White = 135.0, Black = 0.044, OverrideSdrBlack = true, Limit = 90 };
+                var fake = new FaultableMockQ90T();
+                fake.Store["WB20PointMode"] = "On";
+                // Smooth pre-calibrated non-zero curve (|D2| <= 1 everywhere)
+                int[][] initGrid = new int[20][];
+                for (int j = 0; j < 20; j++) {
+                    int r = (j >= 1 && j <= 18) ? 2 : 0;
+                    int g = (j >= 1 && j <= 18) ? -1 : 0;
+                    int b = (j >= 1 && j <= 18) ? -3 : 0;
+                    initGrid[j] = new[] { r, g, b };
+                    fake.Wb20[((j + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%"] = (int[])initGrid[j].Clone();
+                }
+
+                var transport = new SamsungClient(fake.Handle, "tok", "CERT_WB20_PASS2_DB");
+                transport.SetWriteUnlocked(true);
+                using (var rep = new Report(cfg, "WB20 Secondo Giro Deadband")) {
+                    var ctrl = new SamsungTvControls(transport, cfg, CancellationToken.None);
+                    var meter = new ScriptedMeter { Next = (p, seq) => {
+                        double s = Science.Clamp(p.Codes.Map(cfg.Signal).Max, 0.0, 1.0);
+                        V rgb = cfg.Inverse.Apply(p.Target);
+                        double[] c = { rgb.X, rgb.Y, rgb.Z };
+                        // Residual localized around 35%..40% IRE (s ~ 0.375) -> ~0.72 dE at 35%/37.5%/40%,
+                        // while 45% (0.18), 75% (0.12), 95% (0.14), 100% (0.12) are already well inside target.
+                        double bump37 = Math.Max(0.0, 1.0 - Math.Abs(s - 0.375) / 0.055);
+                        c[0] *= (1.0 - 0.008 * bump37);
+                        c[2] *= (1.0 + 0.024 * bump37 + 0.0035 * Math.Sin(s * Math.PI * 3.0));
+                        // Apply ONLY delta from initGrid (initGrid represents the already-calibrated baseline state)
+                        if (Convert.ToString(fake.Store["WB20PointMode"]) == "On") {
+                            for (int j = 0; j < 20; j++) {
+                                string key = ((j + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
+                                int[] w = fake.Wb20[key];
+                                double hat = Math.Max(0.0, 1.0 - Math.Abs(s * 20.0 - j - 1.0) / 1.5);
+                                if (hat > 0.0) {
+                                    for (int ch = 0; ch < 3; ch++) c[ch] *= Math.Exp(0.007 * (w[ch] - initGrid[j][ch]) * hat);
+                                }
+                            }
+                        }
+                        return cfg.RGB.Apply(new V(c[0], c[1], c[2]));
+                    }};
+
+                    var opts = new AutoCalPlan { Profile = CalProfile.OnlyWb20, Wb20Include5Pct = false, SkipPreCalBackup = true, Result = CalResult.Keep }.Build(cfg);
+                    var eng = new Engine { C = cfg, Meter = meter, Log = rep.Log, Record = rep.Record };
+                    eng.Auto(ctrl, rep.FileName("backup.json"), opts);
+
+                    Assert(eng.Accepted && eng.LastWb20 != null && eng.LastWb20.Accepted,
+                        "WB20 2° Giro Deadband · secondo passaggio accettato (" + (eng.LastWb20 == null ? "" : eng.LastWb20.StopReason) + ")");
+
+                    foreach (int knotIdx in new[] { 8, 14, 18 }) { // 45%, 75%, 95%
+                        var kd = eng.LastWb20.Knots[knotIdx];
+                        string key = ((knotIdx + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
+                        Assert(!kd.Free && kd.LockReason == "Deadband (già calibrato)" &&
+                            kd.Delta.All(d => d == 0) && fake.Wb20[key].SequenceEqual(initGrid[knotIdx]),
+                            "WB20 2° Giro Deadband · nodo " + key + " già ottimo bloccato senza spostamenti (lock='" + kd.LockReason + "')");
+                        Assert(kd.PostDe <= 0.30,
+                            "WB20 2° Giro Deadband · nodo " + key + " nessuna regressione (" + kd.PostDe.ToString("F2", CultureInfo.InvariantCulture) + " ΔE00)");
+                    }
+
+                    var k35 = eng.LastWb20.Knots[6];
+                    var k40 = eng.LastWb20.Knots[7];
+                    Assert(k35.Free && k40.Free && k35.PostDe < k35.PreDe && k40.PostDe < k40.PreDe &&
+                        k35.PostDe < 0.40 && k40.PostDe < 0.40,
+                        "WB20 2° Giro Deadband · 35% e 40% migliorati (" +
+                        k35.PreDe.ToString("F2", CultureInfo.InvariantCulture) + "->" + k35.PostDe.ToString("F2", CultureInfo.InvariantCulture) + ", " +
+                        k40.PreDe.ToString("F2", CultureInfo.InvariantCulture) + "->" + k40.PostDe.ToString("F2", CultureInfo.InvariantCulture) + ")");
+                }
+            } finally {
+                Report.Archive = saved;
+            }
+        }
+
         static void Wb20Tests() {
             CheckWb20PiecewiseLabJacobian();
             CheckWb20CombModelMultiplicativeAdditiveAndZeroBleed();
@@ -613,6 +949,8 @@ namespace D65Cal {
             CheckWb20CascadeFallbackPreservesWb2();
             CheckWb20Spyder5ShadowOnlyImprovementAccepted();
             CheckWb20StandbyAndNode5PctRespect();
+            CheckWb20Knot100UnlockAndGuards();
+            CheckWb20SecondPassDeadband();
             CheckWb20VirtualTvInterKnotAndMeter5PctPolicy();
         }
     }

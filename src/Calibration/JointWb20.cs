@@ -284,12 +284,20 @@ namespace D65Cal {
             return x;
         }
 
+        // Pure chromatic CIEDE2000 at 100% IRE normalized to target luminance (invariant to prior WB2 passive attenuation).
+        public static double ChromaDeAtWhite(Setup cfg, V xyz, V target100) {
+            if (cfg == null || !(xyz.Y > 1e-4) || !(target100.Y > 1e-4)) return double.NaN;
+            return cfg.Delta(xyz * (target100.Y / xyz.Y), target100);
+        }
+
         // Solves the Active-Set Banded Tikhonov WB20 inverse problem:
         //   min_{du_F}  sum_{i in MeasuredRows} w_i || M_i (A * du)_i - e_i ||_2^2
         //             + lambda1 * ||du||_2^2
         //             + lambda2 * sum_{k=kMin+1..18} ||(u0 + du)_{k+1} - 2(u0 + du)_k + (u0 + du)_{k-1}||_2^2
         //             + lambdaB * (||(u0 + du)_{kMin+1} - (u0 + du)_{kMin}||_2^2 + ||(u0 + du)_{19} - (u0 + du)_{18}||_2^2)
         // followed by trust-box projection and exact discrete integer coordinate polishing over {floor, ceil}.
+        // When freeKnot[19] (100% IRE) is enabled, enforces a strictly passive anti-clipping upper box (<= max(0, u0))
+        // and exact 3D discrete search subject to |dY_100_pred| <= maxWhiteShiftPct to protect Stage-5 PureEotf <= 1.50 pp.
         public static int[] SolveTikhonov(
             Setup cfg,
             Wb20CombModel model,
@@ -303,17 +311,21 @@ namespace D65Cal {
             int[] maxBoundFlat,
             int maxStepPerPass,
             out double[] wienerWeights,
-            out V[] predictedXyz) {
+            out V[] predictedXyz,
+            double refWhiteY = 0.0,
+            double maxWhiteShiftPct = 1.35,
+            double minWhiteVsEffectivePct = -9.6) {
 
             wienerWeights = new double[KnotCount];
             predictedXyz = new V[KnotCount];
             for (int i = 0; i < KnotCount; i++) predictedXyz[i] = baselineXyz[i];
 
+            bool whiteKnotFree = freeKnot[KnotCount - 1] && measuredRow[KnotCount - 1];
             var freeMap = new int[KnotCount * 3];
             var freeList = new List<int>();
             for (int idx = 0; idx < KnotCount * 3; idx++) {
                 int k = idx / 3;
-                if (k < KnotCount - 1 && freeKnot[k] && minBoundFlat[idx] < maxBoundFlat[idx]) {
+                if (freeKnot[k] && minBoundFlat[idx] < maxBoundFlat[idx]) {
                     freeMap[idx] = freeList.Count;
                     freeList.Add(idx);
                 } else {
@@ -334,10 +346,13 @@ namespace D65Cal {
                 double y0 = measuredRow[i] && baselineXyz[i].Y > 1e-5 ? baselineXyz[i].Y : Math.Max(1e-4, targetXyz[i].Y);
                 Jxyz[i] = model.LocalJacobian(y0, s);
                 if (!measuredRow[i]) continue;
-                V mid = (baselineXyz[i] + targetXyz[i]) * 0.5;
-                double[] T00 = PerceptualJacobianD65(mid, targetXyz[i], white);
+                V rowTarget = (i == KnotCount - 1 && whiteKnotFree && baselineXyz[i].Y > 1e-4 && targetXyz[i].Y > 1e-4)
+                    ? targetXyz[i] * (baselineXyz[i].Y / targetXyz[i].Y)
+                    : targetXyz[i];
+                V mid = (baselineXyz[i] + rowTarget) * 0.5;
+                double[] T00 = PerceptualJacobianD65(mid, rowTarget, white);
                 M[i] = Mul3x3(T00, Jxyz[i]);
-                eVec[i] = PerceptualResidualD65(baselineXyz[i], targetXyz[i], white);
+                eVec[i] = PerceptualResidualD65(baselineXyz[i], rowTarget, white);
                 double sig = noiseDe != null && i < noiseDe.Length ? Math.Max(0.0, noiseDe[i]) : 0.05;
                 double ratio = sig / tau0;
                 // Give 100% anchor row strong protection so 95% bleed never shifts W_100 beyond gate
@@ -411,7 +426,10 @@ namespace D65Cal {
                             cnt++;
                         }
                     }
-                    if (cnt > 0) addScalarTerm(w, -eVec[i][pRow], dVars, dCoeffs, cnt);
+                    // When 100% peak knot is unlocked, keep full 2.5x weight on chroma (a*, b*)
+                    // and soften L* to 0.40x (1.0x nominal) so passive G/B correction isn't choked while still respecting white cap.
+                    double rowWeight = (i == KnotCount - 1 && whiteKnotFree && pRow == 0) ? (w * 0.40) : w;
+                    if (cnt > 0) addScalarTerm(rowWeight, -eVec[i][pRow], dVars, dCoeffs, cnt);
                 }
             }
 
@@ -460,14 +478,84 @@ namespace D65Cal {
             int stepCap = Math.Max(1, maxStepPerPass);
             for (int f = 0; f < nFree; f++) {
                 int flatIdx = freeList[f];
+                int k = flatIdx / 3;
                 int u0 = u0Flat[flatIdx];
-                loBox[f] = Math.Max(minBoundFlat[flatIdx] - u0, -stepCap);
-                hiBox[f] = Math.Min(maxBoundFlat[flatIdx] - u0, stepCap);
+                if (k == KnotCount - 1) {
+                    // Strictly passive anti-clipping box on 100% IRE: never push above max(0, u0),
+                    // and also respect per-pass stepCap (e.g. Trim stepCap = 3 when backing off negative u0).
+                    int whiteCap = Math.Min(stepCap, 6);
+                    loBox[f] = Math.Max(minBoundFlat[flatIdx] - u0, -whiteCap);
+                    hiBox[f] = Math.Min(Math.Min(maxBoundFlat[flatIdx] - u0, whiteCap), Math.Max(0, u0) - u0);
+                    if (hiBox[f] < loBox[f]) hiBox[f] = loBox[f];
+                } else {
+                    loBox[f] = Math.Max(minBoundFlat[flatIdx] - u0, -stepCap);
+                    hiBox[f] = Math.Min(maxBoundFlat[flatIdx] - u0, stepCap);
+                }
                 double clamped = Science.Clamp(xCont[f], loBox[f], hiBox[f]);
                 xCont[f] = clamped;
                 xInt[f] = (int)Math.Round(clamped, MidpointRounding.AwayFromZero);
                 if (xInt[f] < loBox[f]) xInt[f] = loBox[f];
                 if (xInt[f] > hiBox[f]) xInt[f] = hiBox[f];
+            }
+
+            double anchorW100 = refWhiteY > 1e-4 ? refWhiteY : baselineXyz[KnotCount - 1].Y;
+            Func<int[], double> whiteViolation = vec => {
+                if (!whiteKnotFree || !(anchorW100 > 1e-4)) return 0.0;
+                double effR = 0.0, effG = 0.0, effB = 0.0;
+                int f19r = freeMap[19 * 3 + 0], f19g = freeMap[19 * 3 + 1], f19b = freeMap[19 * 3 + 2];
+                if (f19r >= 0) effR += vec[f19r];
+                if (f19g >= 0) effG += vec[f19g];
+                if (f19b >= 0) effB += vec[f19b];
+                if (model.BleedToUpper > 0.0) {
+                    int f18r = freeMap[18 * 3 + 0], f18g = freeMap[18 * 3 + 1], f18b = freeMap[18 * 3 + 2];
+                    if (f18r >= 0) effR += model.BleedToUpper * vec[f18r];
+                    if (f18g >= 0) effG += model.BleedToUpper * vec[f18g];
+                    if (f18b >= 0) effB += model.BleedToUpper * vec[f18b];
+                }
+                double[] j19 = Jxyz[19];
+                double yPred19 = baselineXyz[19].Y + j19[3] * effR + j19[4] * effG + j19[5] * effB;
+                double pctRef = 100.0 * (yPred19 / anchorW100 - 1.0);
+                double pctW0 = 100.0 * (yPred19 / Math.Max(1e-4, white) - 1.0);
+                double vRef = Math.Max(0.0, Math.Abs(pctRef) - maxWhiteShiftPct);
+                double vLow = Math.Max(0.0, minWhiteVsEffectivePct - pctW0);
+                double vHi = Math.Max(0.0, pctW0 - 4.2);
+                return vRef + vLow + vHi;
+            };
+
+            // If continuous rounded projection exceeds |dY_100_pred| guard, back off knot-19 channels
+            // by minimum quadratic-cost penalty per unit white recovery (naturally trims G before B!).
+            if (whiteKnotFree) {
+                for (int guardIter = 0; guardIter < 30; guardIter++) {
+                    double curViol = whiteViolation(xInt);
+                    if (curViol <= 1e-9) break;
+                    int bestF = -1, bestVal = 0;
+                    double bestRatio = double.PositiveInfinity;
+                    for (int f = 0; f < nFree; f++) {
+                        int k = freeList[f] / 3;
+                        if (k < 18 || xInt[f] == 0) continue;
+                        // Prioritize knot 19 before touching knot 18
+                        int cand = xInt[f] - Math.Sign(xInt[f]);
+                        if (cand < loBox[f] || cand > hiBox[f]) continue;
+                        int saved = xInt[f];
+                        xInt[f] = cand;
+                        double nextViol = whiteViolation(xInt);
+                        xInt[f] = saved;
+                        double gain = curViol - nextViol;
+                        if (gain <= 1e-9) continue;
+                        double gradHalf = -rhs[f];
+                        for (int g = 0; g < nFree; g++) gradHalf += H[f, g] * xInt[g];
+                        double d = cand - saved;
+                        double dCost = Math.Max(0.0, H[f, f] * d * d + 2.0 * gradHalf * d);
+                        double ratio = (dCost + 1e-6) / gain + (k == 18 ? 1e4 : 0.0);
+                        if (ratio < bestRatio) {
+                            bestRatio = ratio;
+                            bestF = f;
+                            bestVal = cand;
+                        }
+                    }
+                    if (bestF < 0) break;
+                    xInt[bestF] = bestVal;
+                }
             }
 
             // Exact quadratic variation for 1-variable discrete coordinate polish:
@@ -477,6 +565,7 @@ namespace D65Cal {
                 for (int f = 0; f < nFree; f++) {
                     double hff = H[f, f];
                     if (hff <= 1e-15) continue;
+                    int k = freeList[f] / 3;
                     int floorC = Math.Max(loBox[f], (int)Math.Floor(xCont[f]));
                     int ceilC = Math.Min(hiBox[f], (int)Math.Ceiling(xCont[f]));
                     int minusC = Math.Max(loBox[f], xInt[f] - 1);
@@ -487,11 +576,18 @@ namespace D65Cal {
                     for (int g = 0; g < nFree; g++) gradHalf += H[f, g] * xInt[g];
 
                     int cur = xInt[f];
+                    double curViol = (whiteKnotFree && k >= 18) ? whiteViolation(xInt) : 0.0;
                     int bestVal = cur;
                     double bestDeltaCost = 0.0;
                     for (int ci = 0; ci < cands.Length; ci++) {
                         int cand = cands[ci];
                         if (cand < loBox[f] || cand > hiBox[f] || cand == cur) continue;
+                        if (whiteKnotFree && k >= 18) {
+                            xInt[f] = cand;
+                            double candViol = whiteViolation(xInt);
+                            xInt[f] = cur;
+                            if (curViol <= 1e-9 ? candViol > 1e-9 : candViol > curViol + 1e-9) continue;
+                        }
                         double d = cand - cur;
                         double dCost = hff * d * d + 2.0 * gradHalf * d;
                         if (dCost < bestDeltaCost - 1e-11) {
@@ -505,6 +601,82 @@ namespace D65Cal {
                     }
                 }
                 if (!changed) break;
+            }
+
+            // Exact 3D exhaustive discrete optimization on knot 19 (<= 7^3 = 343 points, < 0.01 ms)
+            // conditioned on knots 0..18, strictly under the passive box and |dY_100_pred| feasibility guard.
+            if (whiteKnotFree) {
+                int fR = freeMap[19 * 3 + 0], fG = freeMap[19 * 3 + 1], fB = freeMap[19 * 3 + 2];
+                int loR = fR >= 0 ? loBox[fR] : 0, hiR = fR >= 0 ? hiBox[fR] : 0;
+                int loG = fG >= 0 ? loBox[fG] : 0, hiG = fG >= 0 ? hiBox[fG] : 0;
+                int loB = fB >= 0 ? loBox[fB] : 0, hiB = fB >= 0 ? hiBox[fB] : 0;
+                int[] k19Idx = new[] { fR, fG, fB }.Where(idx => idx >= 0).ToArray();
+                if (k19Idx.Length > 0) {
+                    var lin19 = new double[3];
+                    for (int a = 0; a < 3; a++) {
+                        int fa = a == 0 ? fR : a == 1 ? fG : fB;
+                        if (fa < 0) continue;
+                        double l = -rhs[fa];
+                        for (int g = 0; g < nFree; g++) {
+                            if (g == fR || g == fG || g == fB) continue;
+                            l += H[fa, g] * xInt[g];
+                        }
+                        lin19[a] = l;
+                    }
+                    double bestCost19 = double.PositiveInfinity;
+                    int bestR = fR >= 0 ? xInt[fR] : 0, bestG = fG >= 0 ? xInt[fG] : 0, bestB = fB >= 0 ? xInt[fB] : 0;
+                    for (int r = loR; r <= hiR; r++) {
+                        if (fR >= 0) xInt[fR] = r;
+                        for (int g = loG; g <= hiG; g++) {
+                            if (fG >= 0) xInt[fG] = g;
+                            for (int b = loB; b <= hiB; b++) {
+                                if (fB >= 0) xInt[fB] = b;
+                                if (whiteViolation(xInt) > 1e-9) continue;
+                                double[] v3 = { r, g, b };
+                                double cost = 0.0;
+                                for (int a = 0; a < 3; a++) {
+                                    int fa = a == 0 ? fR : a == 1 ? fG : fB;
+                                    if (fa < 0) continue;
+                                    cost += 2.0 * lin19[a] * v3[a];
+                                    for (int c = 0; c < 3; c++) {
+                                        int fc = c == 0 ? fR : c == 1 ? fG : fB;
+                                        if (fc < 0) continue;
+                                        cost += H[fa, fc] * v3[a] * v3[c];
+                                    }
+                                }
+                                if (cost < bestCost19 - 1e-11) {
+                                    bestCost19 = cost;
+                                    bestR = r; bestG = g; bestB = b;
+                                }
+                            }
+                        }
+                    }
+                    if (fR >= 0) xInt[fR] = bestR;
+                    if (fG >= 0) xInt[fG] = bestG;
+                    if (fB >= 0) xInt[fB] = bestB;
+
+                    // Final guarded 1-pass polish on knot 18 (95%) to match bleed of exact optimal knot 19
+                    for (int ch = 0; ch < 3; ch++) {
+                        int f = freeMap[18 * 3 + ch];
+                        if (f < 0 || H[f, f] <= 1e-15) continue;
+                        double gradHalf = -rhs[f];
+                        for (int g = 0; g < nFree; g++) gradHalf += H[f, g] * xInt[g];
+                        int cur = xInt[f];
+                        int bestVal = cur;
+                        double bestD = 0.0;
+                        foreach (int cand in new[] { cur - 1, cur + 1 }) {
+                            if (cand < loBox[f] || cand > hiBox[f]) continue;
+                            xInt[f] = cand;
+                            bool ok = whiteViolation(xInt) <= 1e-9;
+                            xInt[f] = cur;
+                            if (!ok) continue;
+                            double d = cand - cur;
+                            double dc = H[f, f] * d * d + 2.0 * gradHalf * d;
+                            if (dc < bestD - 1e-11) { bestD = dc; bestVal = cand; }
+                        }
+                        xInt[f] = bestVal;
+                    }
+                }
             }
 
             var duFlat = new int[KnotCount * 3];
@@ -723,8 +895,19 @@ namespace D65Cal {
                 noiseY[rk] = ar.Sigma;
                 measuredRow[rk] = true;
             }
-            lockReasons[19] = "Picco 100% bloccato";
-            freeKnot[19] = false;
+            double preChroma100 = JointWb20Math.ChromaDeAtWhite(C, baseXyz[19], targetXyz[19]);
+            if (double.IsNaN(preChroma100) || preChroma100 <= Math.Max(0.45, 2.0 * noiseDe[19])) {
+                lockReasons[19] = "Picco 100% già in target";
+                freeKnot[19] = false;
+            } else {
+                lockReasons[19] = "";
+                freeKnot[19] = true;
+            }
+            V target19 = (baseXyz[19].Y > 1e-4 && targetXyz[19].Y > 1e-4)
+                ? targetXyz[19] * (baseXyz[19].Y / targetXyz[19].Y)
+                : targetXyz[19];
+            Func<int, V, double> knotEvalDe = (k, xyz) =>
+                (k == 19 && freeKnot[19]) ? C.Delta(xyz, target19) : C.Delta(xyz, targetXyz[k]);
 
             for (int k = 0; k < JointWb20Math.KnotCount - 1; k++) {
                 int ire = (k + 1) * 5;
@@ -773,23 +956,53 @@ namespace D65Cal {
             }
 
             var evalIndices = Enumerable.Range(0, JointWb20Math.KnotCount - 1).Where(k => measuredRow[k]).ToList();
+            if (freeKnot[19] && measuredRow[19]) evalIndices.Add(19);
             if (evalIndices.Count == 0) {
                 RestorePreWb20(tx, state, "Nessun nodo WB20 misurabile");
                 run.Trials = Trials - startTrials;
                 return;
             }
-            run.InitialRmsDe = Math.Sqrt(evalIndices.Average(k => baseReadings[k].Delta * baseReadings[k].Delta));
+            run.InitialRmsDe = Math.Sqrt(evalIndices.Average(k => {
+                double d = k == 19 ? knotEvalDe(19, baseXyz[19]) : baseReadings[k].Delta;
+                return d * d;
+            }));
 
             // Apply interior deadband locking BEFORE factorization (keeping all measured rows active in residual!)
             for (int k = 0; k < JointWb20Math.KnotCount - 1; k++) {
                 if (!freeKnot[k]) continue;
-                double dbSelf = Math.Max(0.38, 1.15 * noiseDe[k]);
-                if (baseReadings[k].Delta > dbSelf) continue;
-                bool loQuiet = k == 0 || !measuredRow[k - 1] || baseReadings[k - 1].Delta <= Math.Max(0.38, 1.15 * noiseDe[k - 1]);
-                bool hiQuiet = k + 1 >= JointWb20Math.KnotCount - 1 || !measuredRow[k + 1] || baseReadings[k + 1].Delta <= Math.Max(0.38, 1.15 * noiseDe[k + 1]);
-                if (loQuiet && hiQuiet && state[26 + k * 3] == 0 && state[26 + k * 3 + 1] == 0 && state[26 + k * 3 + 2] == 0) {
-                    freeKnot[k] = false;
-                    lockReasons[k] = "Deadband";
+                bool zeroAtK = state[26 + k * 3] == 0 && state[26 + k * 3 + 1] == 0 && state[26 + k * 3 + 2] == 0;
+                if (zeroAtK) {
+                    double dbSelf = Math.Max(0.38, 1.15 * noiseDe[k]);
+                    if (baseReadings[k].Delta > dbSelf) continue;
+                    bool loQuiet = k == 0 || !measuredRow[k - 1] || baseReadings[k - 1].Delta <= Math.Max(0.38, 1.15 * noiseDe[k - 1]);
+                    bool hiQuiet = (k + 1 == JointWb20Math.KnotCount - 1)
+                        ? !freeKnot[19]
+                        : (!measuredRow[k + 1] || baseReadings[k + 1].Delta <= Math.Max(0.38, 1.15 * noiseDe[k + 1]));
+                    if (loQuiet && hiQuiet) {
+                        freeKnot[k] = false;
+                        lockReasons[k] = "Deadband";
+                    }
+                } else {
+                    // Second-pass deadband for already-calibrated smooth knots: avoids disturbing <= 0.28 dE knots
+                    // while still leaving jagged sawtooth curves (|D2| > 4) or neighbors of large residuals (> 0.80) free.
+                    double dbSelf = Math.Max(0.28, 1.15 * noiseDe[k]);
+                    if (baseReadings[k].Delta > dbSelf) continue;
+                    int maxCurv = 0;
+                    if (k > 0 && k < JointWb20Math.KnotCount - 1) {
+                        for (int ch = 0; ch < 3; ch++) {
+                            int c2 = Math.Abs(state[26 + (k - 1) * 3 + ch] - 2 * state[26 + k * 3 + ch] + state[26 + (k + 1) * 3 + ch]);
+                            if (c2 > maxCurv) maxCurv = c2;
+                        }
+                    }
+                    if (maxCurv > 4) continue;
+                    bool loQuiet = k == 0 || !measuredRow[k - 1] || baseReadings[k - 1].Delta <= Math.Max(0.80, 2.0 * noiseDe[k - 1]);
+                    bool hiQuiet = (k + 1 == JointWb20Math.KnotCount - 1)
+                        ? !freeKnot[19]
+                        : (!measuredRow[k + 1] || baseReadings[k + 1].Delta <= Math.Max(0.80, 2.0 * noiseDe[k + 1]));
+                    if (loQuiet && hiQuiet) {
+                        freeKnot[k] = false;
+                        lockReasons[k] = "Deadband (già calibrato)";
+                    }
                 }
             }
 
@@ -950,14 +1163,15 @@ namespace D65Cal {
                 maxFlat[off] = tv.MaxBound(26 + off);
             }
 
+            double preModeWhiteY = run.BeforeMode[2].XYZ.Y;
             double[] wienerWeights;
             V[] predXyz;
             int[] duFlat = JointWb20Math.SolveTikhonov(C, combModel, baseXyz, targetXyz, noiseDe,
                 measuredRow, freeKnot, run.Initial, minFlat, maxFlat, JointWb20Math.MaxStepPerPass,
-                out wienerWeights, out predXyz);
+                out wienerWeights, out predXyz, preModeWhiteY, 1.35, -9.6);
 
             run.PredictedRmsDe = Math.Sqrt(evalIndices.Average(k => {
-                double d = C.Delta(predXyz[k], targetXyz[k]);
+                double d = knotEvalDe(k, predXyz[k]);
                 return d * d;
             }));
 
@@ -971,12 +1185,12 @@ namespace D65Cal {
                 return;
             }
 
-            // 6) Write non-zero knots in strictly monotonic ascending order (5% -> 95%)
+            // 6) Write non-zero knots in strictly monotonic ascending order (5% -> 100%)
             EmitProgress("WB20 ADIO 2.2", "Applicazione curva regolarizzata Tikhonov", stage, stages, run.PredictedRmsDe);
             Wb20Standby();
             var movedKnots = new HashSet<int>();
             var touchedKnots = new HashSet<int>();
-            for (int k = 0; k < JointWb20Math.KnotCount - 1; k++) {
+            for (int k = 0; k < JointWb20Math.KnotCount; k++) {
                 int baseOff = k * 3;
                 int? tR = duFlat[baseOff] != 0 ? (int?)(run.Initial[baseOff] + duFlat[baseOff]) : null;
                 int? tG = duFlat[baseOff + 1] != 0 ? (int?)(run.Initial[baseOff + 1] + duFlat[baseOff + 1]) : null;
@@ -1004,7 +1218,7 @@ namespace D65Cal {
             var curNoiseDe = (double[])noiseDe.Clone();
             var curDe = new double[JointWb20Math.KnotCount];
             for (int k = 0; k < JointWb20Math.KnotCount; k++) {
-                if (measuredRow[k]) curDe[k] = C.Delta(curXyz[k], targetXyz[k]);
+                if (measuredRow[k]) curDe[k] = knotEvalDe(k, curXyz[k]);
             }
 
             var checkKnotList = checkKnots.Where(k => measuredRow[k]).ToList();
@@ -1013,29 +1227,69 @@ namespace D65Cal {
                 int ck = checkKnotList[ci];
                 curXyz[ck] = checkReads[ci].XYZ;
                 curNoiseDe[ck] = checkReads[ci].Noise;
-                curDe[ck] = checkReads[ci].Delta;
+                curDe[ck] = ck == 19 ? knotEvalDe(19, checkReads[ci].XYZ) : checkReads[ci].Delta;
             }
 
-            double pass1CheckRms = Math.Sqrt(checkKnotList.Where(k => k < 19).Select(k => curDe[k] * curDe[k]).DefaultIfEmpty(0.0).Average());
-            double baseCheckRms = Math.Sqrt(checkKnotList.Where(k => k < 19).Select(k => baseReadings[k].Delta * baseReadings[k].Delta).DefaultIfEmpty(0.0).Average());
+            // Isolated safety guard on knot 19 (100%): since CombProbe probes 25/55/85% (not 100%),
+            // if real 100% response overshoots |dW_100| > 1.45% (risking Stage-5 PureEotf <= 1.50 pp)
+            // or worsens 100% chromaticity, revert ONLY knot 19 so 10-95% remains safely preserved!
+            if (movedKnots.Contains(19)) {
+                double dW19 = 100.0 * (curXyz[19].Y / Math.Max(1e-4, preModeWhiteY) - 1.0);
+                double postChroma19 = JointWb20Math.ChromaDeAtWhite(C, curXyz[19], targetXyz[19]);
+                bool badWhite19 = Math.Abs(dW19) > 1.45 ||
+                    (double.IsNaN(postChroma19) || postChroma19 > preChroma100 + Math.Max(0.15, noiseDe[19]));
+                if (badWhite19) {
+                    Wb20Warn(string.Format(CultureInfo.InvariantCulture,
+                        "Nodo 100% fuori guardia dopo Pass 1 (ΔW={0:+0.00;-0.00;0.00}%, croma {1:F2} → {2:F2}) · ripristino isolato del solo nodo 100%.",
+                        dW19, preChroma100, postChroma19));
+                    Wb20Standby();
+                    Wb20WriteNode(tx, state, 19, run.Initial[57], run.Initial[58], run.Initial[59]);
+                    pass1State = state.Skip(26).Take(60).ToArray();
+                    var revKnots = measuredRow[18] ? new[] { 18, 19 } : new[] { 19 };
+                    var revReads = Wb20Read(tx, revKnots.Select(k => knotPatches[k]).ToList(), "verifica ripristino 100%");
+                    for (int ri = 0; ri < revKnots.Length; ri++) {
+                        int rk = revKnots[ri];
+                        curXyz[rk] = revReads[ri].XYZ;
+                        curNoiseDe[rk] = revReads[ri].Noise;
+                        curDe[rk] = revReads[ri].Delta;
+                    }
+                    freeKnot[19] = false;
+                    lockReasons[19] = "Picco 100% ripristinato (guardia ΔW/croma)";
+                    movedKnots.Remove(19);
+                    evalIndices.Remove(19);
+                    if (pass1State.SequenceEqual(run.Initial)) {
+                        RestorePreWb20(tx, state, "Nodo 100% fuori guardia ΔW/croma · nessun altro nodo modificato");
+                        run.Trials = Trials - startTrials;
+                        return;
+                    }
+                }
+            }
 
-            // 7) Optional 1-pass fast residual micro-trim strictly on modified knots >= 20% IRE (k >= 3)
-            var trimCandidates = touchedKnots.Where(k => k >= 3 && k < 19 && freeKnot[k] &&
+            Func<int, bool> inCheckMetric = k => k < 19 || freeKnot[19];
+            double pass1CheckRms = Math.Sqrt(checkKnotList.Where(inCheckMetric).Select(k => curDe[k] * curDe[k]).DefaultIfEmpty(0.0).Average());
+            double baseCheckRms = Math.Sqrt(checkKnotList.Where(inCheckMetric).Select(k => {
+                double d = k == 19 ? knotEvalDe(19, baseXyz[19]) : baseReadings[k].Delta;
+                return d * d;
+            }).DefaultIfEmpty(0.0).Average());
+
+            // 7) Optional 1-pass fast residual micro-trim strictly on modified knots >= 20% IRE (k >= 3, including 100% if unlocked)
+            int maxTrimKnot = freeKnot[19] ? 19 : 18;
+            var trimCandidates = touchedKnots.Where(k => k >= 3 && k <= maxTrimKnot && freeKnot[k] &&
                 checkKnots.Contains(k) && curDe[k] > Math.Max(0.60, 2.0 * curNoiseDe[k])).ToList();
             if (trimCandidates.Count > 0 && limit - Trials >= 1) {
                 var trimFree = new bool[JointWb20Math.KnotCount];
-                for (int k = 3; k < 19; k++) {
+                for (int k = 3; k <= maxTrimKnot; k++) {
                     if (freeKnot[k] && checkKnots.Contains(k)) trimFree[k] = true;
                 }
                 double[] trimW;
                 V[] trimPred;
                 int[] trimDu = JointWb20Math.SolveTikhonov(C, combModel, curXyz, targetXyz, curNoiseDe,
                     measuredRow, trimFree, pass1State, minFlat, maxFlat, 3,
-                    out trimW, out trimPred);
+                    out trimW, out trimPred, preModeWhiteY, 1.35, -9.6);
                 if (trimDu.Any(d => d != 0)) {
                     EmitProgress("WB20 ADIO 2.2", "Micro-ritocco rapido mezzitoni/alte luci (≥20%)", stage, stages, pass1CheckRms);
                     Wb20Standby();
-                    for (int k = 3; k < 19; k++) {
+                    for (int k = 3; k <= maxTrimKnot; k++) {
                         int baseOff = k * 3;
                         int? tR = trimDu[baseOff] != 0 ? (int?)(pass1State[baseOff] + trimDu[baseOff]) : null;
                         int? tG = trimDu[baseOff + 1] != 0 ? (int?)(pass1State[baseOff + 1] + trimDu[baseOff + 1]) : null;
@@ -1047,14 +1301,19 @@ namespace D65Cal {
                     Trials++;
                     var trimReads = Wb20Read(tx, checkKnotList.Select(k => knotPatches[k]).ToList(), "verifica trim");
                     run.TrimReads += trimReads.Count;
-                    double trimCheckRms = Math.Sqrt(checkKnotList.Where((k, idx) => k < 19)
-                        .Select((k, idx) => {
+                    double trimCheckRms = Math.Sqrt(checkKnotList.Where(inCheckMetric)
+                        .Select(k => {
                             int pos = checkKnotList.IndexOf(k);
-                            double d = trimReads[pos].Delta;
+                            double d = k == 19 ? knotEvalDe(19, trimReads[pos].XYZ) : trimReads[pos].Delta;
                             return d * d;
                         }).DefaultIfEmpty(0.0).Average());
-                    double trimWhitePct = Math.Abs(100.0 * (trimReads[checkKnotList.IndexOf(19)].XYZ.Y / run.ActivatedAnchors[2].XYZ.Y - 1.0));
-                    if (trimCheckRms + 0.015 < pass1CheckRms && trimWhitePct <= 3.5) {
+                    V trimWhiteXyz = trimReads[checkKnotList.IndexOf(19)].XYZ;
+                    double trimWhitePct = Math.Abs(100.0 * (trimWhiteXyz.Y / Math.Max(1e-4, preModeWhiteY) - 1.0));
+                    double trimWhiteLimit = freeKnot[19] ? 1.45 : 3.5;
+                    bool trimChroma19Ok = !freeKnot[19] ||
+                        JointWb20Math.ChromaDeAtWhite(C, trimWhiteXyz, targetXyz[19]) <=
+                            JointWb20Math.ChromaDeAtWhite(C, curXyz[19], targetXyz[19]) + Math.Max(0.15, curNoiseDe[19]);
+                    if (trimCheckRms + 0.015 < pass1CheckRms && trimWhitePct <= trimWhiteLimit && trimChroma19Ok) {
                         run.TrimApplied = true;
                         pass1CheckRms = trimCheckRms;
                         pass1State = state.Skip(26).Take(60).ToArray();
@@ -1062,12 +1321,12 @@ namespace D65Cal {
                             int ck = checkKnotList[ci];
                             curXyz[ck] = trimReads[ci].XYZ;
                             curNoiseDe[ck] = trimReads[ci].Noise;
-                            curDe[ck] = trimReads[ci].Delta;
+                            curDe[ck] = ck == 19 ? knotEvalDe(19, trimReads[ci].XYZ) : trimReads[ci].Delta;
                         }
                     } else {
                         // Revert trim to Pass 1 state
                         Wb20Standby();
-                        for (int k = 3; k < 19; k++) {
+                        for (int k = 3; k <= maxTrimKnot; k++) {
                             int baseOff = k * 3;
                             int? tR = state[26 + baseOff] != pass1State[baseOff] ? (int?)pass1State[baseOff] : null;
                             int? tG = state[26 + baseOff + 1] != pass1State[baseOff + 1] ? (int?)pass1State[baseOff + 1] : null;
@@ -1082,9 +1341,8 @@ namespace D65Cal {
 
             // 8) In-stage acceptance check: verify 100% white stability & net RMS improvement beyond probe noise!
             double postWhiteY = curXyz[19].Y;
-            double preModeWhiteY = run.BeforeMode[2].XYZ.Y;
             double deltaWhitePct = 100.0 * (postWhiteY / Math.Max(1e-4, preModeWhiteY) - 1.0);
-            double noiseMargin = AdaptiveSearch.Margin(Math.Sqrt(checkKnotList.Where(k => k < 19)
+            double noiseMargin = AdaptiveSearch.Margin(Math.Sqrt(checkKnotList.Where(inCheckMetric)
                 .Select(k => 0.5 * (noiseDe[k] * noiseDe[k] + curNoiseDe[k] * curNoiseDe[k])).DefaultIfEmpty(0.02).Average()));
 
             run.Selected = (int[])pass1State.Clone();
@@ -1103,8 +1361,8 @@ namespace D65Cal {
                         run.Selected[k * 3 + 1] - run.Initial[k * 3 + 1],
                         run.Selected[k * 3 + 2] - run.Initial[k * 3 + 2]
                     },
-                    PreDe = measuredRow[k] && baseReadings[k] != null ? baseReadings[k].Delta : double.NaN,
-                    PredictedDe = measuredRow[k] ? C.Delta(predXyz[k], targetXyz[k]) : double.NaN,
+                    PreDe = measuredRow[k] && baseReadings[k] != null ? (k == 19 ? knotEvalDe(19, baseXyz[19]) : baseReadings[k].Delta) : double.NaN,
+                    PredictedDe = measuredRow[k] ? knotEvalDe(k, predXyz[k]) : double.NaN,
                     PostDe = measuredRow[k] ? curDe[k] : double.NaN,
                     NoiseDe = measuredRow[k] ? curNoiseDe[k] : double.NaN,
                     Weight = wienerWeights[k]
