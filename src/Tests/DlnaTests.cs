@@ -9,7 +9,7 @@ using System.Threading;
 namespace D65Cal {
     static class DlnaTests {
         sealed class MockDlnaControl : IDlnaControlClient {
-            public int DiscoverCount, SetUriCount, PlayCount, StopCount;
+            public int DiscoverCount, SetUriCount, PlayCount, StopCount, PlayFail701Remaining;
             public string State = "PLAYING";
             public string Status = "OK";
             public double RelTime = 0.0;
@@ -29,6 +29,10 @@ namespace D65Cal {
 
             public void Play(string controlUrl, CancellationToken ct) {
                 PlayCount++;
+                if (PlayFail701Remaining > 0) {
+                    PlayFail701Remaining--;
+                    throw new IOException("SOAP Play HTTP 500 · UPnP 701 (Transition not available)");
+                }
             }
 
             public void Stop(string controlUrl, CancellationToken ct) {
@@ -143,6 +147,7 @@ namespace D65Cal {
         public static void Run(Action<bool, string> assert) {
             TestBt2020Ycbcr(assert);
             TestMpegTsSplicer(assert);
+            TestMpegTsSplicerAdaptationOnlyAndRealFfmpeg(assert);
             TestDlnaHttpServer(assert);
             TestDlnaPatternSourceEndToEnd(assert);
             TestConstantAplSignal(assert);
@@ -228,6 +233,86 @@ namespace D65Cal {
             assert(wpcr == expectedWrap && wpts == expectedWrap && wdts == expectedWrap, "DLNA MpegTsSplicer rollover 33-bit PCR/PTS/DTS");
         }
 
+        static void VerifySplicedStream(byte[] data, out int syncErrors, out int ccErrors, out int vPtsCount) {
+            syncErrors = 0;
+            ccErrors = 0;
+            vPtsCount = 0;
+            var lastCc = new Dictionary<int, int>();
+            for (int off = 0; off < data.Length; off += 188) {
+                if (data[off] != 0x47) { syncErrors++; continue; }
+                int pid = ((data[off + 1] & 0x1F) << 8) | data[off + 2];
+                bool pusi = (data[off + 1] & 0x40) != 0;
+                int afc = (data[off + 3] >> 4) & 3;
+                int cc = data[off + 3] & 0x0F;
+                if (pid != 0x1FFF) {
+                    int prev;
+                    if ((afc & 1) != 0) {
+                        if (lastCc.TryGetValue(pid, out prev) && cc != ((prev + 1) & 0x0F)) ccErrors++;
+                        lastCc[pid] = cc;
+                    } else if (afc == 2) {
+                        if (lastCc.TryGetValue(pid, out prev) && cc != prev) ccErrors++;
+                    }
+                }
+                int pos = off + 4;
+                if ((afc & 2) != 0 && pos < off + 188) pos += 1 + data[pos];
+                if (pusi && (afc & 1) != 0 && pos + 14 <= off + 188 &&
+                    data[pos] == 0x00 && data[pos + 1] == 0x00 && data[pos + 2] == 0x01) {
+                    int sid = data[pos + 3];
+                    if (sid >= 0xE0 && sid <= 0xEF && ((data[pos + 7] >> 6) & 3) >= 2) vPtsCount++;
+                }
+            }
+        }
+
+        static void TestMpegTsSplicerAdaptationOnlyAndRealFfmpeg(Action<bool, string> assert) {
+            // 1) Synthetic chunk with adaptation-only PCR packets (afc=2) carrying stale CC=0x0F
+            byte[] chunk = new byte[5 * 188];
+            chunk[0] = 0x47; chunk[1] = 0x40; chunk[2] = 0x00; chunk[3] = 0x10; // PAT payload
+            chunk[188] = 0x47; chunk[189] = 0x41; chunk[190] = 0x00; chunk[191] = 0x10; // PID 0x100 payload #1
+            chunk[2 * 188] = 0x47; chunk[2 * 188 + 1] = 0x01; chunk[2 * 188 + 2] = 0x00; chunk[2 * 188 + 3] = 0x2F; // PID 0x100 afc=2, stale CC=15
+            chunk[2 * 188 + 4] = 7; chunk[2 * 188 + 5] = 0x10;
+            chunk[3 * 188] = 0x47; chunk[3 * 188 + 1] = 0x01; chunk[3 * 188 + 2] = 0x00; chunk[3 * 188 + 3] = 0x10; // PID 0x100 payload #2
+            chunk[4 * 188] = 0x47; chunk[4 * 188 + 1] = 0x01; chunk[4 * 188 + 2] = 0x00; chunk[4 * 188 + 3] = 0x2F; // PID 0x100 afc=2, stale CC=15
+            chunk[4 * 188 + 4] = 7; chunk[4 * 188 + 5] = 0x10;
+
+            var splicer = new MpegTsSplicer();
+            splicer.SetActiveChunk(chunk);
+            var ms = new MemoryStream();
+            for (int i = 0; i < 40; i++) {
+                long seq;
+                byte[] outBuf = splicer.NextSplicedChunk(out seq);
+                ms.Write(outBuf, 0, outBuf.Length);
+            }
+            int syncErr, ccErr, ptsCnt;
+            VerifySplicedStream(ms.ToArray(), out syncErr, out ccErr, out ptsCnt);
+            assert(syncErr == 0 && ccErr == 0,
+                "DLNA MpegTsSplicer afc=2 (adaptation-only) mantiene 0 errori CC su 40 chunk (ccErr=" + ccErr + ")");
+
+            // 2) Real ffmpeg HDR10 12-frame chunk splice verification (if ffmpeg is installed)
+            string ff = FfmpegHevcChunkProvider.ResolveFfmpegPath(null);
+            if (!string.IsNullOrEmpty(ff)) {
+                string tmpDir = Path.Combine(Path.GetTempPath(), "d65cal-dlna-fftest-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(tmpDir);
+                try {
+                    var cfg = new Setup { Standard = SignalStandard.Hdr10, Area = 10, Master = 1000, CLL = 1000, Fall = 400 };
+                    var prov = new FfmpegHevcChunkProvider(tmpDir);
+                    byte[] raw = prov.GetOrEncodeChunk(cfg, Patterns.Gray(cfg, 203.0), CancellationToken.None);
+                    var realSplicer = new MpegTsSplicer();
+                    realSplicer.SetActiveChunk(raw);
+                    var realMs = new MemoryStream();
+                    for (int i = 0; i < 4; i++) {
+                        long seq;
+                        byte[] part = realSplicer.NextSplicedChunk(out seq);
+                        realMs.Write(part, 0, part.Length);
+                    }
+                    VerifySplicedStream(realMs.ToArray(), out syncErr, out ccErr, out ptsCnt);
+                    assert(syncErr == 0 && ccErr == 0 && ptsCnt == 48,
+                        "DLNA MpegTsSplicer su chunk ffmpeg HDR10 reale: 0 errori sync/CC e 48 video PTS (sync=" + syncErr + ", cc=" + ccErr + ", pts=" + ptsCnt + ")");
+                } finally {
+                    try { Directory.Delete(tmpDir, true); } catch { }
+                }
+            }
+        }
+
         static void TestDlnaHttpServer(Action<bool, string> assert) {
             var splicer = new MpegTsSplicer();
             byte[] chunk = BuildSyntheticChunk(0, 0, 0);
@@ -295,13 +380,13 @@ namespace D65Cal {
                 DlnaRelTimeMarginMs = 0,
                 DlnaFallbackBufferMs = 400
             };
-            var mockCtrl = new MockDlnaControl();
+            var mockCtrl = new MockDlnaControl { PlayFail701Remaining = 2 };
             var mockEnc = new MockChunkProvider();
             using (var cts = new CancellationTokenSource())
             using (var src = new DlnaPatternSource(cfg, "127.0.0.1", cts, mockCtrl, mockEnc, null, "127.0.0.1", 0)) {
                 src.Open(cts.Token);
-                assert(mockCtrl.DiscoverCount == 1 && mockCtrl.SetUriCount == 1 && mockCtrl.PlayCount == 1,
-                    "DLNA Open esegue Discover + SetAVTransportURI + Play");
+                assert(mockCtrl.DiscoverCount == 1 && mockCtrl.SetUriCount == 1 && mockCtrl.PlayCount == 3,
+                    "DLNA Open esegue Discover + SetAVTransportURI + Play con retry UPnP 701 (plays=" + mockCtrl.PlayCount + ")");
 
                 // Simulate a live streaming client attached so CheckTransportHealth sees ActiveStreamingClients == 1
                 using (var streamCli = new TcpClient("127.0.0.1", src.BoundPort)) {

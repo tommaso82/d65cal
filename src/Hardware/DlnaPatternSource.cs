@@ -184,10 +184,14 @@ namespace D65Cal {
                     bool hasPayload = (afc & 1) != 0;
 
                     if (hasPayload) {
-                        int cc;
-                        if (!ccByPid.TryGetValue(pid, out cc)) cc = 0;
-                        buf[off + 3] = (byte)((buf[off + 3] & 0xF0) | (cc & 0x0F));
-                        ccByPid[pid] = (cc + 1) & 0x0F;
+                        int prevCc;
+                        int newCc = ccByPid.TryGetValue(pid, out prevCc) ? ((prevCc + 1) & 0x0F) : 0;
+                        ccByPid[pid] = newCc;
+                        buf[off + 3] = (byte)((buf[off + 3] & 0xF0) | newCc);
+                    } else if (afc == 2) {
+                        int prevCc;
+                        int newCc = ccByPid.TryGetValue(pid, out prevCc) ? prevCc : 0;
+                        buf[off + 3] = (byte)((buf[off + 3] & 0xF0) | newCc);
                     }
 
                     int pos = off + 4;
@@ -203,14 +207,18 @@ namespace D65Cal {
 
                     if (hasPayload && pusi && pos + 14 <= off + PacketSize) {
                         if (buf[pos] == 0x00 && buf[pos + 1] == 0x00 && buf[pos + 2] == 0x01) {
-                            int ptsDtsFlags = (buf[pos + 7] >> 6) & 3;
-                            if (ptsDtsFlags >= 2) {
-                                long pts = ReadTs33(buf, pos + 9);
-                                WriteTs33(buf, pos + 9, (pts + deltaTicks) & Mask33);
-                            }
-                            if (ptsDtsFlags == 3 && pos + 19 <= off + PacketSize) {
-                                long dts = ReadTs33(buf, pos + 14);
-                                WriteTs33(buf, pos + 14, (dts + deltaTicks) & Mask33);
+                            int sid = buf[pos + 3];
+                            if ((sid >= 0xE0 && sid <= 0xEF) || (sid >= 0xC0 && sid <= 0xDF)) {
+                                int ptsDtsFlags = (buf[pos + 7] >> 6) & 3;
+                                int pesHdrLen = buf[pos + 8];
+                                if (ptsDtsFlags >= 2 && pesHdrLen >= 5) {
+                                    long pts = ReadTs33(buf, pos + 9);
+                                    WriteTs33(buf, pos + 9, (pts + deltaTicks) & Mask33);
+                                }
+                                if (ptsDtsFlags == 3 && pesHdrLen >= 10 && pos + 19 <= off + PacketSize) {
+                                    long dts = ReadTs33(buf, pos + 14);
+                                    WriteTs33(buf, pos + 14, (dts + deltaTicks) & Mask33);
+                                }
                             }
                         }
                     }
@@ -286,6 +294,8 @@ namespace D65Cal {
             try {
                 var req = (HttpWebRequest)WebRequest.Create("http://" + tvIp + ":9197/dmr");
                 req.Method = "GET";
+                req.UserAgent = "DLNADOC/1.50 UPnP/1.0";
+                req.KeepAlive = false;
                 req.Timeout = 3000;
                 req.ReadWriteTimeout = 3000;
                 using (var resp = (HttpWebResponse)req.GetResponse())
@@ -310,7 +320,8 @@ namespace D65Cal {
         public void SetAvTransportUri(string controlUrl, string mediaUri, string title, string mimeType, string protocolInfo, CancellationToken ct) {
             string didl = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" " +
                 "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" " +
-                "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">" +
+                "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" " +
+                "xmlns:dlna=\"urn:schemas-dlna-org:metadata-1-0/\">" +
                 "<item id=\"1\" parentID=\"0\" restricted=\"1\">" +
                 "<dc:title>" + EscapeXml(title) + "</dc:title>" +
                 "<upnp:class>object.item.videoItem</upnp:class>" +
@@ -319,7 +330,7 @@ namespace D65Cal {
             string body = "<InstanceID>0</InstanceID>" +
                 "<CurrentURI>" + EscapeXml(mediaUri) + "</CurrentURI>" +
                 "<CurrentURIMetaData>" + EscapeXml(didl) + "</CurrentURIMetaData>";
-            SoapCall(controlUrl, "SetAVTransportURI", body, 8000, ct);
+            SoapCall(controlUrl, "SetAVTransportURI", body, 15000, ct);
         }
 
         public void Play(string controlUrl, CancellationToken ct) {
@@ -386,7 +397,9 @@ namespace D65Cal {
             var req = (HttpWebRequest)WebRequest.Create(controlUrl);
             req.Method = "POST";
             req.ContentType = "text/xml; charset=\"utf-8\"";
+            req.UserAgent = "DLNADOC/1.50 UPnP/1.0";
             req.Headers.Add("SOAPACTION", "\"" + AvtService + "#" + action + "\"");
+            req.ServicePoint.Expect100Continue = false;
             req.Timeout = timeoutMs;
             req.ReadWriteTimeout = timeoutMs;
             req.KeepAlive = false;
@@ -401,12 +414,22 @@ namespace D65Cal {
                 }
             } catch (WebException ex) {
                 string errText = "";
+                int httpCode = 0;
+                var httpResp = ex.Response as HttpWebResponse;
+                if (httpResp != null) httpCode = (int)httpResp.StatusCode;
                 if (ex.Response != null) {
                     try {
                         using (var sr = new StreamReader(ex.Response.GetResponseStream(), Encoding.UTF8)) {
                             errText = sr.ReadToEnd();
                         }
                     } catch { }
+                }
+                string upnpCode = ExtractTag(errText, "errorCode");
+                string upnpDesc = ExtractTag(errText, "errorDescription");
+                if (!string.IsNullOrEmpty(upnpCode) || !string.IsNullOrEmpty(upnpDesc)) {
+                    throw new IOException(string.Format(CultureInfo.InvariantCulture,
+                        "SOAP {0} HTTP {1} · UPnP {2} ({3})",
+                        action, httpCode, string.IsNullOrEmpty(upnpCode) ? "?" : upnpCode, string.IsNullOrEmpty(upnpDesc) ? "?" : upnpDesc), ex);
                 }
                 throw new IOException("SOAP " + action + " fallita: " + ex.Message +
                     (string.IsNullOrEmpty(errText) ? "" : " | " + errText.Substring(0, Math.Min(240, errText.Length))), ex);
@@ -463,7 +486,7 @@ namespace D65Cal {
             string x265 = BuildX265Params(cfg, p);
             string sigTag = cfg.IsHlg ? ("HLG-" + cfg.DlnaHlgSignaling) : (cfg.IsHdr10 ? "HDR10" : "SDR");
             string keyRaw = string.Format(CultureInfo.InvariantCulture,
-                "v1|{0}|{1:F2}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}",
+                "v2|{0}|{1:F2}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}",
                 sigTag, p.Area, p.BorderGuard ? 1 : 0,
                 fgY, fgCb, fgCr, bgY, bgCb, bgCr, x265);
             string keyHash = Sha256Hex(keyRaw);
@@ -492,11 +515,23 @@ namespace D65Cal {
             byte[] frame = Bt2020Ycbcr.BuildYuv420p10Frame(FrameWidth, FrameHeight, p.Area,
                 fgY, fgCb, fgCr, bgY, bgCb, bgCr, p.BorderGuard);
 
+            string colorFlags;
+            if (cfg.IsHlg) {
+                colorFlags = cfg.DlnaHlgSignaling == HlgSignalingMode.DvbCompatAtcSei
+                    ? "-color_primaries bt2020 -color_trc bt2020-10 -colorspace bt2020nc -color_range tv"
+                    : "-color_primaries bt2020 -color_trc arib-std-b67 -colorspace bt2020nc -color_range tv";
+            } else if (cfg.IsHdr10) {
+                colorFlags = "-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -color_range tv";
+            } else {
+                colorFlags = "-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv";
+            }
             string args = string.Format(CultureInfo.InvariantCulture,
-                "-y -loglevel error -f rawvideo -pix_fmt yuv420p10le -s {0}x{1} -r 24 -i pipe:0 " +
-                "-c:v libx265 -preset ultrafast -profile:v main10 -pix_fmt yuv420p10le " +
-                "-x265-params \"{2}\" -muxrate 4000000 -mpegts_flags +resend_headers -f mpegts \"{3}\"",
-                FrameWidth, FrameHeight, x265, tmpOut);
+                "-hide_banner -y -loglevel error -f rawvideo -pix_fmt yuv420p10le -s {0}x{1} -r 24 -i pipe:0 " +
+                "-frames:v {2} -an -c:v libx265 -preset ultrafast -profile:v main10 -pix_fmt yuv420p10le " +
+                "-qp 4 -g 12 {3} -x265-params \"{4}\" -f mpegts -mpegts_flags +resend_headers " +
+                "-mpegts_copyts 0 -output_ts_offset 0 -pcr_period 40 -mpegts_start_pid 256 -streamid 0:256 " +
+                "-muxrate 4000000 \"{5}\"",
+                FrameWidth, FrameHeight, FramesPerChunk, colorFlags, x265, tmpOut);
 
             var psi = new ProcessStartInfo {
                 FileName = ffmpeg,
@@ -548,7 +583,7 @@ namespace D65Cal {
         }
 
         public static string BuildX265Params(Setup cfg, Patch p) {
-            string common = "qp=4:bframes=0:scenecut=0:open-gop=0:repeat-headers=1:aud=1:range=limited";
+            string common = "keyint=12:min-keyint=12:qp=4:bframes=0:scenecut=0:open-gop=0:repeat-headers=1:aud=1:range=limited";
             if (cfg.IsHlg) {
                 if (cfg.DlnaHlgSignaling == HlgSignalingMode.DvbCompatAtcSei) {
                     return common + ":colorprim=bt2020:colormatrix=bt2020nc:transfer=bt2020-10:atc-sei=18";
@@ -560,8 +595,8 @@ namespace D65Cal {
                 int cll = Math.Max(1, p.CLL);
                 int fall = Math.Max(1, Math.Min(cll, p.Fall));
                 return common + string.Format(CultureInfo.InvariantCulture,
-                    ":colorprim=bt2020:colormatrix=bt2020nc:transfer=smpte2084:hdr10=1" +
-                    ":master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L({0},50)" +
+                    ":colorprim=bt2020:colormatrix=bt2020nc:transfer=smpte2084:hdr10=1:hdr10-opt=1" +
+                    ":master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L({0},1)" +
                     ":max-cll={1},{2}",
                     masterNits * 10000L, cll, fall);
             }
@@ -666,12 +701,16 @@ namespace D65Cal {
                     }
                 }
 
+                if (log != null) {
+                    log("DLNA HTTP " + method + " " + path + (hasTransferMode ? " [Streaming]" : " [pre-probe]"));
+                }
+
                 string hdr = "HTTP/1.1 200 OK\r\n" +
                     "Content-Type: video/mpeg\r\n" +
                     "transferMode.dlna.org: Streaming\r\n" +
                     "contentFeatures.dlna.org: " + DlnaFeatures + "\r\n" +
-                    "Accept-Ranges: none\r\n" +
-                    "Cache-Control: no-cache\r\n" +
+                    "Access-Control-Allow-Origin: *\r\n" +
+                    "Cache-Control: no-store\r\n" +
                     "Connection: close\r\n\r\n";
                 byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr);
 
@@ -727,8 +766,8 @@ namespace D65Cal {
                     stream.Write(chunk, 0, chunk.Length);
                     stream.Flush();
                     chunkIdx++;
-                    if (chunkIdx <= 4) continue; // 2 s prefill burst
-                    long targetMs = (chunkIdx - 4) * 480L;
+                    if (chunkIdx <= 2) continue; // 1 s prime burst
+                    long targetMs = (chunkIdx - 2) * 500L;
                     while (!stopped && Interlocked.Read(ref streamingGeneration) == myGen) {
                         if (client.Client.Poll(0, SelectMode.SelectRead) && client.Client.Available == 0) {
                             goto ClientDone;
@@ -747,6 +786,7 @@ namespace D65Cal {
                         if (ReferenceEquals(currentStreamClient, client)) currentStreamClient = null;
                         Interlocked.Decrement(ref activeStreamingClients);
                     }
+                    if (log != null) log("DLNA HTTP client streaming disconnesso.");
                 }
                 try { client.Close(); } catch { }
             }
@@ -929,15 +969,54 @@ namespace D65Cal {
             string mediaUri = string.Format(CultureInfo.InvariantCulture, "http://{0}:{1}/live.ts", localIp, server.BoundPort);
 
             controlUrl = control.DiscoverAvTransportUrl(tvIp, ct);
+            if (log != null) log("DLNA avvio: " + mediaUri + " -> " + controlUrl);
+
+            if (!isMockTransport) {
+                try { control.Stop(controlUrl, ct); } catch { }
+                var stopSw = Stopwatch.StartNew();
+                while (stopSw.ElapsedMilliseconds < 2500) {
+                    ct.ThrowIfCancellationRequested();
+                    try {
+                        string st0, status0;
+                        control.GetTransportInfo(controlUrl, out st0, out status0, ct);
+                        if (string.Equals(st0, "STOPPED", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(st0, "NO_MEDIA_PRESENT", StringComparison.OrdinalIgnoreCase)) break;
+                    } catch { break; }
+                    if (ct.WaitHandle.WaitOne(200)) ct.ThrowIfCancellationRequested();
+                }
+                if (ct.WaitHandle.WaitOne(500)) ct.ThrowIfCancellationRequested();
+            }
+
             control.SetAvTransportUri(controlUrl, mediaUri, "D65Cal Live Pattern", "video/mpeg",
                 UpnpAvTransportClient.DefaultProtocolInfo, ct);
-            control.Play(controlUrl, ct);
 
+            int retryDelay = isMockTransport ? 20 : 600;
+            for (int attempt = 0; ; attempt++) {
+                try {
+                    control.Play(controlUrl, ct);
+                    break;
+                } catch (IOException ex) {
+                    bool is701 = ex.Message != null && (ex.Message.IndexOf("UPnP 701", StringComparison.OrdinalIgnoreCase) >= 0
+                        || ex.Message.IndexOf(">701<", StringComparison.Ordinal) >= 0);
+                    if (!is701 || attempt >= 4) throw;
+                    if (log != null) log("DLNA Play UPnP 701 · retry " + (attempt + 1) + "/4");
+                    if (ct.WaitHandle.WaitOne(retryDelay)) ct.ThrowIfCancellationRequested();
+                }
+            }
+
+            string lastState = "";
+            string lastStatus = "";
             var sw = Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < 12000) {
                 ct.ThrowIfCancellationRequested();
                 string state, status;
                 control.GetTransportInfo(controlUrl, out state, out status, ct);
+                if (!string.Equals(state, lastState, StringComparison.Ordinal) ||
+                    !string.Equals(status, lastStatus, StringComparison.Ordinal)) {
+                    lastState = state ?? "";
+                    lastStatus = status ?? "";
+                    if (log != null) log("DLNA stato TV: " + lastState + " / " + lastStatus + " (client=" + server.ActiveStreamingClients + ")");
+                }
                 if (string.Equals(status, "ERROR_OCCURRED", StringComparison.OrdinalIgnoreCase))
                     throw new IOException("Errore trasporto DLNA sul TV (" + state + " / " + status + ").");
                 if (string.Equals(state, "PLAYING", StringComparison.OrdinalIgnoreCase)) {
@@ -948,7 +1027,9 @@ namespace D65Cal {
                 }
                 if (ct.WaitHandle.WaitOne(150)) ct.ThrowIfCancellationRequested();
             }
-            throw new TimeoutException("Timeout avvio riproduzione DLNA sul TV (" + tvIp + ").");
+            throw new TimeoutException(string.Format(CultureInfo.InvariantCulture,
+                "Timeout avvio riproduzione DLNA sul TV ({0}) · state={1}, status={2}, clients={3}, uri={4}",
+                tvIp, lastState, lastStatus, server.ActiveStreamingClients, mediaUri));
         }
 
         public void WaitInitialSettle(CancellationToken ct) {
