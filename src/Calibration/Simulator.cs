@@ -32,6 +32,9 @@ namespace D65Cal {
         public double PanelBlack;
         // The simulated panel never follows a later change to the requested target.
         public double PanelGamma, DriftPerRead, DarkNoise, Coupling = 0.0004, LightTint;
+        public double HdrRollOffStart = 350.0;
+        public double HdrRollOffSpan = 550.0;
+        public double HlgPanelGammaOffset = 0.0;
         public int DeadControl = -1;
         public double ResponseLimit = 12;
         int reads;
@@ -44,8 +47,8 @@ namespace D65Cal {
             C = c;
             Context = c.Context;
             PanelGamma = 0;
-            PanelWhite = c.White;
-            PanelBlack = c.Black;
+            PanelWhite = c.IsHlg ? c.EffectiveHlgWhite : c.White;
+            PanelBlack = c.IsHlg ? c.EffectiveHlgBlack : c.Black;
             values = new int[c.Multipoint ? 86 : 26];
         }
 
@@ -124,9 +127,11 @@ namespace D65Cal {
             cancel.ThrowIfCancellationRequested();
             if (!Connected) throw new IOException("Sonda simulata scollegata");
             V sig = p.Codes.Map(C.Signal);
-            V physLinear = sig.Map(PanelDecode);
+            V physLinear = C.IsHlg
+                ? Science.HlgEotf(sig, PanelWhite, PanelBlack, Science.HlgSystemGamma(PanelWhite) + HlgPanelGammaOffset)
+                : sig.Map(PanelDecode);
             double s = Science.Clamp(sig.Max, 0.0, 1.0);
-            double level = C.Hdr ? Math.Min(1.0, s / 0.58) : s;
+            double level = C.IsHdr10 ? Math.Min(1.0, s / 0.58) : s;
             double[] rgb = { physLinear.X, physLinear.Y, physLinear.Z };
             double[] bias = { 0.05, -0.012, -0.041 };
             double[] low = { -0.02, 0.022, 0.04 };
@@ -148,7 +153,7 @@ namespace D65Cal {
                 weights[sectors[h]] = strength * (1-(hue-h));
                 weights[sectors[h+1]] = strength * (hue-h);
             }
-            double gamma = (C.Hdr ? 0.09 : 0.075) + 0.035 * v(6);
+            double gamma = (C.IsHdr10 ? 0.09 : 0.075) + 0.035 * v(6);
 
             for (int i = 0; i < 3; i++) {
                 double gain = bias[i] + 0.012 * v(i) + 0.001 * v((i + 1) % 3);
@@ -167,9 +172,9 @@ namespace D65Cal {
                     f += weights[axis] * (0.035 * Math.Cos(j) + 0.013 * v(j) + 0.002 * v(8 + ((j - 7) % 18)));
                 }
                 double a = rgb[i] * Math.Exp(f + gamma * Math.Log(Math.Max(0.02, level)) + 0.05 * (v(7) + 1.0) * Math.Exp(-level * 7.0));
-                if (C.Hdr && a > 350.0) {
-                    double k = p.Master == 4000 ? 550.0 : 400.0;
-                    a = 350.0 + 550.0 * (1.0 - Math.Exp(-(a - 350.0) / k));
+                if (C.IsHdr10 && a > HdrRollOffStart) {
+                    double k = p.Master == 4000 ? HdrRollOffSpan : (HdrRollOffSpan * 400.0 / 550.0);
+                    a = HdrRollOffStart + HdrRollOffSpan * (1.0 - Math.Exp(-(a - HdrRollOffStart) / k));
                 }
                 double zone = 1.0 - 0.001 * (p.Area - 10.0) * Math.Min(1.0, a / 400.0) + C.Signal(p.Back) * 0.012;
                 rgb[i] = Math.Max(0.0, Math.Min(a * zone, SensorLimit) * (1.0 + (Noise+DarkNoise*Math.Exp(-10*s)) * Normal()) + 0.00004 * Normal());

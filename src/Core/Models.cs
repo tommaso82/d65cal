@@ -835,6 +835,7 @@ namespace D65Cal {
 
     public sealed class PhotometricAnchor {
         public double White;
+        public double PeakNit = double.NaN;
         public double Black;
         public bool BlackMeasured;
         public bool BlackBelowFloor;
@@ -842,6 +843,26 @@ namespace D65Cal {
 
         public static PhotometricAnchor FromSetup(Setup s, bool blackMeasured) {
             if (s == null) return new PhotometricAnchor { White = double.NaN, Black = double.NaN };
+            if (s.IsHlg) {
+                return new PhotometricAnchor {
+                    White = s.EffectiveHlgWhite,
+                    PeakNit = s.EffectiveHlgWhite,
+                    Black = s.EffectiveHlgBlack,
+                    BlackMeasured = blackMeasured,
+                    BlackBelowFloor = s.HlgBlackBelowFloor,
+                    BlackFallback = s.HlgBlackFallback
+                };
+            }
+            if (s.IsHdr10) {
+                return new PhotometricAnchor {
+                    White = s.HdrDiffuseWhite,
+                    PeakNit = double.NaN,
+                    Black = 0.0,
+                    BlackMeasured = false,
+                    BlackBelowFloor = false,
+                    BlackFallback = false
+                };
+            }
             return new PhotometricAnchor {
                 White = s.EffectiveWhite,
                 Black = s.EffectiveBlack,
@@ -854,6 +875,7 @@ namespace D65Cal {
         public Dictionary<string, object> ToDto() {
             return new Dictionary<string, object> {
                 { "whiteNit", double.IsNaN(White) || double.IsInfinity(White) ? (object)null : Math.Round(White, 5) },
+                { "peakNit", double.IsNaN(PeakNit) || double.IsInfinity(PeakNit) ? (object)null : Math.Round(PeakNit, 5) },
                 { "blackNit", double.IsNaN(Black) || double.IsInfinity(Black) ? (object)null : Math.Round(Black, 6) },
                 { "blackMeasured", BlackMeasured },
                 { "blackBelowFloor", BlackBelowFloor },
@@ -1107,9 +1129,13 @@ namespace D65Cal {
 
         static double DecodeForAnchor(Setup baseSetup, PhotometricAnchor anchor, double signal) {
             double s = Science.Clamp(signal, 0.0, 1.0);
-            if (baseSetup.Hdr) return Science.Nits(s);
+            if (baseSetup.IsHdr10) return Science.Nits(s);
             double w = anchor != null && !double.IsNaN(anchor.White) && anchor.White > 0.0 ? anchor.White : baseSetup.EffectiveWhite;
             double b = anchor != null && !double.IsNaN(anchor.Black) && anchor.Black >= 0.0 ? anchor.Black : baseSetup.EffectiveBlack;
+            if (baseSetup.IsHlg) {
+                double gHlg = baseSetup.HlgAutoGamma ? Science.HlgSystemGamma(w) : Science.Clamp(baseSetup.HlgGammaOverride, 0.80, 2.00);
+                return Science.HlgEotf(s, w, b, gHlg);
+            }
             double g = baseSetup.EffectiveGamma;
             if (g == 0.0) return Science.BT1886(s, w, b);
             return w * Math.Pow(s, g);

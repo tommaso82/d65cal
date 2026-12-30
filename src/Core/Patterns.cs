@@ -18,7 +18,8 @@ namespace D65Cal {
             "Ripetibilità",
             "Precondizionamento",
             "Suite Completa (Pre/Post)",
-            "Saturazioni 75% stimolo (CMS)"
+            "Saturazioni 75% stimolo (CMS)",
+            "Discovery (picco e curva)"
         };
 
         public static readonly string[] Six = { "R", "G", "B", "C", "M", "Y" };
@@ -114,6 +115,7 @@ namespace D65Cal {
         }
 
         public static Patch Gray(Setup c, double v, int area = 0, int master = 0) {
+            if (c.IsHlg) return GrayHlg(c, v, area);
             double e = c.Hdr ? Science.PQ(v) : v / 100.0;
             string label = (c.Hdr ? v.ToString("0.##", CultureInfo.InvariantCulture) + " nit" : v.ToString("0.#", CultureInfo.InvariantCulture) + "%")
                 + (area == 0 ? "" : " · " + area + "%")
@@ -121,29 +123,128 @@ namespace D65Cal {
             return new Patch(c, label, V.Grey(c.Code(e)), true, -1, area, master, c.Hdr ? e * 100.0 : v);
         }
 
+        public static Patch GrayHlg(Setup c, double pct, int area = 0) {
+            double e = Science.Clamp(pct / 100.0, 0.0, 1.0);
+            string label = string.Format(CultureInfo.InvariantCulture, "HLG {0:0.#}%", pct)
+                + (area == 0 ? "" : " · " + area + "%");
+            return new Patch(c, label, V.Grey(c.Code(e)), true, -1, area, 0, pct);
+        }
+
         public static Patch GrayIre(Setup c, double irePercent, int area = 0) {
             double e = Science.Clamp(irePercent / 100.0, 0.0, 1.0);
-            string label = c.Hdr
-                ? string.Format(CultureInfo.InvariantCulture, "PQ {0:0}% ({1:0.#} nit)", irePercent, Science.Nits(e))
-                : string.Format(CultureInfo.InvariantCulture, "{0:0.#}% IRE", irePercent);
+            string label = c.IsHlg
+                ? string.Format(CultureInfo.InvariantCulture, "HLG {0:0.#}% ({1:0.#} nit)", irePercent, c.Decode(e))
+                : (c.Hdr
+                    ? string.Format(CultureInfo.InvariantCulture, "PQ {0:0}% ({1:0.#} nit)", irePercent, Science.Nits(e))
+                    : string.Format(CultureInfo.InvariantCulture, "{0:0.#}% IRE", irePercent));
             return new Patch(c, label, V.Grey(c.Code(e)), true, -1, area, 0, irePercent);
+        }
+
+        public static double Hdr10WorkingKnee(Setup c) {
+            double linearCap = Math.Max(150.0, c.HdrLinearPeak);
+            double ceilCap = c.Ceiling > 50.0 ? c.Ceiling * 0.85 : 450.0;
+            return Science.Clamp(Math.Min(linearCap, Math.Min(ceilCap, 450.0)), 140.0, 450.0);
+        }
+
+        public static int Hdr10HighLinearLevel(Setup c) {
+            double k = Hdr10WorkingKnee(c);
+            int hi = (int)(Math.Round(Math.Min(0.85 * k, 350.0) / 10.0) * 10.0);
+            if (hi < 130) hi = 130;
+            if (hi == 200 || hi == 203) hi = 210;
+            if (hi == 100) hi = 130;
+            return hi;
+        }
+
+        public static int[] Wb2FastLevels(Setup c) {
+            if (c.IsHlg) return new[] { 30, 75, 100 };
+            if (c.IsHdr10) return new[] { 10, 100, Hdr10HighLinearLevel(c) };
+            return new[] { 30, 80, 100 };
+        }
+
+        public static int[] Wb2CheckpointLevels(Setup c) {
+            if (c.IsHlg) return new[] { 20, 30, 50, 75, 90, 100 };
+            if (c.IsHdr10) {
+                int hi = Hdr10HighLinearLevel(c);
+                int mid5 = hi > 215 ? 203 : (hi > 150 ? 140 : 120);
+                if (mid5 == hi) mid5 = hi - 20;
+                return new[] { 5, 15, 50, 100, mid5, hi };
+            }
+            return new[] { 20, 30, 50, 80, 90, 100 };
+        }
+
+        public static double[] BlindGrayLevels(Setup c, bool interKnotWb20 = false) {
+            if (c.IsHlg) return new[] { 15.0, 27.0, 42.0, 60.0, 82.0, 96.0 };
+            if (c.IsHdr10) {
+                double k = Hdr10WorkingKnee(c);
+                int[] cp = Wb2CheckpointLevels(c);
+                double hiBlind = Math.Round(Math.Min(0.75 * k, 280.0));
+                while (hiBlind >= 140.0 && HasCloseLevel(cp, hiBlind, 4.0)) hiBlind -= 15.0;
+                if (hiBlind < 125.0) hiBlind = 125.0;
+                double p5 = hiBlind >= 170.0 ? 150.0 : Math.Round(hiBlind * 0.72);
+                while (p5 >= 82.0 && HasCloseLevel(cp, p5, 4.0)) p5 -= 12.0;
+                return new[] { 2.5, 8.0, 25.0, 70.0, p5, hiBlind };
+            }
+            return interKnotWb20
+                ? new[] { 12.5, 22.5, 37.5, 52.5, 67.5, 82.5, 97.0 }
+                : new[] { 15.0, 27.0, 42.0, 58.0, 74.0, 89.0, 97.0 };
+        }
+
+        static bool HasCloseLevel(int[] arr, double value, double tol) {
+            for (int i = 0; i < arr.Length; i++) {
+                if (Math.Abs(arr[i] - value) <= tol) return true;
+            }
+            return false;
+        }
+
+        public static List<Patch> Wb2BlindSeries(Setup c, bool interKnotWb20 = false) {
+            c.ValidateSdrReference();
+            var list = new List<Patch>();
+            foreach (double v in BlindGrayLevels(c, interKnotWb20)) list.Add(Gray(c, v));
+            double colLevel = c.IsHdr10
+                ? Math.Min(c.HdrDiffuseWhite * 0.60, 120.0)
+                : (c.IsHlg ? c.ColorReferenceLevel : c.EffectiveWhite * 0.45);
+            for (int i = 0; i < 6; i++) list.Add(Colour(c, i, 0.56, colLevel));
+            return list;
+        }
+
+        public static List<Patch> Discovery(Setup c) {
+            c.ValidateSdrReference();
+            var list = new List<Patch>();
+            if (c.IsHdr10) {
+                foreach (double n in new double[] { 0, 0.5, 5, 20, 50, 100, 203, 300, 400, 500, 600, 800, 1000, 1500, 2000, 4000 }) {
+                    list.Add(Gray(c, n));
+                }
+            } else if (c.IsHlg) {
+                foreach (double p in new double[] { 0, 10, 20, 30, 40, 50, 60, 75, 85, 95, 100 }) {
+                    list.Add(GrayHlg(c, p));
+                }
+            } else {
+                foreach (double p in new double[] { 0, 10, 20, 30, 50, 75, 90, 100 }) {
+                    list.Add(Gray(c, p));
+                }
+            }
+            return list;
         }
 
         public static List<Patch> Fit(Setup c, bool verify, bool interKnotWb20 = false) {
             c.ValidateSdrReference();
             var list = new List<Patch>();
-            double[] levels = c.Hdr
-                ? (verify ? new double[] { 1.5, 6, 16, 40, 85, 155 } : new double[] { 1, 3, 10, 25, 50, 100, 180 })
-                : (verify
-                    ? (interKnotWb20
-                        ? new double[] { 12.5, 22.5, 37.5, 52.5, 67.5, 82.5, 97 }
-                        : new double[] { 15, 27, 42, 58, 74, 89, 97 })
-                    : new double[] { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 });
+            double[] levels = c.IsHlg
+                ? (verify ? new double[] { 15, 27, 42, 60, 82, 96 } : new double[] { 10, 20, 30, 50, 75, 90, 100 })
+                : (c.Hdr
+                    ? (verify ? new double[] { 1.5, 6, 16, 40, 85, 155 } : new double[] { 1, 3, 10, 25, 50, 100, 180 })
+                    : (verify
+                        ? (interKnotWb20
+                            ? new double[] { 12.5, 22.5, 37.5, 52.5, 67.5, 82.5, 97 }
+                            : new double[] { 15, 27, 42, 58, 74, 89, 97 })
+                        : new double[] { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 }));
             foreach (double v in levels) list.Add(Gray(c, v));
             double sat = verify ? 0.56 : 0.75;
-            double colLevel = c.Hdr
-                ? (verify ? Math.Min(c.HdrDiffuseWhite * 0.60, 120.0) : Math.Min(c.HdrDiffuseWhite * 0.75, 160.0))
-                : (verify ? c.EffectiveWhite * 0.45 : c.Decode(0.75));
+            double colLevel = c.IsHlg
+                ? (verify ? c.ColorReferenceLevel : c.ColorReferenceLevel * 0.75)
+                : (c.Hdr
+                    ? (verify ? Math.Min(c.HdrDiffuseWhite * 0.60, 120.0) : Math.Min(c.HdrDiffuseWhite * 0.75, 160.0))
+                    : (verify ? c.EffectiveWhite * 0.45 : c.Decode(0.75)));
             for (int i = 0; i < 6; i++) list.Add(Colour(c, i, sat, colLevel));
             return list;
         }
@@ -160,7 +261,10 @@ namespace D65Cal {
                     list.Add(new Patch(c, "RGB", c.Manual, c.Manual.Min == c.Manual.Max));
                     break;
                 case 1:
-                    if (c.Hdr) {
+                    if (c.IsHlg) {
+                        bool skipHlgBlack = !c.PatternOnly && (c.OverrideHlgBlack || c.HlgBlackFallback);
+                        for (int i = skipHlgBlack ? 5 : 0; i <= 100; i += 5) list.Add(GrayHlg(c, i));
+                    } else if (c.Hdr) {
                         foreach (double n in new double[] { 0, 0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 150, 203, 300, 400, 600, 800, 1000, 1500, 2000, 4000, 10000 }) {
                             list.Add(Gray(c, n));
                         }
@@ -200,10 +304,12 @@ namespace D65Cal {
                     break;
                 }
                 case 6:
-                    foreach (int a in new[] { 1, 2, 5, 10, 18, 25, 50, 100 }) list.Add(Gray(c, c.Hdr ? 600 : 100, a));
+                    foreach (int a in new[] { 1, 2, 5, 10, 18, 25, 50, 100 }) {
+                        list.Add(c.IsHlg ? GrayHlg(c, 90, a) : Gray(c, c.Hdr ? 600 : 100, a));
+                    }
                     break;
                 case 7:
-                    if (!c.Hdr) throw new ArgumentException("Selezionare HDR10 per la serie Mastering.");
+                    if (!c.IsHdr10) throw new ArgumentException("Selezionare HDR10 per la serie Mastering.");
                     foreach (int m in new[] { 1000, 4000 }) {
                         foreach (int n in new[] { 10, 100, 203, 400, 600, 800, 1000, 1500, 2000, 4000 }) {
                             if (n <= m) list.Add(Gray(c, n, 0, m));
@@ -211,14 +317,22 @@ namespace D65Cal {
                     }
                     break;
                 case 9:
-                    for (int i = 0; i < 6; i++) list.Add(Gray(c, c.Hdr ? 100 : 75));
+                    for (int i = 0; i < 6; i++) list.Add(c.IsHlg ? GrayHlg(c, 75) : Gray(c, c.Hdr ? 100 : 75));
                     break;
                 case 10:
                     for (int i = 0; i < 6; i++) list.Add(Gray(c, i % 2 == 0 ? 20 : 70));
                     break;
                 case 11: {
                     // Comprehensive Pre/Post verification suite (Grayscale + 75%/75% CMS + 100% Primaries + Skin/CC)
-                    if (c.Hdr) {
+                    if (c.IsHlg) {
+                        bool skipHlgBlack = !c.PatternOnly && (c.OverrideHlgBlack || c.HlgBlackFallback);
+                        foreach (double p in new double[] { 0, 10, 20, 30, 40, 50, 60, 75, 85, 95, 100 }) {
+                            if (p == 0 && skipHlgBlack) continue;
+                            list.Add(GrayHlg(c, p));
+                        }
+                        for (int i = 0; i < 6; i++) list.Add(Colour75(c, i, 0.75, false));
+                        for (int i = 0; i < 3; i++) list.Add(Colour(c, i, 1.0, lev, true));
+                    } else if (c.Hdr) {
                         foreach (double n in new double[] { 0.5, 1, 3, 10, 25, 50, 100, 180, 300, 600, 1000 }) {
                             list.Add(Gray(c, n));
                         }
@@ -245,6 +359,8 @@ namespace D65Cal {
                     }
                     break;
                 }
+                case 13:
+                    return Discovery(c);
                 default:
                     throw new ArgumentOutOfRangeException("kind");
             }

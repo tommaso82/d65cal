@@ -843,7 +843,151 @@ namespace D65Cal {
             return Math.Sqrt(sqErr / n);
         }
 
-        PhotometricAnchor MeasurePostAnchor(PhotometricAnchor preAnchor, bool measurePostBlack) {
+        public void AnchorHlg(bool includeBlack = true, bool forceStrict = false) {
+            if (!C.IsHlg || Meter == null) return;
+            EnsureAnchorCacheGammaValid();
+            int prevIdx = CurrentPatchIndex, prevTot = TotalPatchCount;
+            TotalPatchCount = includeBlack && !C.OverrideHlgBlack ? 2 : 1;
+            try {
+                Stop.ThrowIfCancellationRequested();
+                CurrentPatchIndex = 1;
+                var whitePatch = Patterns.GrayHlg(C, 100);
+                var wRead = SampleCore(whitePatch, "Ancoraggio HLG", forceStrict, false, true, false);
+                if (whitePatch.Hot(C) && CoolDown != null) CoolDown();
+                if (!wRead.IsPhotometricValid || wRead.XYZ.Y <= 5.0 || double.IsNaN(wRead.XYZ.Y) || double.IsInfinity(wRead.XYZ.Y)) {
+                    throw new InvalidDataException("Ancoraggio HLG fallito: picco 100% non valido (" + wRead.Flag + ").");
+                }
+                C.HlgMeasuredWhite = wRead.XYZ.Y;
+                C.HlgBlackFallback = false;
+                C.HlgBlackBelowFloor = false;
+
+                if (includeBlack && !C.OverrideHlgBlack) {
+                    CurrentPatchIndex = 2;
+                    var blackPatch = Patterns.GrayHlg(C, 0);
+                    int targetNB = C.Strategy == AcquisitionStrategy.Fast1x ? 1 : C.RepeatsFor(0.0);
+                    int patchLimitMs = Math.Max(30, C.PatchTimeoutSec) * 1000;
+                    while (true) {
+                        string failure = "XYZ non validi o luminanza del nero HLG fuori intervallo.";
+                        if (Display != null) Display(blackPatch);
+                        var bWatch = Stopwatch.StartNew();
+                        var bSamples = new List<V>();
+                        for (int i = 0; i < targetNB; i++) {
+                            Stop.ThrowIfCancellationRequested();
+                            try {
+                                V bx = ReadWithPatchBudget(blackPatch, bWatch, patchLimitMs, "nero HLG");
+                                if (Reading.ValidXYZ(bx) && bx.Y < C.Ceiling && bx.Y < C.EffectiveHlgWhite * 0.15) {
+                                    bSamples.Add(bx);
+                                }
+                            } catch (OperationCanceledException) { throw; }
+                            catch (InvalidOperationException) { throw; }
+                            catch (Exception ex) { failure = ex.Message; break; }
+                        }
+                        if (bSamples.Count == targetNB) {
+                            var check = new Reading(C, blackPatch, bSamples.ToArray(), "Ancoraggio HLG");
+                            if (check.IsPhotometricValid || check.Quality == ReadingQuality.BelowMeterFloor) {
+                                C.HlgMeasuredBlack = bSamples.Average(v => v.Y);
+                                C.HlgBlackBelowFloor = check.Quality == ReadingQuality.BelowMeterFloor;
+                                break;
+                            }
+                            failure = check.Flag;
+                        }
+                        var choice = OnMissingBlack == null ? BlackFailureAction.Abort : OnMissingBlack(failure);
+                        Stop.ThrowIfCancellationRequested();
+                        if (choice == BlackFailureAction.Retry) continue;
+                        if (choice == BlackFailureAction.UseReference) {
+                            C.HlgBlackFallback = true;
+                            C.HlgMeasuredBlack = double.NaN;
+                            break;
+                        }
+                        C.ClearHlgAnchor();
+                        throw new InvalidDataException("Nessuna lettura valida del nero HLG. " + failure);
+                    }
+                }
+                if (Log != null) {
+                    Log(string.Format(CultureInfo.InvariantCulture,
+                        "Ancoraggio HLG · Lw = {0:F2} nit · Lb = {1:F4} nit · γ = {2:F3}",
+                        C.EffectiveHlgWhite, C.EffectiveHlgBlack, C.EffectiveHlgGamma));
+                }
+            } catch {
+                C.ClearHlgAnchor();
+                throw;
+            } finally {
+                CurrentPatchIndex = prevIdx;
+                TotalPatchCount = prevTot;
+            }
+        }
+
+        public PhotometricAnchor MeasureHdr10Anchor(bool includePeak = true, bool includeBlack = false) {
+            if (!C.IsHdr10 || Meter == null) return PhotometricAnchor.FromSetup(C, false);
+            var refPatch = Patterns.Gray(C, C.HdrDiffuseWhite);
+            var refRead = SampleCore(refPatch, "Ancoraggio HDR10", true, false, true, false);
+            if (!refRead.IsPhotometricValid || refRead.XYZ.Y <= 5.0 || double.IsNaN(refRead.XYZ.Y)) {
+                throw new InvalidDataException("Ancoraggio HDR10 non valido su diffuso " + C.HdrDiffuseWhite + " nit (" + refRead.Flag + ").");
+            }
+            double peakY = double.NaN;
+            if (includePeak) {
+                double peakTarget = Math.Min(1000.0, Math.Max(C.HdrDiffuseWhite, C.Ceiling * 0.85));
+                var peakPatch = Patterns.Gray(C, peakTarget);
+                var peakRead = SampleCore(peakPatch, "Ancoraggio HDR10 Picco", true, false, true, false);
+                if (peakPatch.Hot(C) && CoolDown != null) CoolDown();
+                if (peakRead.IsPhotometricValid && peakRead.XYZ.Y > 5.0) peakY = peakRead.XYZ.Y;
+            }
+            double blackY = 0.0;
+            bool blackMeasured = false;
+            bool blackBelow = false;
+            if (includeBlack) {
+                var bRead = SampleCore(Patterns.Gray(C, 0), "Ancoraggio HDR10 Nero", true, false, true, false);
+                if ((bRead.IsPhotometricValid || bRead.Quality == ReadingQuality.BelowMeterFloor) && bRead.XYZ.Y >= 0.0 && bRead.XYZ.Y < refRead.XYZ.Y * 0.15) {
+                    blackY = bRead.XYZ.Y;
+                    blackMeasured = true;
+                    blackBelow = bRead.Quality == ReadingQuality.BelowMeterFloor;
+                }
+            }
+            return new PhotometricAnchor {
+                White = refRead.XYZ.Y,
+                PeakNit = peakY,
+                Black = blackY,
+                BlackMeasured = blackMeasured,
+                BlackBelowFloor = blackBelow,
+                BlackFallback = false
+            };
+        }
+
+        internal PhotometricAnchor MeasurePostAnchor(PhotometricAnchor preAnchor, bool measurePostBlack) {
+            if (C.IsHlg && Meter != null) {
+                var wPatch = Patterns.GrayHlg(C, 100);
+                var hRead = SampleCore(wPatch, "Ancoraggio Post HLG", true, false, true, false);
+                if (wPatch.Hot(C) && CoolDown != null) CoolDown();
+                if (!hRead.IsPhotometricValid || hRead.XYZ.Y <= 5.0 || double.IsNaN(hRead.XYZ.Y)) {
+                    throw new InvalidDataException("Ri-ancoraggio HLG Lw post-calibrazione non valido (" + hRead.Flag + ").");
+                }
+                double hPostWhite = hRead.XYZ.Y;
+                double hPostBlack = preAnchor != null ? preAnchor.Black : C.EffectiveHlgBlack;
+                bool hBlackMeasured = false;
+                bool hBlackBelow = preAnchor != null && preAnchor.BlackBelowFloor;
+                bool hBlackFallback = preAnchor != null && preAnchor.BlackFallback;
+                if (measurePostBlack && !C.OverrideHlgBlack && !C.HlgBlackFallback) {
+                    var bRead = SampleCore(Patterns.GrayHlg(C, 0), "Ancoraggio Post HLG", true, false, true, false);
+                    if ((bRead.IsPhotometricValid || bRead.Quality == ReadingQuality.BelowMeterFloor)
+                        && bRead.XYZ.Y >= 0.0 && bRead.XYZ.Y < hPostWhite * 0.15) {
+                        hPostBlack = bRead.XYZ.Y;
+                        hBlackMeasured = true;
+                        hBlackBelow = bRead.Quality == ReadingQuality.BelowMeterFloor;
+                        hBlackFallback = false;
+                    }
+                }
+                return new PhotometricAnchor {
+                    White = hPostWhite,
+                    PeakNit = hPostWhite,
+                    Black = hPostBlack,
+                    BlackMeasured = hBlackMeasured,
+                    BlackBelowFloor = hBlackBelow,
+                    BlackFallback = hBlackFallback
+                };
+            }
+            if (C.IsHdr10 && Meter != null) {
+                return MeasureHdr10Anchor(preAnchor != null && !double.IsNaN(preAnchor.PeakNit), measurePostBlack);
+            }
             if (C.Hdr || !C.RelativeSdr || Meter == null) {
                 return PhotometricAnchor.FromSetup(C, false);
             }
