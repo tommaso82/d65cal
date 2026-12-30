@@ -2375,7 +2375,7 @@ namespace D65Cal {
             List<Patch> preSeq;
             try {
                 preSeq = Patterns.Series(cfg, kind);
-                if (cfg.Hdr) foreach (var p in preSeq) Metadata.Make(p.Master, p.CLL, p.Fall);
+                if (cfg.IsHdr10) foreach (var p in preSeq) Metadata.Make(p.Master, p.CLL, p.Fall);
             } catch (ArgumentException ex) { MessageBox.Show(this, ex.Message, "Serie"); return; }
 
             running = new CancellationTokenSource();

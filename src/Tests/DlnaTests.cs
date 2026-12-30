@@ -146,8 +146,10 @@ namespace D65Cal {
 
         public static void Run(Action<bool, string> assert) {
             TestBt2020Ycbcr(assert);
+            TestRec709SdrYcbcr(assert);
             TestMpegTsSplicer(assert);
             TestMpegTsSplicerAdaptationOnlyAndRealFfmpeg(assert);
+            TestDlnaEndToEndFfmpegMetrology(assert);
             TestDlnaHttpServer(assert);
             TestDlnaPatternSourceEndToEnd(assert);
             TestConstantAplSignal(assert);
@@ -185,6 +187,182 @@ namespace D65Cal {
             int x0 = ((1920 - ww) / 2) & ~1;
             ushort guardY = BitConverter.ToUInt16(frame, (540 * 1920 + (x0 - 4)) * 2);
             assert(centerY == 573 && cornerY == 120 && guardY == 64, "DLNA frame center/corner/borderGuard esatti");
+        }
+
+        static void TestRec709SdrYcbcr(Action<bool, string> assert) {
+            // Grays must be identical between Rec.709 and BT.2020 (Cb=Cr=512)
+            bool graySame = true;
+            for (int k = 64; k <= 940; k += 17) {
+                double s = (k - 64.0) / 876.0;
+                ushort y7, cb7, cr7, y2, cb2, cr2;
+                Bt2020Ycbcr.SignalToYcbcr10(V.Grey(s), false, out y7, out cb7, out cr7);
+                Bt2020Ycbcr.SignalToYcbcr10(V.Grey(s), true, out y2, out cb2, out cr2);
+                if (y7 != y2 || cb7 != 512 || cr7 != 512 || cb2 != 512 || cr2 != 512) { graySame = false; break; }
+            }
+            assert(graySame, "DLNA Rec.709 vs BT.2020 identici sui grigi (Cb=Cr=512)");
+
+            // Exact Rec.709 10-bit limited values on 100% and 75% primaries/secondaries
+            double maxRt = 0.0;
+            bool differsFrom2020 = true;
+            bool rangeOk = true;
+            foreach (double amp in new[] { 1.0, 0.75 }) {
+                for (int i = 0; i < Patterns.Axes.Length; i++) {
+                    V ax = Patterns.Axes[i] * amp;
+                    ushort y7, cb7, cr7, y2, cb2, cr2;
+                    Bt2020Ycbcr.SignalToYcbcr10(ax, false, out y7, out cb7, out cr7);
+                    Bt2020Ycbcr.SignalToYcbcr10(ax, true, out y2, out cb2, out cr2);
+                    if (y7 < 64 || y7 > 940 || cb7 < 64 || cb7 > 960 || cr7 < 64 || cr7 > 960) rangeOk = false;
+                    if (y7 == y2 && cb7 == cb2 && cr7 == cr2) differsFrom2020 = false;
+                    V back = Bt2020Ycbcr.Ycbcr10ToSignal(y7, cb7, cr7, false);
+                    double err = Math.Max(Math.Abs(back.X - ax.X), Math.Max(Math.Abs(back.Y - ax.Y), Math.Abs(back.Z - ax.Z)));
+                    if (err > maxRt) maxRt = err;
+                }
+            }
+            // Rec.709 pure Red (1,0,0): Y'=64+876*0.2126=250, Cb=512+896*(-0.2126/1.8556)=409, Cr=512+896*(0.7874/1.5748)=960
+            ushort ry, rcb, rcr;
+            Bt2020Ycbcr.SignalToYcbcr10(new V(1, 0, 0), false, out ry, out rcb, out rcr);
+            assert(ry == 250 && rcb == 409 && rcr == 960,
+                "DLNA Rec.709 Rosso 100% esatto (250,409,960), ottenuto (" + ry + "," + rcb + "," + rcr + ")");
+            assert(rangeOk && differsFrom2020 && maxRt <= 0.002,
+                "DLNA Rec.709 primari/secondari 75%/100% distinti da BT.2020 e round-trip (" + maxRt.ToString("F5") + ")");
+        }
+
+        static byte[] DecodeFirstFrameYuv420p10(string ffmpegPath, string tsPath) {
+            int expectedBytes = 1920 * 1080 * 3;
+            var psi = new System.Diagnostics.ProcessStartInfo {
+                FileName = ffmpegPath,
+                Arguments = "-hide_banner -loglevel error -i \"" + tsPath + "\" -frames:v 1 -f rawvideo -pix_fmt yuv420p10le pipe:1",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using (var proc = System.Diagnostics.Process.Start(psi)) {
+                var ms = new MemoryStream();
+                byte[] buf = new byte[65536];
+                while (true) {
+                    int n = proc.StandardOutput.BaseStream.Read(buf, 0, buf.Length);
+                    if (n <= 0) break;
+                    ms.Write(buf, 0, n);
+                }
+                string err = proc.StandardError.ReadToEnd();
+                proc.WaitForExit();
+                if (proc.ExitCode != 0 || ms.Length != expectedBytes)
+                    throw new InvalidOperationException("Decode FFmpeg fallita rc=" + proc.ExitCode + " len=" + ms.Length + " err=" + err);
+                return ms.ToArray();
+            }
+        }
+
+        static void TestDlnaEndToEndFfmpegMetrology(Action<bool, string> assert) {
+            string ff = FfmpegHevcChunkProvider.ResolveFfmpegPath(null);
+            if (string.IsNullOrEmpty(ff)) return;
+
+            string tmpDir = Path.Combine(Path.GetTempPath(), "d65cal-dlna-e2e-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try {
+                var prov = new FfmpegHevcChunkProvider(tmpDir);
+                int w = 1920;
+                int h = 1080;
+                int yOff = ((h / 2) * w + (w / 2)) * 2;
+                int cw = w / 2, ch = h / 2;
+                int cbOff = w * h * 2 + ((ch / 2) * cw + (cw / 2)) * 2;
+                int crOff = cbOff + cw * ch * 2;
+
+                var cases = new List<Tuple<string, Setup, List<Patch>>>();
+
+                foreach (bool lim in new[] { false, true }) {
+                    string rl = lim ? "Lim" : "Full";
+                    var sdr = new Setup { Standard = SignalStandard.Sdr, PatternSource = PatternSourceKind.Dlna, Limited = lim, Area = 10, White = 100.0, Black = 0.01, RelativeSdr = false };
+                    var sdrPatches = new List<Patch> {
+                        Patterns.Gray(sdr, 0.0), Patterns.Gray(sdr, 50.0), Patterns.Gray(sdr, 100.0),
+                        Patterns.Colour75(sdr, 0, 1.0)
+                    };
+                    for (int ax = 0; ax < 6; ax++) sdrPatches.Add(Patterns.Colour(sdr, ax, 1.0, sdr.ColorReferenceLevel));
+                    foreach (var bp in Patterns.Wb2BlindSeries(sdr)) if (!bp.Grey) sdrPatches.Add(bp);
+                    cases.Add(Tuple.Create("SDR-" + rl, sdr, sdrPatches));
+
+                    var hdr = new Setup { Standard = SignalStandard.Hdr10, PatternSource = PatternSourceKind.Dlna, Limited = lim, Area = 10, HdrDiffuseWhite = 203.0, Master = 1000, CLL = 1000, Fall = 400 };
+                    var hdrPatches = new List<Patch> {
+                        Patterns.Gray(hdr, 0.0), Patterns.Gray(hdr, 5.0), Patterns.Gray(hdr, 203.0), Patterns.Gray(hdr, 1000.0),
+                        Patterns.Colour(hdr, 0, 0.56, 203.0, false) // explicit Red P3 56%
+                    };
+                    for (int ax = 0; ax < 6; ax++) hdrPatches.Add(Patterns.Colour(hdr, ax, 1.0, 203.0, true));
+                    foreach (var bp in Patterns.Wb2BlindSeries(hdr)) if (!bp.Grey) hdrPatches.Add(bp);
+                    cases.Add(Tuple.Create("HDR10-" + rl, hdr, hdrPatches));
+
+                    var hlg = new Setup { Standard = SignalStandard.Hlg, PatternSource = PatternSourceKind.Dlna, Limited = lim, Area = 10, HlgNominalPeak = 1000.0, HlgMeasuredWhite = 1000.0, HlgMeasuredBlack = 0.044, DlnaHlgSignaling = HlgSignalingMode.VuiAribStdB67 };
+                    var hlgPatches = new List<Patch> {
+                        Patterns.GrayHlg(hlg, 5.0), Patterns.GrayHlg(hlg, 50.0), Patterns.GrayHlg(hlg, 75.0), Patterns.GrayHlg(hlg, 100.0)
+                    };
+                    for (int ax = 0; ax < 6; ax++) hlgPatches.Add(Patterns.Colour(hlg, ax, 1.0, 203.15, true));
+                    foreach (var bp in Patterns.Wb2BlindSeries(hlg)) if (!bp.Grey) hlgPatches.Add(bp);
+                    cases.Add(Tuple.Create("HLG-VUI-" + rl, hlg, hlgPatches));
+                }
+
+                var hlgDvb = new Setup { Standard = SignalStandard.Hlg, PatternSource = PatternSourceKind.Dlna, Limited = true, Area = 10, HlgNominalPeak = 1000.0, HlgMeasuredWhite = 1000.0, HlgMeasuredBlack = 0.044, DlnaHlgSignaling = HlgSignalingMode.DvbCompatAtcSei };
+                var dvbPatches = new List<Patch> {
+                    Patterns.GrayHlg(hlgDvb, 75.0),
+                    Patterns.Colour(hlgDvb, 0, 1.0, 203.15, true)
+                };
+                foreach (var bp in Patterns.Wb2BlindSeries(hlgDvb)) if (!bp.Grey) { dvbPatches.Add(bp); break; }
+                cases.Add(Tuple.Create("HLG-DVB-Lim", hlgDvb, dvbPatches));
+
+                int maxLsb = 0;
+                double maxDeSdr = 0.0, maxDeHdr = 0.0;
+                int totalPatches = 0;
+                string tsPath = Path.Combine(tmpDir, "e2e-splice.ts");
+                foreach (var entry in cases) {
+                    string label = entry.Item1;
+                    Setup cfg = entry.Item2;
+                    foreach (var patch in entry.Item3) {
+                        totalPatches++;
+                        ushort yExp, cbExp, crExp;
+                        Bt2020Ycbcr.SignalToYcbcr10(patch.Codes.Map(cfg.Signal), cfg.IsHdr, out yExp, out cbExp, out crExp);
+                        byte[] raw = prov.GetOrEncodeChunk(cfg, patch, CancellationToken.None);
+
+                        var sp = new MpegTsSplicer();
+                        sp.SetActiveChunk(raw);
+                        var spliced = new MemoryStream();
+                        for (int ci = 0; ci < 2; ci++) {
+                            long seq;
+                            byte[] part = sp.NextSplicedChunk(out seq);
+                            spliced.Write(part, 0, part.Length);
+                        }
+                        byte[] spBytes = spliced.ToArray();
+                        int syncErr, ccErr, ptsCnt;
+                        VerifySplicedStream(spBytes, out syncErr, out ccErr, out ptsCnt);
+                        if (syncErr != 0 || ccErr != 0)
+                            throw new Exception("DLNA E2E splice err on " + label + " / " + patch.Name + ": sync=" + syncErr + " cc=" + ccErr);
+
+                        File.WriteAllBytes(tsPath, spBytes);
+                        byte[] frame = DecodeFirstFrameYuv420p10(ff, tsPath);
+                        ushort yDec = BitConverter.ToUInt16(frame, yOff);
+                        ushort cbDec = BitConverter.ToUInt16(frame, cbOff);
+                        ushort crDec = BitConverter.ToUInt16(frame, crOff);
+
+                        int lsb = Math.Max(Math.Abs(yDec - yExp), Math.Max(Math.Abs(cbDec - cbExp), Math.Abs(crDec - crExp)));
+                        if (lsb > maxLsb) maxLsb = lsb;
+                        if (lsb != 0) {
+                            throw new Exception("DLNA E2E pixel mismatch on " + label + " / " + patch.Name +
+                                ": exp=(" + yExp + "," + cbExp + "," + crExp + ") dec=(" + yDec + "," + cbDec + "," + crDec + ")");
+                        }
+
+                        V decXyz = cfg.RGB.Apply(cfg.DecodeRgb(Bt2020Ycbcr.Ycbcr10ToSignal(yDec, cbDec, crDec, cfg.IsHdr)));
+                        if (cfg.IsHdr) {
+                            double de = Science.ITP(decXyz, patch.Target);
+                            if (de > maxDeHdr) maxDeHdr = de;
+                        } else {
+                            double de = cfg.Delta(decXyz, patch.Target);
+                            if (de > maxDeSdr) maxDeSdr = de;
+                        }
+                    }
+                }
+                assert(maxLsb == 0 && maxDeSdr < 1e-4 && maxDeHdr < 1e-4,
+                    "DLNA E2E FFmpeg encode→splice→decode→XYZ su " + totalPatches + " patch (0-LSB, ΔE00 max=" +
+                    maxDeSdr.ToString("E2") + ", ΔE_ITP max=" + maxDeHdr.ToString("E2") + ")");
+            } finally {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
         }
 
         static void TestMpegTsSplicer(Action<bool, string> assert) {

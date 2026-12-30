@@ -1,5 +1,6 @@
 // D65Cal - Copyright (C) 2026 tommaso82 - SPDX-License-Identifier: PolyForm-Strict-1.0.0
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -432,9 +433,61 @@ namespace D65Cal {
             }
         }
 
+        static void CheckBestProbeRespectsClippingBounds() {
+            var cfg = new Setup { Delay = 0, Hardware = true, White = 120, OverrideSdrBlack = true };
+            int[] levels = { 20, 30, 50, 80, 90, 100 };
+            var axes = new[] {
+                new ResponseAxis("Gain R", 0, -25, 25, 2, v => { }),
+                new ResponseAxis("Gain G", 0, -25, 25, 2, v => { }),
+                new ResponseAxis("Gain B", 0, -25, 25, 2, v => { }),
+                new ResponseAxis("Offset R", 0, -25, 25, 2, v => { }),
+                new ResponseAxis("Offset G", 0, -25, 25, 2, v => { }),
+                new ResponseAxis("Offset B", 0, -25, 25, 2, v => { })
+            };
+            var baseScan = new ResponseScan { Name = "Base", State = new Dictionary<string, int>() };
+            var clipProbe = new ResponseScan { Name = "Gain R +2", State = new Dictionary<string, int>() };
+            foreach (var a in axes) {
+                baseScan.State[a.Id] = 0;
+                clipProbe.State[a.Id] = a.Id == "Gain R" ? 2 : 0;
+            }
+            foreach (int l in levels) {
+                V t = Patterns.Gray(cfg, l).Target;
+                V b = t + new V(-0.025 * t.Y, 0, 0);
+                V c = l == 100 ? t + new V(-0.020 * t.Y, 0, 0) : t + new V(-0.002 * t.Y, 0, 0);
+                baseScan.Points.Add(new ResponsePoint { Level = l, X = b.X, Y = b.Y, Z = b.Z, Replicas = 3 });
+                clipProbe.Points.Add(new ResponsePoint { Level = l, X = c.X, Y = c.Y, Z = c.Z, Replicas = 3 });
+            }
+            var run = new JointRun {
+                Profile = new DisplayResponse(),
+                Baseline = baseScan,
+                Reused = false,
+                Experimental = new Wb22Step { TrustRadius = 4 },
+                Limits = new AdioIterations()
+            };
+            run.Profile.Scans.Add(baseScan);
+            run.Profile.Scans.Add(clipProbe);
+            for (int j = 0; j < axes.Length; j++) {
+                foreach (int l in levels) {
+                    run.Profile.Jacobian.Add(new ResponseSlope {
+                        Control = axes[j].Id, Level = l, Step = 2, DX = 0.01,
+                        PositiveClipped = j == 0, PositiveVerified = false
+                    });
+                }
+            }
+            var search = new JointWb2(cfg, new AdioGuards(), axes, levels, run, CancellationToken.None,
+                null, null, null, null, new[] { 0, 0, 0, 0, 0, 0 }, true,
+                new[] { false, false, false }, new[] { 0, int.MaxValue, int.MaxValue });
+            search.Search(1, name => baseScan);
+            Assert(!run.Probes.Any(p => p.Source == "Gain R +2" && p.Outcome == "Miglioramento misurato"),
+                "BestProbe · probe empirico Gain R +2 clippato escluso");
+            Assert(!run.Selected || run.Baseline.State["Gain R"] <= 0,
+                "BestProbe · selezione finale non supera limite anti-clipping Gain R <= 0");
+        }
+
         static void JointWb2Tests() {
             FixedLightTests();
             CheckReusedSlopeBounds();
+            CheckBestProbeRespectsClippingBounds();
             CheckFixedWbPolicy();
             CheckMultiScaleQ90tLongHorizon();
             CheckQ90tInternalNormalizedPositiveRedGain();

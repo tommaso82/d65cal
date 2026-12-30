@@ -57,6 +57,18 @@ namespace D65Cal {
             assert(Math.Abs(y0 - 0.044) < 1e-10 && Math.Abs(y1 - 1000.0) < 1e-4 && Math.Abs(y75Clean - 203.1521) < 0.01,
                 "HLG BT.2100-2 bordi esatti (0→Lb, 1→Lw, 75%@Lb=0→203.15 nit)");
 
+            // ITU-R BT.2100-2 / BT.2100-3 Table 5 Note 5f piecewise system gamma
+            foreach (double lw in new[] { 400.0, 1000.0, 2000.0 }) {
+                double expStd = 1.2 + 0.42 * Math.Log10(lw / 1000.0);
+                assert(Math.Abs(Science.HlgSystemGamma(lw) - expStd) < 1e-12,
+                    "HLG Note 5f gamma standard @ " + lw + " nit");
+            }
+            foreach (double lw in new[] { 200.0, 300.0, 3000.0, 4000.0, 10000.0 }) {
+                double expExt = 1.2 * Math.Pow(1.111, Math.Log(lw / 1000.0) / Math.Log(2.0));
+                assert(Math.Abs(Science.HlgSystemGamma(lw) - expExt) < 1e-12,
+                    "HLG Note 5f gamma esteso @ " + lw + " nit");
+            }
+
             double maxRt = 0.0;
             V[] samples = {
                 new V(0.75, 0.20, 0.20),
@@ -115,8 +127,53 @@ namespace D65Cal {
 
             var gDx = Patterns.Gray(hdrDx, 203.0);
             var gDlna = Patterns.Gray(hdrDlna, 203.0);
-            assert((gDx.Target - gDlna.Target).Norm < 1e-12,
-                "Patch DLNA grigio HDR10 identico a DX11");
+            ushort gy10, gcb10, gcr10;
+            Bt2020Ycbcr.SignalToYcbcr10(gDlna.Codes.Map(hdrDlna.Signal), true, out gy10, out gcb10, out gcr10);
+            V gDlnaExpTarget = hdrDlna.RGB.Apply(hdrDlna.DecodeRgb(Bt2020Ycbcr.Ycbcr10ToSignal(gy10, gcb10, gcr10, true)));
+            assert((gDlna.Target - gDlnaExpTarget).Norm < 1e-12 && (gDx.Target - gDlna.Target).Norm > 0.1,
+                "Patch DLNA grigio HDR10 Full allineato a YCbCr10 Limited");
+
+            var hdrDxLim = hdrDx.Clone();
+            hdrDxLim.Limited = true;
+            var hdrDlnaLim = hdrDlna.Clone();
+            hdrDlnaLim.Limited = true;
+            assert((Patterns.Gray(hdrDxLim, 203.0).Target - Patterns.Gray(hdrDlnaLim, 203.0).Target).Norm < 1e-12,
+                "Patch DLNA grigio HDR10 Limited identico a DX11 Limited");
+
+            // Patch.WithReference must preserve DLNA YCbCr10 compensation for both grays and blind colors
+            var hlgDlnaPre = new Setup {
+                Standard = SignalStandard.Hlg, PatternSource = PatternSourceKind.Dlna,
+                HlgNominalPeak = 1000.0, HlgMeasuredWhite = 1000.0, HlgMeasuredBlack = 0.044
+            };
+            var hlgDlnaPost = hlgDlnaPre.Clone();
+            hlgDlnaPost.HlgMeasuredWhite = 930.0;
+            var blindPre = Patterns.Wb2BlindSeries(hlgDlnaPre);
+            var gPre = Patterns.GrayHlg(hlgDlnaPre, 75.0);
+            var gRef = gPre.WithReference(hlgDlnaPost);
+            var gDir = new Patch(hlgDlnaPost, gPre.Name, gPre.Codes, gPre.Grey, gPre.Color, (int)Math.Round(gPre.Area), gPre.Master, gPre.Ire);
+            assert((gRef.Target - gDir.Target).Norm < 1e-12,
+                "WithReference preserva compensazione YCbCr10 DLNA su grigio HLG");
+            Patch cPre = null;
+            for (int i = 0; i < blindPre.Count; i++) {
+                if (!blindPre[i].Grey) { cPre = blindPre[i]; break; }
+            }
+            var cRef = cPre.WithReference(hlgDlnaPost);
+            var cDir = new Patch(hlgDlnaPost, cPre.Name, cPre.Codes, cPre.Grey, cPre.Color, (int)Math.Round(cPre.Area), cPre.Master, cPre.Ire);
+            assert((cRef.Target - cDir.Target).Norm < 1e-12,
+                "WithReference preserva compensazione YCbCr10 DLNA su colore blind HLG");
+
+            // HLG series all have Fall == 0 (never validated by HDR10 Metadata.Make)
+            bool hlgFallZero = true;
+            for (int idx = 0; idx < Patterns.Names.Length; idx++) {
+                if (idx == 7) continue;
+                var seq = Patterns.Series(hlgDlnaPre, idx);
+                for (int j = 0; j < seq.Count; j++) {
+                    if (seq[j].Fall != 0) { hlgFallZero = false; break; }
+                }
+            }
+            assert(hlgFallZero, "Serie HLG hanno Fall=0 e non richiedono Metadata.Make HDR10");
+            Throws<ArgumentException>(() => Metadata.Make(1000, 1000, 0), assert,
+                "Metadata.Make rifiuta Fall=0 (motivando guardia cfg.IsHdr10 in RunSeriesAsync)");
 
             var hlgVui = new Setup { Standard = SignalStandard.Hlg, DlnaHlgSignaling = HlgSignalingMode.VuiAribStdB67 };
             var hlgDvb = new Setup { Standard = SignalStandard.Hlg, DlnaHlgSignaling = HlgSignalingMode.DvbCompatAtcSei };

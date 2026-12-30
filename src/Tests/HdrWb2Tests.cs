@@ -66,7 +66,7 @@ namespace D65Cal {
                 cancel.ThrowIfCancellationRequested();
                 if (Cfg.IsHdr10 && p.Linear.Max > Cfg.HdrLinearPeak) RollOffReads++;
 
-                V sig = p.Codes.Map(Cfg.Signal);
+                V sig = Patch.EffectiveSignal(Cfg, p.Codes);
                 V lin = Cfg.IsHlg
                     ? Science.HlgEotf(sig, PanelWhite, PanelBlack, Science.HlgSystemGamma(PanelWhite))
                     : sig.Map(Science.Nits);

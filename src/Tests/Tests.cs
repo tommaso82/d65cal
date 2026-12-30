@@ -3922,6 +3922,55 @@ namespace D65Cal {
                     V xyY = p.Target.XYy();
                     Console.WriteLine(string.Format(inv, "{0}\t{1}\t{2}\t{3:G17}\t{4:G17}\t{5:G17}\t{6}",
                         p.Codes.X, p.Codes.Y, p.Codes.Z, xyY.X, xyY.Y, xyY.Z, p.Grey ? 1 : 0));
+                } else if (op == "HLGGAMMA") {
+                    double lw = double.Parse(t[1], inv);
+                    Console.WriteLine(Science.HlgSystemGamma(lw).ToString("G17", inv));
+                } else if (op == "DLNAPATCH") {
+                    string std = t[1];
+                    bool lim = t[2] == "1";
+                    string kind = t[3];
+                    double arg1 = double.Parse(t[4], inv);
+                    double arg2 = double.Parse(t[5], inv);
+                    string cacheDir = t[6];
+                    string outTs = t[7];
+                    Setup c;
+                    if (std == "HDR10") {
+                        c = new Setup {
+                            Standard = SignalStandard.Hdr10, PatternSource = PatternSourceKind.Dlna, Limited = lim,
+                            Area = 10, HdrDiffuseWhite = 203.0, Master = 1000, CLL = 1000, Fall = 400
+                        };
+                    } else if (std == "HLG") {
+                        c = new Setup {
+                            Standard = SignalStandard.Hlg, PatternSource = PatternSourceKind.Dlna, Limited = lim,
+                            Area = 10, HlgNominalPeak = 1000.0, HlgMeasuredWhite = 1000.0, HlgMeasuredBlack = 0.044,
+                            DlnaHlgSignaling = HlgSignalingMode.VuiAribStdB67
+                        };
+                    } else {
+                        c = new Setup {
+                            Standard = SignalStandard.Sdr, PatternSource = PatternSourceKind.Dlna, Limited = lim,
+                            Area = 10, White = 100.0, Black = 0.01, RelativeSdr = false
+                        };
+                    }
+                    Patch p;
+                    if (kind == "GRAY") {
+                        p = c.IsHlg ? Patterns.GrayHlg(c, arg1) : Patterns.Gray(c, arg1);
+                    } else if (kind == "COL") {
+                        p = Patterns.Colour(c, (int)arg1, arg2, c.ColorReferenceLevel, c.IsHdr && arg2 >= 0.99);
+                    } else if (kind == "COL75") {
+                        p = Patterns.Colour75(c, (int)arg1, arg2, c.IsHdr);
+                    } else if (kind == "BLIND") {
+                        var blindColors = Patterns.Wb2BlindSeries(c).Where(x => !x.Grey).ToList();
+                        p = blindColors[(int)arg1];
+                    } else {
+                        throw new ArgumentException("DLNAPATCH kind non valido: " + kind);
+                    }
+                    ushort yExp, cbExp, crExp;
+                    Bt2020Ycbcr.SignalToYcbcr10(p.Codes.Map(c.Signal), c.IsHdr, out yExp, out cbExp, out crExp);
+                    var prov = new FfmpegHevcChunkProvider(cacheDir);
+                    byte[] ts = prov.GetOrEncodeChunk(c, p, CancellationToken.None);
+                    File.WriteAllBytes(outTs, ts);
+                    Console.WriteLine(string.Format(inv, "{0:G17}\t{1:G17}\t{2:G17}\t{3}\t{4}\t{5}",
+                        p.Target.X, p.Target.Y, p.Target.Z, yExp, cbExp, crExp));
                 }
             }
         }

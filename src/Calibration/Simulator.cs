@@ -126,7 +126,7 @@ namespace D65Cal {
         public V Read(Patch p, CancellationToken cancel) {
             cancel.ThrowIfCancellationRequested();
             if (!Connected) throw new IOException("Sonda simulata scollegata");
-            V sig = p.Codes.Map(C.Signal);
+            V sig = Patch.EffectiveSignal(C, p.Codes);
             V physLinear = C.IsHlg
                 ? Science.HlgEotf(sig, PanelWhite, PanelBlack, Science.HlgSystemGamma(PanelWhite) + HlgPanelGammaOffset)
                 : sig.Map(PanelDecode);

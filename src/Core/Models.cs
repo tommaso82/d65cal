@@ -498,13 +498,7 @@ namespace D65Cal {
             CLL = master > 0 ? master : cfg.CLL;
             Fall = cfg.IsHdr10 ? cfg.Fall : 0;
             V signal = codes.Map(cfg.Signal);
-            if (!grey && cfg.IsHdr && cfg.PatternSource == PatternSourceKind.Dlna) {
-                ushort ty, tcb, tcr;
-                Bt2020Ycbcr.SignalToYcbcr10(signal, out ty, out tcb, out tcr);
-                Linear = cfg.DecodeRgb(Bt2020Ycbcr.Ycbcr10ToSignal(ty, tcb, tcr));
-            } else {
-                Linear = cfg.DecodeRgb(signal);
-            }
+            Linear = cfg.DecodeRgb(EffectiveSignal(cfg, codes));
             Target = cfg.RGB.Apply(Linear);
             Ire = double.IsNaN(ire) ? (grey ? Science.Clamp(signal.Y, 0.0, 1.0) * 100.0 : double.NaN) : ire;
             bool isConstantApl = cfg.Constant
@@ -535,9 +529,19 @@ namespace D65Cal {
             BorderGuard = cfg.WindowBorderGuard && Back > cfg.Code(0);
         }
 
+        internal static V EffectiveSignal(Setup c, V codes) {
+            V signal = codes.Map(c.Signal);
+            if (c.PatternSource == PatternSourceKind.Dlna) {
+                ushort ty, tcb, tcr;
+                Bt2020Ycbcr.SignalToYcbcr10(signal, c.IsHdr, out ty, out tcb, out tcr);
+                return Bt2020Ycbcr.Ycbcr10ToSignal(ty, tcb, tcr, c.IsHdr);
+            }
+            return signal;
+        }
+
         internal Patch WithReference(Setup c) {
             var copy = (Patch)MemberwiseClone();
-            copy.Linear = c.DecodeRgb(Codes.Map(c.Signal));
+            copy.Linear = c.DecodeRgb(EffectiveSignal(c, Codes));
             copy.Target = c.RGB.Apply(copy.Linear);
             return copy;
         }
@@ -1205,7 +1209,7 @@ namespace D65Cal {
                 if (!postQueues.TryGetValue(key, out q) || q.Count == 0) continue;
                 var postR = q.Dequeue();
                 if (baseSetup.IsHdr10 && postR.RollOff) continue;
-                double sig = baseSetup.Signal(preR.P.Codes.Y);
+                double sig = Patch.EffectiveSignal(baseSetup, preR.P.Codes).Y;
                 if (sig <= 0.0) continue;
                 double yRef0, yRef1, purePre, purePost, totPre, totPost;
                 if (baseSetup.IsHdr10) {

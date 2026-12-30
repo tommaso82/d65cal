@@ -2,7 +2,7 @@
 
 - **Independent Oracle:** [`colour-science`](https://github.com/colour-science/colour) `0.4.7` (Python 3.13.18, zero shared code with D65Cal C#)
 - **Target Binary Verified:** `Test.exe --oracle` (same compiled `ColorScience.cs` / `Models.cs` / `Patterns.cs` used in `D65Cal.exe`)
-- **Overall Verdict:** **PASS (ALL 16 NUMERICAL SUITES PASSED)**
+- **Overall Verdict:** **PASS (ALL 18 NUMERICAL SUITES PASSED)**
 - **Scope Note:** Independent numerical verification of colorimetric transforms and target generators (not a formal accredited ISO/NIST laboratory certification).
 
 | Suite di Validazione | Campioni | Scarto Massimo Misurato | Tolleranza | Esito |
@@ -23,6 +23,8 @@
 | ITU-R BT.2100-2 HLG EOTF + Inv (1024×3) | 3,072 | `4.55e-13 nit · inv 2.22e-16` | `< 1e-8 nit & < 1e-11` | **PASS** |
 | ITU-R BT.2100-2 HLG 3D RGB OOTF + Inv | 100 | `1.14e-13 nit · inv 2.22e-16` | `< 1e-8 nit & < 1e-11` | **PASS** |
 | Decomposizione ortogonale ΔE ITP (ΔE_I²+ΔE_C²) | 200 | `self 0.00e+00 · ref 3.24e-09 · dC@Y 5.92e-11` | `self<1e-12 · ref<1e-5 · dC@Y<1e-9` | **PASS** |
+| HLG System Gamma Note 5f (200–10000 nit) | 8 | `2.22e-16` | `< 1e-12` | **PASS** |
+| DLNA E2E FFmpeg HEVC → decode → colour-science | 98 | `0 LSB · ΔE00 1.62e-08 · ΔE_ITP 8.09e-08` | `0 LSB · ΔE < 1e-3` | **PASS** |
 
 ## Reproducibility (Pinned Dependencies)
 

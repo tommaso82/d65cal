@@ -244,8 +244,15 @@ namespace D65Cal {
         const double HlgWg = 0.6780;
         const double HlgWb = 0.0593;
 
+        // ITU-R BT.2100-2 / BT.2100-3 Table 5 Note 5f:
+        // standard range [400, 2000] cd/m^2: gamma = 1.2 + 0.42 * log10(Lw / 1000)
+        // extended range (< 400 or > 2000): gamma = 1.2 * 1.111^(log2(Lw / 1000))
         public static double HlgSystemGamma(double lw) {
-            return 1.2 + 0.42 * Math.Log10(Math.Max(1.0, lw) / 1000.0);
+            double w = Math.Max(1.0, lw);
+            if (w >= 400.0 && w <= 2000.0) {
+                return 1.2 + 0.42 * Math.Log10(w / 1000.0);
+            }
+            return 1.2 * Math.Pow(1.111, Math.Log(w / 1000.0) / Math.Log(2.0));
         }
 
         public static double HlgBlackLift(double lb, double lw, double gamma) {

@@ -177,7 +177,7 @@ namespace D65Cal {
                 for (int i = 0; i < full.Length; i++) {
                     int lvl = full[i];
                     V v = scan6.At(lvl).Vector();
-                    double sig = C.Signal(Patterns.GrayHlg(C, lvl).Codes.Y);
+                    double sig = Patch.EffectiveSignal(C, Patterns.GrayHlg(C, lvl).Codes).Y;
                     V tgt = Science.D65 * Science.HlgEotf(sig, w, lb, gPost);
                     double tol = lvl <= sched.LowLevel ? guards.TargetUv30Milli : guards.TargetUv80Milli;
                     if (1000.0 * (Science.UV(v) - Science.UV(tgt)).Norm > tol) return false;

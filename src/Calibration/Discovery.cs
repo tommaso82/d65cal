@@ -71,7 +71,10 @@ namespace D65Cal {
             }
 
             var validBright = rows.Where(r => r.IsPhotometricValid && r.Flag == "" && r.XYZ.Y > 0.0).ToList();
-            if (validBright.Count > 0) {
+            if (cfg.IsHlg) {
+                var peak100 = validBright.FirstOrDefault(r => !double.IsNaN(r.P.Ire) && r.P.Ire >= 99.5);
+                if (peak100 != null) rep.MeasuredPeakNit = peak100.XYZ.Y;
+            } else if (validBright.Count > 0) {
                 rep.MeasuredPeakNit = validBright.Max(r => r.XYZ.Y);
             }
 
@@ -129,7 +132,7 @@ namespace D65Cal {
                             double beta = Science.HlgBlackLift(lb, lw, gEst);
                             double num = 0.0, den = 0.0;
                             for (int i = 0; i < fitPts.Count; i++) {
-                                double ePrime = Science.Clamp(fitPts[i].P.Ire / 100.0, 0.0, 1.0);
+                                double ePrime = Science.Clamp(Patch.EffectiveSignal(cfg, fitPts[i].P.Codes).Y, 0.0, 1.0);
                                 double es = Science.HlgOetfInverse((1.0 - beta) * ePrime + beta);
                                 if (es <= 1e-6 || es >= 0.999) continue;
                                 double x = Math.Log(es);
@@ -144,7 +147,8 @@ namespace D65Cal {
 
                     var r95 = validBright.FirstOrDefault(r => !double.IsNaN(r.P.Ire) && Math.Abs(r.P.Ire - 95.0) <= 1.0);
                     if (r95 != null) {
-                        double yRef95 = Science.HlgEotf(0.95, lw, lb, rep.HlgTargetGamma);
+                        double e95 = Science.Clamp(Patch.EffectiveSignal(cfg, r95.P.Codes).Y, 0.0, 1.0);
+                        double yRef95 = Science.HlgEotf(e95, lw, lb, rep.HlgTargetGamma);
                         if (yRef95 > 0.0) {
                             rep.HlgHighlightCompressionPct = 100.0 * (r95.XYZ.Y / yRef95 - 1.0);
                         }
@@ -158,7 +162,10 @@ namespace D65Cal {
                         double.IsNaN(rep.HlgDiffuse75Nit) ? "—" : rep.HlgDiffuse75Nit.ToString("0.#", inv) + " nit",
                         double.IsNaN(rep.HlgDiffuse75PctOfPeak) ? "—" : rep.HlgDiffuse75PctOfPeak.ToString("F1", inv) + "%");
                 } else {
-                    rep.Summary = "Discovery HLG: picco Lw non rilevato.";
+                    var raw100 = rows.FirstOrDefault(r => !double.IsNaN(r.P.Ire) && r.P.Ire >= 99.5);
+                    rep.Summary = raw100 != null && !string.IsNullOrEmpty(raw100.Flag)
+                        ? "Discovery HLG: picco 100% (Lw) non valido (" + raw100.Flag + ") — ancora non aggiornata."
+                        : "Discovery HLG: picco 100% (Lw) non rilevato o fuori intervallo sonda.";
                 }
                 return rep;
             }

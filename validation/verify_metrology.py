@@ -20,8 +20,10 @@ Run from repository root (after `build.cmd`):
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import warnings
 from pathlib import Path
 
@@ -208,6 +210,43 @@ def main() -> int:
         itp_a[k] = d65_xyz_vec * (50.0 + k * 25.0)
         itp_b[k] = d65_xyz_vec * (55.0 + k * 25.0)
     add_block("itp_parts", [f"ITPPARTS\t{a[0]:.17g}\t{a[1]:.17g}\t{a[2]:.17g}\t{b[0]:.17g}\t{b[1]:.17g}\t{b[2]:.17g}" for a, b in zip(itp_a, itp_b)])
+
+    # 13. ITU-R BT.2100-2 / BT.2100-3 Note 5f piecewise HLG system gamma (standard [400,2000] + extended <400 / >2000)
+    hlg_gamma_lws = [200.0, 300.0, 400.0, 1000.0, 2000.0, 3000.0, 4000.0, 10000.0]
+    add_block("hlg_gamma", [f"HLGGAMMA\t{lw}" for lw in hlg_gamma_lws])
+
+    # 14. End-to-end DLNA HEVC MPEG-TS (generate -> YCbCr10 -> real FFmpeg encode -> decode -> independent colour-science XYZ/ΔE)
+    ffmpeg_exe = shutil.which("ffmpeg")
+    if ffmpeg_exe is None and Path(r"C:\Windows\system32\ffmpeg.exe").exists():
+        ffmpeg_exe = r"C:\Windows\system32\ffmpeg.exe"
+    dlna_tmp = Path(tempfile.mkdtemp(prefix="d65cal-metrology-dlna-")) if ffmpeg_exe else None
+    dlna_meta: list[tuple[str, int, str, float, float, Path]] = []
+    if dlna_tmp is not None:
+        cache_dir = dlna_tmp / "cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        q_dlna: list[str] = []
+        idx_ts = 0
+        for std, grays in [
+            ("SDR", [0.0, 50.0, 100.0]),
+            ("HDR10", [0.0, 5.0, 203.0, 1000.0]),
+            ("HLG", [5.0, 50.0, 75.0, 100.0]),
+        ]:
+            for lim in (0, 1):
+                items: list[tuple[str, float, float]] = [("GRAY", g, 0.0) for g in grays]
+                for ax in range(6):
+                    items.append(("COL", float(ax), 1.0))
+                if std == "SDR":
+                    items.append(("COL75", 0.0, 1.0))
+                elif std == "HDR10":
+                    items.append(("COL", 0.0, 0.56))  # Red P3 56%
+                for bi in range(6):
+                    items.append(("BLIND", float(bi), 0.0))
+                for kind, a1, a2 in items:
+                    out_ts = dlna_tmp / f"p_{idx_ts}.ts"
+                    idx_ts += 1
+                    dlna_meta.append((std, lim, kind, a1, a2, out_ts))
+                    q_dlna.append(f"DLNAPATCH\t{std}\t{lim}\t{kind}\t{a1}\t{a2}\t{cache_dir}\t{out_ts}")
+        add_block("dlna_e2e", q_dlna)
 
     # Run D65Cal oracle in a single subprocess batch
     out = run_oracle(queries)
@@ -469,6 +508,97 @@ def main() -> int:
         "self<1e-12 · ref<1e-5 · dC@Y<1e-9",
         max_pyth_self < 1e-12 and max_itp_tot < 1e-5 and max_pure_y_dc < 1e-9,
     ))
+
+    # Verify 13) ITU-R BT.2100-2 / BT.2100-3 Note 5f piecewise HLG system gamma
+    hlg_g_vals = [float(v) for v in block("hlg_gamma")]
+    max_note5f_err = 0.0
+    for lw, got in zip(hlg_gamma_lws, hlg_g_vals):
+        if 400.0 <= lw <= 2000.0:
+            ref_g = 1.2 + 0.42 * np.log10(lw / 1000.0)
+        else:
+            ref_g = 1.2 * (1.111 ** np.log2(lw / 1000.0))
+        max_note5f_err = max(max_note5f_err, abs(got - ref_g))
+    results.append((
+        "HLG System Gamma Note 5f (200–10000 nit)",
+        len(hlg_gamma_lws),
+        f"{max_note5f_err:.2e}",
+        "< 1e-12",
+        max_note5f_err < 1e-12,
+    ))
+
+    # Verify 14) End-to-end DLNA HEVC MPEG-TS (FFmpeg decode -> colour-science YCbCr→RGB→EOTF→XYZ→ΔE)
+    if dlna_tmp is not None:
+        try:
+            dlna_out = block("dlna_e2e")
+            w_f, h_f = 1920, 1080
+            cw_f, ch_f = w_f // 2, h_f // 2
+            y_bytes = w_f * h_f * 2
+            c_bytes = cw_f * ch_f * 2
+            max_lsb = 0
+            max_sdr_de = 0.0
+            max_hdr_de = 0.0
+            k709 = colour.WEIGHTS_YCBCR["ITU-R BT.709"]
+            k2020 = colour.WEIGHTS_YCBCR["ITU-R BT.2020"]
+            cs709 = colour.RGB_COLOURSPACES["ITU-R BT.709"]
+            cs2020 = colour.RGB_COLOURSPACES["ITU-R BT.2020"]
+            for (std, lim, kind, a1, a2, out_ts), line in zip(dlna_meta, dlna_out):
+                vals = line.split("\t")
+                tgt_xyz = np.array([float(vals[0]), float(vals[1]), float(vals[2])])
+                y_exp, cb_exp, cr_exp = int(vals[3]), int(vals[4]), int(vals[5])
+                dec = subprocess.run(
+                    [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-i", str(out_ts),
+                     "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "pipe:1"],
+                    capture_output=True, check=True,
+                )
+                buf = dec.stdout
+                if len(buf) != y_bytes + 2 * c_bytes:
+                    raise RuntimeError(f"Decoded frame size mismatch: {len(buf)}")
+                y_plane = np.frombuffer(buf, dtype="<u2", count=w_f * h_f, offset=0).reshape((h_f, w_f))
+                cb_plane = np.frombuffer(buf, dtype="<u2", count=cw_f * ch_f, offset=y_bytes).reshape((ch_f, cw_f))
+                cr_plane = np.frombuffer(buf, dtype="<u2", count=cw_f * ch_f, offset=y_bytes + c_bytes).reshape((ch_f, cw_f))
+                y_dec = int(y_plane[h_f // 2, w_f // 2])
+                cb_dec = int(cb_plane[ch_f // 2, cw_f // 2])
+                cr_dec = int(cr_plane[ch_f // 2, cw_f // 2])
+                max_lsb = max(max_lsb, abs(y_dec - y_exp), abs(cb_dec - cb_exp), abs(cr_dec - cr_exp))
+                k_mat = k709 if std == "SDR" else k2020
+                rgb_sig = np.clip(
+                    colour.YCbCr_to_RGB(np.array([y_dec, cb_dec, cr_dec], dtype=float),
+                                        K=k_mat, in_bits=10, in_legal=True, in_int=True),
+                    0.0, 1.0,
+                )
+                if std == "SDR":
+                    rgb_lin = colour.models.eotf_BT1886(rgb_sig, L_B=0.01, L_W=100.0)
+                    dec_xyz = cs709.matrix_RGB_to_XYZ @ rgb_lin
+                    de = float(colour.difference.delta_E_CIE2000(
+                        colour.XYZ_to_Lab(dec_xyz / 100.0, illuminant=d65_xy),
+                        colour.XYZ_to_Lab(tgt_xyz / 100.0, illuminant=d65_xy),
+                    ))
+                    max_sdr_de = max(max_sdr_de, de)
+                elif std == "HDR10":
+                    rgb_lin = colour.models.eotf_ST2084(rgb_sig)
+                    dec_xyz = cs2020.matrix_RGB_to_XYZ @ rgb_lin
+                    de = float(colour.difference.delta_E_ITP(
+                        colour.models.RGB_to_ICtCp(cs2020.matrix_XYZ_to_RGB @ dec_xyz, method="ITU-R BT.2100-2 PQ"),
+                        colour.models.RGB_to_ICtCp(cs2020.matrix_XYZ_to_RGB @ tgt_xyz, method="ITU-R BT.2100-2 PQ"),
+                    ))
+                    max_hdr_de = max(max_hdr_de, de)
+                else:
+                    rgb_lin = bt2100.eotf_BT2100_HLG(rgb_sig, L_B=0.044, L_W=1000.0, method="ITU-R BT.2100-2")
+                    dec_xyz = cs2020.matrix_RGB_to_XYZ @ rgb_lin
+                    de = float(colour.difference.delta_E_ITP(
+                        colour.models.RGB_to_ICtCp(cs2020.matrix_XYZ_to_RGB @ dec_xyz, method="ITU-R BT.2100-2 PQ"),
+                        colour.models.RGB_to_ICtCp(cs2020.matrix_XYZ_to_RGB @ tgt_xyz, method="ITU-R BT.2100-2 PQ"),
+                    ))
+                    max_hdr_de = max(max_hdr_de, de)
+            results.append((
+                "DLNA E2E FFmpeg HEVC → decode → colour-science",
+                len(dlna_meta),
+                f"{max_lsb} LSB · ΔE00 {max_sdr_de:.2e} · ΔE_ITP {max_hdr_de:.2e}",
+                "0 LSB · ΔE < 1e-3",
+                max_lsb == 0 and max_sdr_de < 1e-3 and max_hdr_de < 1e-3,
+            ))
+        finally:
+            shutil.rmtree(dlna_tmp, ignore_errors=True)
 
     # Print console table and save Markdown independent numerical validation report
     all_pass = all(r[4] for r in results)

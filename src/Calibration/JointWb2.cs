@@ -297,7 +297,7 @@ namespace D65Cal {
                 for (int i = 0; i < levels.Length; i++) {
                     V v = values[i];
                     if (!Reading.ValidXYZ(v) || !(v.Y > 0) || v.Y >= setup.Ceiling) return new Score();
-                    double sig = setup.Signal(Patterns.GrayHlg(setup, levels[i]).Codes.Y);
+                    double sig = Patch.EffectiveSignal(setup, Patterns.GrayHlg(setup, levels[i]).Codes).Y;
                     double yTgtPost = Science.HlgEotf(sig, wh, lb, gPost);
                     double yTgtStart = Science.HlgEotf(sig, startH, lb, gStart);
                     V tgtPost = Science.D65 * yTgtPost;
@@ -530,7 +530,7 @@ namespace D65Cal {
                         if (setup.IsHlg) {
                             double wSeed = origin[whiteIndex].Y * cScale;
                             double gSeed = setup.HlgAutoGamma ? Science.HlgSystemGamma(wSeed) : setup.EffectiveHlgGamma;
-                            double sigSeed = setup.Signal(Patterns.GrayHlg(setup, levels[i]).Codes.Y);
+                            double sigSeed = Patch.EffectiveSignal(setup, Patterns.GrayHlg(setup, levels[i]).Codes).Y;
                             tgt = Science.D65 * Science.HlgEotf(sigSeed, wSeed, setup.EffectiveHlgBlack, gSeed);
                         } else {
                             tgt = targets[i] * (wRatio * cScale);
@@ -797,7 +797,7 @@ namespace D65Cal {
                 if (setup.IsHlg) {
                     double wh = scan.At(sched.HighAnchorLevel).Y;
                     double gPost = setup.HlgAutoGamma ? Science.HlgSystemGamma(wh) : setup.EffectiveHlgGamma;
-                    double sig = setup.Signal(Patterns.GrayHlg(setup, levels[i]).Codes.Y);
+                    double sig = Patch.EffectiveSignal(setup, Patterns.GrayHlg(setup, levels[i]).Codes).Y;
                     tgt = Science.D65 * Science.HlgEotf(sig, wh, setup.EffectiveHlgBlack, gPost);
                 }
                 double tolerance = levels[i] <= sched.LowLevel ? guards.TargetUv30Milli : guards.TargetUv80Milli;
@@ -819,6 +819,11 @@ namespace D65Cal {
                 var d = axes.Select(a => scan.State[a.Id] - a.Center).ToArray();
                 if (d.All(v => v == 0)) continue;
                 visited.Add(Key(d));
+                bool inBounds = true;
+                for (int j = 0; j < axes.Length; j++) {
+                    if (d[j] < lo[j] || d[j] > hi[j]) { inBounds = false; break; }
+                }
+                if (!inBounds) continue;
                 var probe = new JointTrial { Delta = d, Measurement = scan, Empirical = true, Source = scan.Name };
                 run.Probes.Add(probe);
                 if (Observe(probe, startingLoss, false) && (best == null || probe.MeasuredScore < best.MeasuredScore)) best = probe;

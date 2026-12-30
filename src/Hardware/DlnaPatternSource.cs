@@ -20,7 +20,17 @@ namespace D65Cal {
         const double CbDiv = 2.0 * (1.0 - KB); // 1.8814
         const double CrDiv = 2.0 * (1.0 - KR); // 1.4746
 
+        public const double KR709 = 0.2126;
+        public const double KG709 = 0.7152;
+        public const double KB709 = 0.0722;
+        const double CbDiv709 = 2.0 * (1.0 - KB709); // 1.8556
+        const double CrDiv709 = 2.0 * (1.0 - KR709); // 1.5748
+
         public static void SignalToYcbcr10(V sig01, out ushort y10, out ushort cb10, out ushort cr10) {
+            SignalToYcbcr10(sig01, true, out y10, out cb10, out cr10);
+        }
+
+        public static void SignalToYcbcr10(V sig01, bool bt2020, out ushort y10, out ushort cb10, out ushort cr10) {
             double r = Science.Clamp(sig01.X, 0.0, 1.0);
             double g = Science.Clamp(sig01.Y, 0.0, 1.0);
             double b = Science.Clamp(sig01.Z, 0.0, 1.0);
@@ -30,21 +40,35 @@ namespace D65Cal {
                 cr10 = 512;
                 return;
             }
-            double y = KR * r + KG * g + KB * b;
-            double cb = (b - y) / CbDiv;
-            double cr = (r - y) / CrDiv;
+            double kr = bt2020 ? KR : KR709;
+            double kg = bt2020 ? KG : KG709;
+            double kb = bt2020 ? KB : KB709;
+            double cbDiv = bt2020 ? CbDiv : CbDiv709;
+            double crDiv = bt2020 ? CrDiv : CrDiv709;
+            double y = kr * r + kg * g + kb * b;
+            double cb = (b - y) / cbDiv;
+            double cr = (r - y) / crDiv;
             y10 = ClampCode(64.0 + 876.0 * y, 64, 940);
             cb10 = ClampCode(512.0 + 896.0 * cb, 64, 960);
             cr10 = ClampCode(512.0 + 896.0 * cr, 64, 960);
         }
 
         public static V Ycbcr10ToSignal(ushort y10, ushort cb10, ushort cr10) {
+            return Ycbcr10ToSignal(y10, cb10, cr10, true);
+        }
+
+        public static V Ycbcr10ToSignal(ushort y10, ushort cb10, ushort cr10, bool bt2020) {
+            double kr = bt2020 ? KR : KR709;
+            double kg = bt2020 ? KG : KG709;
+            double kb = bt2020 ? KB : KB709;
+            double cbDiv = bt2020 ? CbDiv : CbDiv709;
+            double crDiv = bt2020 ? CrDiv : CrDiv709;
             double y = (y10 - 64.0) / 876.0;
             double cb = (cb10 - 512.0) / 896.0;
             double cr = (cr10 - 512.0) / 896.0;
-            double r = y + CrDiv * cr;
-            double b = y + CbDiv * cb;
-            double g = (y - KR * r - KB * b) / KG;
+            double r = y + crDiv * cr;
+            double b = y + cbDiv * cb;
+            double g = (y - kr * r - kb * b) / kg;
             return new V(Science.Clamp(r, 0.0, 1.0), Science.Clamp(g, 0.0, 1.0), Science.Clamp(b, 0.0, 1.0));
         }
 
@@ -480,13 +504,13 @@ namespace D65Cal {
             V fgSig = p.Codes.Map(cfg.Signal);
             double bgSig = cfg.Signal(p.Back);
             ushort fgY, fgCb, fgCr, bgY, bgCb, bgCr;
-            Bt2020Ycbcr.SignalToYcbcr10(fgSig, out fgY, out fgCb, out fgCr);
-            Bt2020Ycbcr.SignalToYcbcr10(V.Grey(bgSig), out bgY, out bgCb, out bgCr);
+            Bt2020Ycbcr.SignalToYcbcr10(fgSig, cfg.IsHdr, out fgY, out fgCb, out fgCr);
+            Bt2020Ycbcr.SignalToYcbcr10(V.Grey(bgSig), cfg.IsHdr, out bgY, out bgCb, out bgCr);
 
             string x265 = BuildX265Params(cfg, p);
             string sigTag = cfg.IsHlg ? ("HLG-" + cfg.DlnaHlgSignaling) : (cfg.IsHdr10 ? "HDR10" : "SDR");
             string keyRaw = string.Format(CultureInfo.InvariantCulture,
-                "v2|{0}|{1:F2}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}",
+                "v3|{0}|{1:F2}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}",
                 sigTag, p.Area, p.BorderGuard ? 1 : 0,
                 fgY, fgCb, fgCr, bgY, bgCb, bgCr, x265);
             string keyHash = Sha256Hex(keyRaw);
@@ -515,23 +539,31 @@ namespace D65Cal {
             byte[] frame = Bt2020Ycbcr.BuildYuv420p10Frame(FrameWidth, FrameHeight, p.Area,
                 fgY, fgCb, fgCr, bgY, bgCb, bgCr, p.BorderGuard);
 
-            string colorFlags;
+            string prim, trc, mat;
             if (cfg.IsHlg) {
-                colorFlags = cfg.DlnaHlgSignaling == HlgSignalingMode.DvbCompatAtcSei
-                    ? "-color_primaries bt2020 -color_trc bt2020-10 -colorspace bt2020nc -color_range tv"
-                    : "-color_primaries bt2020 -color_trc arib-std-b67 -colorspace bt2020nc -color_range tv";
+                prim = "bt2020";
+                trc = cfg.DlnaHlgSignaling == HlgSignalingMode.DvbCompatAtcSei ? "bt2020-10" : "arib-std-b67";
+                mat = "bt2020nc";
             } else if (cfg.IsHdr10) {
-                colorFlags = "-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -color_range tv";
+                prim = "bt2020";
+                trc = "smpte2084";
+                mat = "bt2020nc";
             } else {
-                colorFlags = "-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv";
+                prim = "bt709";
+                trc = "bt709";
+                mat = "bt709";
             }
+            string colorFlags = string.Format(CultureInfo.InvariantCulture,
+                "-color_primaries {0} -color_trc {1} -colorspace {2} -color_range tv", prim, trc, mat);
+            string setParamsFilter = string.Format(CultureInfo.InvariantCulture,
+                "-vf setparams=color_primaries={0}:color_trc={1}:colorspace={2}:range=limited", prim, trc, mat);
             string args = string.Format(CultureInfo.InvariantCulture,
-                "-hide_banner -y -loglevel error -f rawvideo -pix_fmt yuv420p10le -s {0}x{1} -r 24 -i pipe:0 " +
-                "-frames:v {2} -an -c:v libx265 -preset ultrafast -profile:v main10 -pix_fmt yuv420p10le " +
+                "-hide_banner -y -loglevel error -f rawvideo -pix_fmt yuv420p10le -s {0}x{1} -r 24 {3} -i pipe:0 " +
+                "-frames:v {2} -an {6} -c:v libx265 -preset ultrafast -profile:v main10 -pix_fmt yuv420p10le " +
                 "-qp 4 -g 12 {3} -x265-params \"{4}\" -f mpegts -mpegts_flags +resend_headers " +
                 "-mpegts_copyts 0 -output_ts_offset 0 -pcr_period 40 -mpegts_start_pid 256 -streamid 0:256 " +
                 "-muxrate 4000000 \"{5}\"",
-                FrameWidth, FrameHeight, FramesPerChunk, colorFlags, x265, tmpOut);
+                FrameWidth, FrameHeight, FramesPerChunk, colorFlags, x265, tmpOut, setParamsFilter);
 
             var psi = new ProcessStartInfo {
                 FileName = ffmpeg,

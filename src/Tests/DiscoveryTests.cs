@@ -153,6 +153,55 @@ namespace D65Cal {
             assert(cool > 0 && cfgSim.HasHlgAnchor && Math.Abs(cfgSim.HlgMeasuredWhite - simRep.MeasuredPeakNit) < 1e-6
                 && !double.IsNaN(simRep.HlgEmpiricalGamma),
                 "Engine.RunDiscovery HLG su VirtualTv applica ancora Lw/Lb e invoca CoolDown");
+
+            // 3) DLNA quantized effective signal recovery in HLG Discovery
+            //    (lb=0.044 reflects the existing 2-iteration beta fixed-point residual < 0.002;
+            //     lb=0.0 isolates quantization bias cleanly -> exact < 1e-6 recovery!)
+            var cfgDlna = new Setup { Standard = SignalStandard.Hlg, PatternSource = PatternSourceKind.Dlna, Ceiling = 2000.0, Floor = 0.01 };
+            var dlnaRows = new List<Reading>();
+            var dlnaZeroBlackRows = new List<Reading>();
+            foreach (var p in Patterns.Discovery(cfgDlna)) {
+                double eEff = Science.Clamp(Patch.EffectiveSignal(cfgDlna, p.Codes).Y, 0.0, 1.0);
+                V xyz = Science.D65 * Science.HlgEotf(eEff, lw, lb, gReal);
+                dlnaRows.Add(new Reading(cfgDlna, p, new[] { xyz, xyz }, "Discovery"));
+                V xyz0 = Science.D65 * Science.HlgEotf(eEff, lw, 0.0, gReal);
+                dlnaZeroBlackRows.Add(new Reading(cfgDlna, p, new[] { xyz0, xyz0 }, "Discovery"));
+            }
+            var dlnaRep = DiscoveryAnalyzer.Analyze(cfgDlna, dlnaRows);
+            assert(Math.Abs(dlnaRep.HlgEmpiricalGamma - gReal) < 0.002,
+                "DiscoveryAnalyzer DLNA HLG (lb=0.044) usa segnale quantizzato effettivo (err=" + Math.Abs(dlnaRep.HlgEmpiricalGamma - gReal).ToString("E2") + ")");
+            var dlnaZeroRep = DiscoveryAnalyzer.Analyze(cfgDlna, dlnaZeroBlackRows);
+            assert(Math.Abs(dlnaZeroRep.HlgEmpiricalGamma - gReal) < 1e-6,
+                "DiscoveryAnalyzer DLNA HLG (lb=0) azzera bias quantizzazione (err=" + Math.Abs(dlnaZeroRep.HlgEmpiricalGamma - gReal).ToString("E2") + ")");
+
+            // 4) Missing / OutOfRange 100% HLG peak must NOT silently fall back to 95% (~730 nit)
+            var cfgOor = new Setup {
+                Standard = SignalStandard.Hlg,
+                HlgNominalPeak = 1000.0,
+                HlgMeasuredWhite = 980.0,
+                Ceiling = 900.0,
+                Floor = 0.01,
+                Repeat = 2,
+                DarkRepeat = 2,
+                Strategy = AcquisitionStrategy.StrictLab
+            };
+            var oorRows = new List<Reading>();
+            foreach (var p in Patterns.Discovery(cfgOor)) {
+                double e = Science.Clamp(p.Ire / 100.0, 0.0, 1.0);
+                double y = Science.HlgEotf(e, 1000.0, 0.044, Science.HlgSystemGamma(1000.0));
+                V xyz = Science.D65 * y;
+                oorRows.Add(new Reading(cfgOor, p, new[] { xyz, xyz }, "Discovery"));
+            }
+            var oorRep = DiscoveryAnalyzer.Analyze(cfgOor, oorRows);
+            assert(double.IsNaN(oorRep.MeasuredPeakNit) && double.IsNaN(oorRep.HlgEmpiricalGamma)
+                && oorRep.Summary.Contains("100%") && (oorRep.Summary.Contains("non valido") || oorRep.Summary.Contains("fuori intervallo")),
+                "DiscoveryAnalyzer HLG con 100% OutOfRange non ripiega sul 95% (" + oorRep.Summary + ")");
+
+            var tvOor = new VirtualTv(cfgOor) { Flat = true, Noise = 0.0, DarkNoise = 0.0, PanelWhite = 1000.0, PanelBlack = 0.044 };
+            var engOor = new Engine { C = cfgOor, Meter = tvOor };
+            var runOor = engOor.RunDiscovery(true);
+            assert(double.IsNaN(runOor.MeasuredPeakNit) && Math.Abs(cfgOor.HlgMeasuredWhite - 980.0) < 1e-9,
+                "Engine.RunDiscovery HLG con 100% OutOfRange preserva HlgMeasuredWhite preesistente");
         }
 
         static void TestAnchorsAndRelativeDecomposition(Action<bool, string> assert) {

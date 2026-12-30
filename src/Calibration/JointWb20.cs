@@ -43,6 +43,7 @@ namespace D65Cal {
         public double BleedToLower; // A[m - 1, m]: effect of control knot m on measured level m - 1
         public double BleedToUpper; // A[m + 1, m]: effect of control knot m on measured level m + 1
         public double[] P = new double[9]; // 3x3 row-major XYZ rows x RGB cols at reference s = 0.55
+        public bool[] ChannelResolved = { true, true, true };
         public int ResolvedCount;
 
         public double ScalePhi(double s) {
@@ -177,7 +178,6 @@ namespace D65Cal {
             model.ExponentQ = qDen > 0.0 ? Science.Clamp(qNum / qDen, -1.35, 0.35) : 0.0;
 
             // 2) Estimate 3x3 primary tristimulus response matrix P at s_ref = 0.55 after factoring out Y_0(s) * phi(s)
-            double[] nomEntries = cfg != null ? cfg.RGB.Entries() : Science.R709.Entries();
             for (int ch = 0; ch < 3; ch++) {
                 var chSamples = samples.Where(s => s.Channel == ch && s.Resolved && s.Step != 0).ToList();
                 double wSum = 0.0;
@@ -194,14 +194,15 @@ namespace D65Cal {
                 }
                 if (wSum > 0.0) {
                     pCol = pCol * (1.0 / wSum);
+                    model.ChannelResolved[ch] = true;
                     model.P[0 * 3 + ch] = pCol.X;
                     model.P[1 * 3 + ch] = pCol.Y;
                     model.P[2 * 3 + ch] = pCol.Z;
                 } else {
-                    // Fallback column direction from nominal setup primaries if channel completely unresponsive
-                    model.P[0 * 3 + ch] = 0.005 * nomEntries[0 * 3 + ch];
-                    model.P[1 * 3 + ch] = 0.005 * nomEntries[1 * 3 + ch];
-                    model.P[2 * 3 + ch] = 0.005 * nomEntries[2 * 3 + ch];
+                    model.ChannelResolved[ch] = false;
+                    model.P[0 * 3 + ch] = 0.0;
+                    model.P[1 * 3 + ch] = 0.0;
+                    model.P[2 * 3 + ch] = 0.0;
                 }
             }
 
@@ -479,8 +480,13 @@ namespace D65Cal {
             for (int f = 0; f < nFree; f++) {
                 int flatIdx = freeList[f];
                 int k = flatIdx / 3;
+                int ch = flatIdx % 3;
                 int u0 = u0Flat[flatIdx];
-                if (k == KnotCount - 1) {
+                bool chResolved = model.ChannelResolved == null || ch >= model.ChannelResolved.Length || model.ChannelResolved[ch];
+                if (!chResolved) {
+                    loBox[f] = 0;
+                    hiBox[f] = 0;
+                } else if (k == KnotCount - 1) {
                     // Strictly passive anti-clipping box on 100% IRE: never push above max(0, u0),
                     // and also respect per-pass stepCap (e.g. Trim stepCap = 3 when backing off negative u0).
                     int whiteCap = Math.Min(stepCap, 6);
@@ -499,8 +505,10 @@ namespace D65Cal {
             }
 
             double anchorW100 = refWhiteY > 1e-4 ? refWhiteY : baselineXyz[KnotCount - 1].Y;
+            bool guardWhite100 = measuredRow[KnotCount - 1] && anchorW100 > 1e-4 &&
+                (whiteKnotFree || (model.BleedToUpper > 0.0 && freeKnot[18]));
             Func<int[], double> whiteViolation = vec => {
-                if (!whiteKnotFree || !(anchorW100 > 1e-4)) return 0.0;
+                if (!guardWhite100) return 0.0;
                 double effR = 0.0, effG = 0.0, effB = 0.0;
                 int f19r = freeMap[19 * 3 + 0], f19g = freeMap[19 * 3 + 1], f19b = freeMap[19 * 3 + 2];
                 if (f19r >= 0) effR += vec[f19r];
@@ -524,7 +532,7 @@ namespace D65Cal {
 
             // If continuous rounded projection exceeds |dY_100_pred| guard, back off knot-19 channels
             // by minimum quadratic-cost penalty per unit white recovery (naturally trims G before B!).
-            if (whiteKnotFree) {
+            if (guardWhite100) {
                 for (int guardIter = 0; guardIter < 30; guardIter++) {
                     double curViol = whiteViolation(xInt);
                     if (curViol <= 1e-9) break;
@@ -576,13 +584,13 @@ namespace D65Cal {
                     for (int g = 0; g < nFree; g++) gradHalf += H[f, g] * xInt[g];
 
                     int cur = xInt[f];
-                    double curViol = (whiteKnotFree && k >= 18) ? whiteViolation(xInt) : 0.0;
+                    double curViol = (guardWhite100 && k >= 18) ? whiteViolation(xInt) : 0.0;
                     int bestVal = cur;
                     double bestDeltaCost = 0.0;
                     for (int ci = 0; ci < cands.Length; ci++) {
                         int cand = cands[ci];
                         if (cand < loBox[f] || cand > hiBox[f] || cand == cur) continue;
-                        if (whiteKnotFree && k >= 18) {
+                        if (guardWhite100 && k >= 18) {
                             xInt[f] = cand;
                             double candViol = whiteViolation(xInt);
                             xInt[f] = cur;
@@ -1150,7 +1158,8 @@ namespace D65Cal {
             run.BleedToUpper = combModel.BleedToUpper;
             run.PrimaryMatrix = (double[])combModel.P.Clone();
 
-            if (combModel.ResolvedCount < 3) {
+            int resolvedChannels = combModel.ChannelResolved.Count(x => x);
+            if (combModel.ResolvedCount < 3 || resolvedChannels < 2) {
                 RestorePreWb20(tx, state, "Controlli WB20 non risolvibili sopra il rumore");
                 run.Trials = Trials - startTrials;
                 return;
@@ -1161,6 +1170,15 @@ namespace D65Cal {
             for (int off = 0; off < 60; off++) {
                 minFlat[off] = tv.MinBound(26 + off);
                 maxFlat[off] = tv.MaxBound(26 + off);
+            }
+            for (int ch = 0; ch < 3; ch++) {
+                if (!combModel.ChannelResolved[ch]) {
+                    Wb20Warn("Canale WB20 " + "RGB"[ch] + " non risolvibile sopra il rumore · congelato");
+                    for (int k = 0; k < JointWb20Math.KnotCount; k++) {
+                        minFlat[k * 3 + ch] = run.Initial[k * 3 + ch];
+                        maxFlat[k * 3 + ch] = run.Initial[k * 3 + ch];
+                    }
+                }
             }
 
             double preModeWhiteY = run.BeforeMode[2].XYZ.Y;

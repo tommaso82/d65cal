@@ -941,11 +941,146 @@ namespace D65Cal {
             }
         }
 
+        static void CheckWb20BleedWhiteGuardWhenKnot19Locked() {
+            var cfg = new Setup { Hdr = false, RelativeSdr = true, White = 120.0, Black = 0.012, OverrideSdrBlack = true };
+            var target = new V[20];
+            for (int k = 0; k < 20; k++) target[k] = Patterns.Gray(cfg, (k + 1) * 5.0).Target;
+            var baseXyz = (V[])target.Clone();
+            // Strong luminance excess at 95% (k=18) would drive du[18] negative and bleed onto locked 100% (k=19)
+            baseXyz[18] = target[18] * 1.12;
+            var model = new Wb20CombModel {
+                ExponentQ = 0.0, ToeOffset = JointWb20Math.ComputeToeOffset(cfg),
+                BleedToLower = 0.35, BleedToUpper = 0.35
+            };
+            double[] r709 = Science.R709.Entries();
+            for (int i = 0; i < 9; i++) model.P[i] = 0.010 * r709[i];
+            var measured = Enumerable.Range(0, 20).Select(k => k >= 1).ToArray();
+            var freeKnot = new bool[20];
+            freeKnot[18] = true; // 100% (k=19) strictly LOCKED!
+            var minB = Enumerable.Repeat(-50, 60).ToArray();
+            var maxB = Enumerable.Repeat(50, 60).ToArray();
+            var noise = Enumerable.Repeat(0.05, 20).ToArray();
+
+            double[] wiener;
+            V[] pred;
+            int[] du = JointWb20Math.SolveTikhonov(cfg, model, baseXyz, target, noise, measured, freeKnot,
+                new int[60], minB, maxB, 7, out wiener, out pred, target[19].Y, 1.35, -9.6);
+            double predW100Pct = 100.0 * (pred[19].Y / target[19].Y - 1.0);
+            Assert(du[57] == 0 && du[58] == 0 && du[59] == 0,
+                "WB20 BleedGuard · nodo 100% resta bloccato a [0,0,0]");
+            Assert(Math.Abs(predW100Pct) <= 1.35 + 1e-6,
+                "WB20 BleedGuard · bleed dal 95% non oltrepassa guardia predittiva ±1.35% su W100 (ottenuto " +
+                predW100Pct.ToString("F3", CultureInfo.InvariantCulture) + "%)");
+        }
+
+        static void CheckWb20UnresolvableChannelFrozen() {
+            // 1) Unit check on FitCombModel + SolveTikhonov: 2 R + 2 G resolved, 0 B resolved (ResolvedCount == 4 >= 3)
+            var cfg = new Setup { Hdr = false, RelativeSdr = true, White = 120.0, Black = 0.012, OverrideSdrBlack = true };
+            var target = new V[20];
+            var noiseY = new double[20];
+            for (int k = 0; k < 20; k++) {
+                target[k] = Patterns.Gray(cfg, (k + 1) * 5.0).Target;
+                noiseY[k] = 0.002 * target[k].Y;
+            }
+            int[] combKnots = { 4, 10, 16 };
+            int[,] combCh = { { 0, 1, 2 }, { 1, 2, 0 } };
+            var samples = new List<Wb20CombSample>();
+            for (int pass = 0; pass < 2; pass++) {
+                for (int mi = 0; mi < 3; mi++) {
+                    int k = combKnots[mi];
+                    int ch = combCh[pass, mi];
+                    int step = k == 16 ? -4 : 4;
+                    bool resolved = ch != 2;
+                    V dMid = new V(0, 0, 0);
+                    if (resolved) {
+                        V rgb0 = cfg.Inverse.Apply(target[k]);
+                        double[] c = { rgb0.X, rgb0.Y, rgb0.Z };
+                        c[ch] *= Math.Exp(0.007 * step);
+                        dMid = cfg.RGB.Apply(new V(c[0], c[1], c[2])) - target[k];
+                    }
+                    samples.Add(new Wb20CombSample {
+                        Pass = pass + 1, KnotIre = (k + 1) * 5, Channel = ch, Step = step,
+                        CenterDX = dMid.X, CenterDY = dMid.Y, CenterDZ = dMid.Z, CenterNoiseDe = 0.03,
+                        Resolved = resolved
+                    });
+                }
+            }
+            var model = JointWb20Math.FitCombModel(cfg, target, noiseY, samples);
+            Assert(model.ResolvedCount == 4 && model.ChannelResolved[0] && model.ChannelResolved[1] && !model.ChannelResolved[2],
+                "WB20 Identificabilità · ChannelResolved rileva canale B non risolvibile");
+            Assert(model.P[2] == 0.0 && model.P[5] == 0.0 && model.P[8] == 0.0,
+                "WB20 Identificabilità · colonna B di P azzerata (nessun fallback sintetico)");
+
+            var baseErr = (V[])target.Clone();
+            var u0 = new int[60];
+            for (int k = 1; k < 19; k++) {
+                V rgb = cfg.Inverse.Apply(target[k]);
+                baseErr[k] = cfg.RGB.Apply(new V(rgb.X, rgb.Y, rgb.Z * 1.06));
+                u0[k * 3 + 2] = (k % 2 == 0) ? 3 : -3;
+            }
+            var measured = Enumerable.Range(0, 20).Select(k => k >= 1).ToArray();
+            var freeAll = Enumerable.Range(0, 20).Select(k => k >= 1 && k < 19).ToArray();
+            var minB = Enumerable.Repeat(-50, 60).ToArray();
+            var maxB = Enumerable.Repeat(50, 60).ToArray();
+            var noise = Enumerable.Repeat(0.05, 20).ToArray();
+            double[] w; V[] p;
+            int[] du = JointWb20Math.SolveTikhonov(cfg, model, baseErr, target, noise, measured, freeAll, u0, minB, maxB, 7, out w, out p);
+            bool bFrozen = Enumerable.Range(0, 20).All(k => du[k * 3 + 2] == 0);
+            Assert(bFrozen, "WB20 Identificabilità · SolveTikhonov congela canale B anche con errore e u0 a dente di sega");
+
+            // 2) End-to-end Engine.Auto with dead WB20 Blue channel: R and G active, B strictly untouched with warning
+            string saved = Report.Archive;
+            try {
+                Report.Archive = Path.Combine("verifiche", "wb20-deadb-" + Guid.NewGuid().ToString("N"));
+                var eCfg = new Setup { Delay = 0, Hardware = true, Multipoint = true, Meter = "Datacolor Spyder 2024", White = 135.0, Black = 0.044, OverrideSdrBlack = true, Limit = 90 };
+                var fake = new FaultableMockQ90T();
+                int[] initB = Enumerable.Range(0, 20).Select(j => fake.Wb20[((j + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%"][2]).ToArray();
+                var transport = new SamsungClient(fake.Handle, "tok", "CERT_WB20_DEADB");
+                transport.SetWriteUnlocked(true);
+                using (var rep = new Report(eCfg, "WB20 Canale B Non Risolvibile")) {
+                    var ctrl = new SamsungTvControls(transport, eCfg, CancellationToken.None);
+                    var meter = new ScriptedMeter { Next = (patch, seq) => {
+                        double s = Science.Clamp(patch.Codes.Map(eCfg.Signal).Max, 0.0, 1.0);
+                        V rgb = eCfg.Inverse.Apply(patch.Target);
+                        double[] c = { rgb.X, rgb.Y, rgb.Z };
+                        double bump = Math.Sin(s * Math.PI);
+                        c[0] *= (1.0 + 0.030 * bump);
+                        c[1] *= (1.0 - 0.015 * bump);
+                        if (Convert.ToString(fake.Store["WB20PointMode"]) == "On") {
+                            for (int j = 0; j < 20; j++) {
+                                string key = ((j + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%";
+                                int[] wNode = fake.Wb20[key];
+                                double hat = Math.Max(0.0, 1.0 - Math.Abs(s * 20.0 - j - 1.0) / 1.5);
+                                if (hat > 0.0) {
+                                    c[0] *= Math.Exp(0.007 * wNode[0] * hat);
+                                    c[1] *= Math.Exp(0.007 * wNode[1] * hat);
+                                    // B channel (ch=2) completely unresponsive!
+                                }
+                            }
+                        }
+                        return eCfg.RGB.Apply(new V(c[0], c[1], c[2]));
+                    }};
+                    var opts = new AutoCalPlan { Profile = CalProfile.OnlyWb20, Wb20Include5Pct = false, SkipPreCalBackup = true, Result = CalResult.Keep }.Build(eCfg);
+                    var eng = new Engine { C = eCfg, Meter = meter, Log = rep.Log, Record = rep.Record };
+                    eng.Auto(ctrl, rep.FileName("backup.json"), opts);
+
+                    Assert(eng.LastWb20 != null && eng.LastWb20.Warnings.Any(x => x.Contains("Canale WB20 B non risolvibile")),
+                        "WB20 Canale B Sordo · warning esplicito emesso");
+                    bool allBFrozen = Enumerable.Range(0, 20).All(j => fake.Wb20[((j + 1) * 5).ToString(CultureInfo.InvariantCulture) + "%"][2] == initB[j]);
+                    Assert(allBFrozen, "WB20 Canale B Sordo · tutti i 20 registri B lasciati intatti al valore iniziale");
+                }
+            } finally {
+                Report.Archive = saved;
+            }
+        }
+
         static void Wb20Tests() {
             CheckWb20PiecewiseLabJacobian();
             CheckWb20CombModelMultiplicativeAdditiveAndZeroBleed();
             CheckWb20ActiveSetAndNonZeroInitialSmoothing();
             CheckWb20White100StabilityWith95PctError();
+            CheckWb20BleedWhiteGuardWhenKnot19Locked();
+            CheckWb20UnresolvableChannelFrozen();
             CheckWb20CascadeFallbackPreservesWb2();
             CheckWb20Spyder5ShadowOnlyImprovementAccepted();
             CheckWb20StandbyAndNode5PctRespect();
