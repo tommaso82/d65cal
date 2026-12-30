@@ -159,7 +159,14 @@ namespace D65Cal {
         readonly List<string> logs = new List<string>();
 
         CancellationTokenSource running;
-        PatternWindow surface;
+        IPatternSource surface;
+
+        void InvokeOnSource(Action action) {
+            var s = surface;
+            if (s == null) return;
+            if (s.RequiresUiThread) Dispatcher.Invoke(action);
+            else action();
+        }
         volatile bool continuousActive;
         bool closeAfterRun;
         bool patternExpired;
@@ -1220,6 +1227,11 @@ namespace D65Cal {
         async void RunVisualPatternAsync(bool isChroma444) {
             if (running != null) return;
             var cfg = setup.Clone();
+            if (cfg.PatternSource == PatternSourceKind.Dlna) {
+                MessageBox.Show(this, "I pattern diagnostici Chroma 4:4:4 e Clipping sono disponibili solo su sorgente HDMI/DirectX 11.",
+                    "Pattern diagnostico");
+                return;
+            }
             cfg.Hardware = true;
             cfg.PatternOnly = true;
             string title = isChroma444 ? "Test Chroma RGB 4:4:4 (1px)" : "Test Clipping Nero/Bianco (0–255)";
@@ -1235,7 +1247,7 @@ namespace D65Cal {
                 await Task.Run(() => {
                     Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
                     OpenSurface(cfg, running);
-                    Dispatcher.Invoke(() => {
+                    InvokeOnSource(() => {
                         if (isChroma444) surface.PaintChroma444Test();
                         else surface.PaintClippingTest();
                     });
@@ -1812,7 +1824,7 @@ namespace D65Cal {
         }
 
         GpuLutGuard TryCreateLutGuard(Setup cfg) {
-            if (!cfg.Hardware || cfg.Hdr || cfg.PatternOnly) return null;
+            if (!cfg.Hardware || cfg.Hdr || cfg.PatternOnly || cfg.PatternSource == PatternSourceKind.Dlna) return null;
             return new GpuLutGuard(cfg.Panel, cfg.Hdr, AddLog, null, cfg.TempLinearLutSdr);
         }
 
@@ -1873,7 +1885,7 @@ namespace D65Cal {
                         };
                         if (cfg.Hardware) {
                             eng.Display = p => {
-                                Dispatcher.Invoke(() => surface.PaintPatch(p));
+                                InvokeOnSource(() => surface.PaintPatch(p, ct));
                                 if (ct.WaitHandle.WaitOne(cfg.Delay)) ct.ThrowIfCancellationRequested();
                             };
                         }
@@ -1932,6 +1944,18 @@ namespace D65Cal {
 
         bool ConfirmHardware(Setup cfg) {
             if (!cfg.Hardware) return true;
+            if (cfg.PatternSource == PatternSourceKind.Dlna) {
+                string tvIp = !string.IsNullOrWhiteSpace(cfg.DlnaTvIp) ? cfg.DlnaTvIp.Trim() : (tvClient != null ? tvClient.Ip : "");
+                if (string.IsNullOrEmpty(tvIp)) {
+                    MessageBox.Show(this, "Indicare l'IP del TV per la sorgente pattern DLNA.", "Sorgente DLNA",
+                        MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return false;
+                }
+                return MessageBox.Show(this,
+                    "Sorgente DLNA Live MPEG-TS verso TV " + tvIp + " (porta locale " + cfg.DlnaPort + ") · " + cfg.Context +
+                    "\nVerificare rete locale sulla stessa subnet e posizione sonda. ESC interrompe.\n\nAvviare i pattern DLNA?",
+                    "Conferma Pattern DLNA", MessageBoxButton.YesNo, MessageBoxImage.Information, MessageBoxResult.Yes) == MessageBoxResult.Yes;
+            }
             var audit = RunSignalAudit(true);
             if (!cfg.PatternOnly && audit != null && audit.HasFail) {
                 var fails = audit.Items.Where(i => i.Severity == "fail")
@@ -2006,33 +2030,46 @@ namespace D65Cal {
 
         void OpenSurface(Setup cfg, CancellationTokenSource cts) {
             if (!cfg.Hardware) return;
+            if (cfg.PatternSource == PatternSourceKind.Dlna) {
+                string tvIp = !string.IsNullOrWhiteSpace(cfg.DlnaTvIp) ? cfg.DlnaTvIp.Trim() : (tvClient != null ? tvClient.Ip : "");
+                if (string.IsNullOrEmpty(tvIp))
+                    throw new InvalidOperationException("Indicare l'IP del TV per la sorgente pattern DLNA.");
+                cts.Token.ThrowIfCancellationRequested();
+                var dlna = new DlnaPatternSource(cfg, tvIp, cts, AddLog);
+                dlna.OnExpired = () => {
+                    patternExpired = true;
+                    Dispatcher.BeginInvoke(new Action(() => {
+                        txtLiveAdvice.Text = "Watchdog scaduto. Pattern DLNA oscurato, operazione interrotta.";
+                        AddLog(txtLiveAdvice.Text);
+                    }));
+                };
+                surface = dlna;
+                dlna.Open(cts.Token);
+                dlna.WaitInitialSettle(cts.Token);
+                return;
+            }
             var scr = DisplayInfo.FindScreen(cfg.Panel);
             cfg.Panel = scr.DeviceName;
             Dispatcher.Invoke(() => {
                 cts.Token.ThrowIfCancellationRequested();
-                surface = new PatternWindow(cfg, scr, cts);
-                surface.OnExpired = () => {
+                var dxSrc = new Dx11PatternSource(cfg, scr, cts);
+                dxSrc.OnExpired = () => {
                     patternExpired = true;
                     txtLiveAdvice.Text = "Watchdog scaduto. Pattern spento, operazione interrotta.";
                     AddLog(txtLiveAdvice.Text);
                 };
-                surface.Open();
-                if (cfg.Hdr) {
-                    var black = cfg.Clone();
-                    black.Constant = false;
-                    black.Area = 100;
-                    black.Background = 0;
-                    surface.PaintPatch(new Patch(black, "Pausa iniziale", V.Grey(black.Code(0))));
-                }
+                surface = dxSrc;
+                dxSrc.Open(cts.Token);
             });
             // Every new HDR surface starts with a full black dwell, even after a rapid restart.
-            if (cfg.Hdr && cts.Token.WaitHandle.WaitOne(ExposureBudget.BlackDwellMs + 100))
-                cts.Token.ThrowIfCancellationRequested();
+            surface.WaitInitialSettle(cts.Token);
         }
 
         void CloseSurface() {
             var s = surface; surface = null;
-            if (s != null) Dispatcher.Invoke(() => { try { s.Finish(); } catch { } });
+            if (s == null) return;
+            if (s.RequiresUiThread) Dispatcher.Invoke(() => { try { s.Finish(); } catch { } });
+            else try { s.Finish(); } catch { }
         }
 
         async void RunSinglePatchAsync(Patch p) {
@@ -2050,7 +2087,7 @@ namespace D65Cal {
                     OpenSurface(cfg, running);
                     lutGuard = TryCreateLutGuard(cfg);
                     if (cfg.Hardware && surface != null) {
-                        Dispatcher.Invoke(() => surface.PaintPatch(p));
+                        InvokeOnSource(() => surface.PaintPatch(p, ct));
                         if (ct.WaitHandle.WaitOne(cfg.Delay)) ct.ThrowIfCancellationRequested();
                     }
                     if (meter != null) {
@@ -2098,7 +2135,7 @@ namespace D65Cal {
                         }
                         Patch cur = activePatch;
                         if (cfg.Hardware && surface != null && cur != last) {
-                            Dispatcher.Invoke(() => surface.PaintPatch(cur));
+                            InvokeOnSource(() => surface.PaintPatch(cur, ct));
                             last = cur;
                             if (ct.WaitHandle.WaitOne(cfg.Delay)) break;
                         }
@@ -2106,7 +2143,7 @@ namespace D65Cal {
                         VerifyLutOrThrow(lutGuard, "prima di Continua (" + cur.Name + ")");
                         V xyz = meter.Read(cur, ct);
                         ct.ThrowIfCancellationRequested();
-                        if (cfg.Hardware) Dispatcher.Invoke(() => surface.RearmAfterRead());
+                        if (cfg.Hardware) InvokeOnSource(() => surface.RearmAfterRead());
                         VerifyLutOrThrow(lutGuard, "dopo Continua (" + cur.Name + ")");
                         var r = new Reading(cfg, cur, new[] { xyz }, "Continua");
                         Dispatcher.Invoke(() => UpdateLiveTelemetry(r));
@@ -2158,7 +2195,9 @@ namespace D65Cal {
             try {
                 await Task.Run(() => {
                     Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
-                    var sessionAudit = cfg.Hardware ? SignalAudit.Inspect(cfg.Panel, cfg.Hdr) : lastSignalAudit;
+                    var sessionAudit = (cfg.Hardware && cfg.PatternSource != PatternSourceKind.Dlna)
+                        ? SignalAudit.Inspect(cfg.Panel, cfg.Hdr)
+                        : (cfg.PatternSource == PatternSourceKind.Dlna ? null : lastSignalAudit);
                     meter = AcquireMeter(cfg, ct, out owns);
                     OpenSurface(cfg, running);
                     if (cfg.Hardware && sessionAudit != null)
@@ -2167,6 +2206,9 @@ namespace D65Cal {
                     using (var report = new Report(cfg, phase + " · " + Patterns.Names[kind])) {
                         report.SignalCheck = sessionAudit;
                         var engine = BuildEngine(cfg, meter, report, ct, lutGuard);
+                        if (cfg.Hardware && cfg.PatternSource == PatternSourceKind.Dlna) {
+                            engine.CheckSignalHealth = () => surface != null ? surface.CheckTransportHealth() : "Sorgente DLNA non attiva.";
+                        }
                         engine.OnPersistentInstability = PromptOnInstability;
                         string finalStatus = "Completata";
                         try {
@@ -2245,7 +2287,9 @@ namespace D65Cal {
                             if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
                             report.LutSessionSummary = lutGuard != null
                                 ? lutGuard.BuildSessionSummary()
-                                : GpuLutGuard.BuildAuditOnlySummary(report.SignalCheck, cfg.Hdr);
+                                : (cfg.PatternSource == PatternSourceKind.Dlna
+                                    ? "Sorgente DLNA live MPEG-TS (nessun controllo LUT GPU)."
+                                    : GpuLutGuard.BuildAuditOnlySummary(report.SignalCheck, cfg.Hdr));
                             lastLutSessionSummary = report.LutSessionSummary;
                             try {
                                 report.Complete(finalStatus);
@@ -2324,7 +2368,9 @@ namespace D65Cal {
                 ClearPair(); liveReadings.Clear(); ccReadings.Clear(); allRows.Clear(); greyRows.Clear(); colorRows.Clear();
                 await Task.Run(() => {
                     Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
-                    var baselineAudit = realTv ? SignalAudit.Inspect(cfg.Panel, cfg.Hdr) : lastSignalAudit;
+                    var baselineAudit = (realTv && cfg.PatternSource != PatternSourceKind.Dlna)
+                        ? SignalAudit.Inspect(cfg.Panel, cfg.Hdr)
+                        : (cfg.PatternSource == PatternSourceKind.Dlna ? null : lastSignalAudit);
                     IControls controls;
                     if (realTv) {
                         meter = AcquireMeter(cfg, ct, out owns);
@@ -2374,7 +2420,7 @@ namespace D65Cal {
                                 MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes);
                         engine.OnEnterTvIoStandby = () => {
                             if (!cfg.Hardware) return;
-                            Dispatcher.Invoke(() => { if (surface != null) surface.EnterTvIoStandby(); });
+                            InvokeOnSource(() => { if (surface != null) surface.EnterTvIoStandby(); });
                         };
                         engine.OnAnchorUpdated = anchored => Dispatcher.Invoke(() => {
                             activeSessionSetup = anchored.Clone();
@@ -2388,7 +2434,9 @@ namespace D65Cal {
                             drawer.UpdateAnchorLabel();
                         });
                         Dispatcher.Invoke(() => { activeSessionSetup = cfg.Clone(); });
-                        if (realTv && baselineAudit != null) {
+                        if (cfg.Hardware && cfg.PatternSource == PatternSourceKind.Dlna) {
+                            engine.CheckSignalHealth = () => surface != null ? surface.CheckTransportHealth() : "Sorgente DLNA non attiva.";
+                        } else if (realTv && baselineAudit != null) {
                             engine.CheckSignalHealth = () => SignalAudit.DetectDrift(baselineAudit, SignalAudit.Inspect(cfg.Panel, cfg.Hdr));
                         }
                         engine.Progress = prog => Dispatcher.BeginInvoke(new Action(() => {
@@ -2506,7 +2554,9 @@ namespace D65Cal {
                             if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
                             report.LutSessionSummary = lutGuard != null
                                 ? lutGuard.BuildSessionSummary()
-                                : GpuLutGuard.BuildAuditOnlySummary(report.SignalCheck, cfg.Hdr);
+                                : (cfg.PatternSource == PatternSourceKind.Dlna
+                                    ? "Sorgente DLNA live MPEG-TS (nessun controllo LUT GPU)."
+                                    : GpuLutGuard.BuildAuditOnlySummary(report.SignalCheck, cfg.Hdr));
                             lastLutSessionSummary = report.LutSessionSummary;
                             try {
                                 report.Complete(finalStatus);
@@ -2550,15 +2600,24 @@ namespace D65Cal {
             };
             if (cfg.Hardware) {
                 engine.Display = p => {
-                    Dispatcher.Invoke(() => surface.PaintPatch(p));
-                    report.Log("DXGI " + p.Name + " · RGB " + p.Codes);
+                    string bName = "DXGI";
+                    InvokeOnSource(() => {
+                        bName = surface.BackendName;
+                        surface.PaintPatch(p, ct);
+                    });
+                    report.Log(bName + " " + p.Name + " · RGB " + p.Codes);
                     int settle = engine.Learning == null ? cfg.Delay : engine.Learning.SettleMs(cfg,p);
                     if (ct.WaitHandle.WaitOne(settle)) ct.ThrowIfCancellationRequested();
                 };
                 engine.CoolDown = () => {
+                    var s = surface;
+                    if (s != null && s.Kind == PatternSourceKind.Dlna) {
+                        s.CoolDown(cfg, cfg.Hdr ? 1500 : 1200, ct);
+                        return;
+                    }
                     var black = cfg.Clone();
                     black.Constant = false; black.Area = 100; black.Background = 0;
-                    Dispatcher.Invoke(() => surface.PaintPatch(new Patch(black, "Pausa", V.Grey(cfg.Code(0)))));
+                    InvokeOnSource(() => surface.PaintPatch(new Patch(black, "Pausa", V.Grey(cfg.Code(0))), ct));
                     if (ct.WaitHandle.WaitOne(1200)) ct.ThrowIfCancellationRequested();
                 };
             }

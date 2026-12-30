@@ -4514,6 +4514,7 @@ namespace D65Cal {
                 AutoCalPlanTests();
                 AutoCalIsolationTests();
                 BenchHardeningQ90tLiveTests();
+                DlnaTests.Run(Assert);
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
                     foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {

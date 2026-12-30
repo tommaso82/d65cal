@@ -4,6 +4,10 @@ using System.Collections.Generic;
 using System.Linq;
 
 namespace D65Cal {
+    public enum PatternSourceKind { Dx11 = 0, Dlna = 1 }
+    public enum HlgSignalingMode { VuiAribStdB67 = 0, DvbCompatAtcSei = 1 }
+    public enum PatternBackgroundMode { Black = 0, FixedSurround = 1, ConstantAplSignal = 2, ConstantAplLinear = 3 }
+
     public enum AcquisitionStrategy {
         AdaptiveHcfr = 0, // Adattiva HCFR+ (1..5 letture guidate dalla Y reale misurata)
         Fast1x = 1,       // Veloce 1:1 (1 lettura per patch, stile HCFR base)
@@ -163,6 +167,17 @@ namespace D65Cal {
             WorkflowId = "sdr-rec709";
             Manual = V.Grey(128);
         }
+        public PatternSourceKind PatternSource = PatternSourceKind.Dx11;
+        public string DlnaTvIp = "";
+        public int DlnaPort = 8765;
+        public int DlnaOsdSettleMs = 4000;
+        public int DlnaRelTimeMarginMs = 500;
+        public int DlnaFallbackBufferMs = 4000;
+        public HlgSignalingMode DlnaHlgSignaling = HlgSignalingMode.VuiAribStdB67;
+        public string FfmpegPath = "";
+        public PatternBackgroundMode BackgroundMode = PatternBackgroundMode.Black;
+        public bool WindowBorderGuard = false;
+
         public string SignalIdentity = "";
         public string CorrectionIdentity = "";
 
@@ -183,8 +198,9 @@ namespace D65Cal {
                 Hdr ? Master : 0, Hdr ? CLL : 0, Hdr ? Fall : 0,
                 Hdr ? HdrDiffuseWhite : White, Hdr ? HdrLinearPeak : EffectiveGamma,
                 !Hdr && TempLinearLutSdr, !Hdr && RelativeSdr, !Hdr && OverrideSdrBlack, Hdr ? 0 : Black };
-            return string.Join("|", fields.Select(v => v is double ? ((double)v).ToString("R", inv)
+            string key = string.Join("|", fields.Select(v => v is double ? ((double)v).ToString("R", inv)
                 : Uri.EscapeDataString(Convert.ToString(v, inv) ?? "")));
+            return PatternSource == PatternSourceKind.Dlna ? key + "|DLNA" : key;
         }
 
         public Setup Clone() {
@@ -374,6 +390,7 @@ namespace D65Cal {
         public bool PrimarySweep;
         public bool Grey;
         public bool OutOfGamutClipped;
+        public bool BorderGuard;
 
         public Patch(Setup cfg, string name, V codes, bool grey = false, int color = -1, int area = 0, int master = 0, double ire = double.NaN) {
             double maxCode = cfg.Hdr ? 1023.0 : 255.0;
@@ -396,17 +413,32 @@ namespace D65Cal {
             Linear = signal.Map(cfg.Decode);
             Target = cfg.RGB.Apply(Linear);
             Ire = double.IsNaN(ire) ? (grey ? Science.Clamp(signal.Y, 0.0, 1.0) * 100.0 : double.NaN) : ire;
-            Back = cfg.Code(cfg.Background / 100.0);
-            if (cfg.Constant) {
+            bool isConstantApl = cfg.Constant
+                || cfg.BackgroundMode == PatternBackgroundMode.ConstantAplSignal
+                || cfg.BackgroundMode == PatternBackgroundMode.ConstantAplLinear;
+            if (isConstantApl) {
                 if (Area >= 100.0) throw new ArgumentException("APL fisso incompatibile con campo pieno.");
-                // Physical linear-luminance constant APL: (Area * Y_patch + (100 - Area) * Y_bg) / 100 = APL% * Y_ref
-                double refY = cfg.Hdr ? cfg.HdrDiffuseWhite : cfg.EffectiveWhite;
-                double desiredMeanY = (cfg.Apl / 100.0) * refY;
-                double bgY = (desiredMeanY * 100.0 - Target.Y * Area) / (100.0 - Area);
-                double maxBgY = cfg.Hdr ? 10000.0 : cfg.EffectiveWhite;
-                if (bgY < -1e-6 || bgY > maxBgY + 1e-6) throw new ArgumentException("APL irrealizzabile per " + Name);
-                Back = cfg.Code(cfg.Encode(Math.Max(0.0, bgY)));
+                if (cfg.BackgroundMode == PatternBackgroundMode.ConstantAplSignal) {
+                    // IEC 62977-3-4 signal-space Constant APL: realizable across 0..100% whenever APL >= Area.
+                    double patchSig = Science.Clamp(signal.Max, 0.0, 1.0);
+                    double bgSig = (cfg.Apl / 100.0 - (Area / 100.0) * patchSig) / (1.0 - Area / 100.0);
+                    if (bgSig < -1e-6 || bgSig > 1.0 + 1e-6) throw new ArgumentException("APL irrealizzabile per " + Name);
+                    Back = cfg.Code(Science.Clamp(bgSig, 0.0, 1.0));
+                } else {
+                    // Physical linear-luminance constant APL: (Area * Y_patch + (100 - Area) * Y_bg) / 100 = APL% * Y_ref
+                    double refY = cfg.Hdr ? cfg.HdrDiffuseWhite : cfg.EffectiveWhite;
+                    double desiredMeanY = (cfg.Apl / 100.0) * refY;
+                    double bgY = (desiredMeanY * 100.0 - Target.Y * Area) / (100.0 - Area);
+                    double maxBgY = cfg.Hdr ? 10000.0 : cfg.EffectiveWhite;
+                    if (bgY < -1e-6 || bgY > maxBgY + 1e-6) throw new ArgumentException("APL irrealizzabile per " + Name);
+                    Back = cfg.Code(cfg.Encode(Math.Max(0.0, bgY)));
+                }
+            } else if (cfg.BackgroundMode == PatternBackgroundMode.FixedSurround) {
+                Back = cfg.Code(Science.Clamp(cfg.Background, 0.0, 100.0) / 100.0);
+            } else {
+                Back = cfg.Code(cfg.Background / 100.0);
             }
+            BorderGuard = cfg.WindowBorderGuard && Back > cfg.Code(0);
         }
 
         internal Patch WithReference(Setup c) {
