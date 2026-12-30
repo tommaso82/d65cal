@@ -236,6 +236,86 @@ namespace D65Cal {
             return 10000.0 * Math.Pow(Math.Max(0.0, t - C1) / (C2 - C3 * t), 1.0 / M1);
         }
 
+        // ITU-R BT.2100-2 Reference HLG constants and BT.2020 luminance weights
+        const double HlgA = 0.17883277;
+        const double HlgB = 1.0 - 4.0 * HlgA;
+        static readonly double HlgC = 0.5 - HlgA * Math.Log(4.0 * HlgA);
+        const double HlgWr = 0.2627;
+        const double HlgWg = 0.6780;
+        const double HlgWb = 0.0593;
+
+        public static double HlgSystemGamma(double lw) {
+            return 1.2 + 0.42 * Math.Log10(Math.Max(1.0, lw) / 1000.0);
+        }
+
+        public static double HlgBlackLift(double lb, double lw, double gamma) {
+            if (lb <= 0.0 || lw <= 0.0) return 0.0;
+            double g = (double.IsNaN(gamma) || gamma <= 0.0) ? HlgSystemGamma(lw) : gamma;
+            return Math.Sqrt(3.0 * Math.Pow(lb / lw, 1.0 / g));
+        }
+
+        public static double HlgOetfInverse(double ePrime) {
+            ePrime = Clamp(ePrime, 0.0, 1.0);
+            if (ePrime <= 0.5) return (ePrime * ePrime) / 3.0;
+            return (Math.Exp((ePrime - HlgC) / HlgA) + HlgB) / 12.0;
+        }
+
+        public static double HlgOetf(double eScene) {
+            eScene = Math.Max(0.0, eScene);
+            if (eScene <= 1.0 / 12.0) return Math.Sqrt(3.0 * eScene);
+            return HlgA * Math.Log(12.0 * eScene - HlgB) + HlgC;
+        }
+
+        // Full 3-channel BT.2100-2 HLG EOTF with luminance-coupled OOTF (Y_S^(gamma - 1)).
+        public static V HlgEotf(V signalRgb, double lw, double lb, double gamma = double.NaN) {
+            ValidateBlackWhite(lw, lb);
+            double g = (double.IsNaN(gamma) || gamma <= 0.0) ? HlgSystemGamma(lw) : gamma;
+            double beta = HlgBlackLift(lb, lw, g);
+            double rs = HlgOetfInverse((1.0 - beta) * Clamp(signalRgb.X, 0.0, 1.0) + beta);
+            double gs = HlgOetfInverse((1.0 - beta) * Clamp(signalRgb.Y, 0.0, 1.0) + beta);
+            double bs = HlgOetfInverse((1.0 - beta) * Clamp(signalRgb.Z, 0.0, 1.0) + beta);
+            double ys = HlgWr * rs + HlgWg * gs + HlgWb * bs;
+            double scale = ys > 0.0 ? lw * Math.Pow(ys, g - 1.0) : 0.0;
+            return new V(rs * scale, gs * scale, bs * scale);
+        }
+
+        public static double HlgEotf(double ePrime, double lw, double lb, double gamma = double.NaN) {
+            ValidateBlackWhite(lw, lb);
+            double g = (double.IsNaN(gamma) || gamma <= 0.0) ? HlgSystemGamma(lw) : gamma;
+            double beta = HlgBlackLift(lb, lw, g);
+            double es = HlgOetfInverse((1.0 - beta) * Clamp(ePrime, 0.0, 1.0) + beta);
+            return es > 0.0 ? lw * Math.Pow(es, g) : 0.0;
+        }
+
+        public static V HlgEotfInverse(V linearRgbNits, double lw, double lb, double gamma = double.NaN) {
+            ValidateBlackWhite(lw, lb);
+            double g = (double.IsNaN(gamma) || gamma <= 0.0) ? HlgSystemGamma(lw) : gamma;
+            double beta = HlgBlackLift(lb, lw, g);
+            double rd = Math.Max(0.0, linearRgbNits.X);
+            double gd = Math.Max(0.0, linearRgbNits.Y);
+            double bd = Math.Max(0.0, linearRgbNits.Z);
+            double yd = HlgWr * rd + HlgWg * gd + HlgWb * bd;
+            if (yd <= 0.0) return new V(0.0, 0.0, 0.0);
+            double factor = Math.Pow(yd / lw, (1.0 - g) / g) / lw;
+            double denom = 1.0 - beta;
+            if (denom <= 1e-12) return new V(0.0, 0.0, 0.0);
+            double rp = (HlgOetf(rd * factor) - beta) / denom;
+            double gp = (HlgOetf(gd * factor) - beta) / denom;
+            double bp = (HlgOetf(bd * factor) - beta) / denom;
+            return new V(Clamp(rp, 0.0, 1.0), Clamp(gp, 0.0, 1.0), Clamp(bp, 0.0, 1.0));
+        }
+
+        public static double HlgEotfInverse(double nits, double lw, double lb, double gamma = double.NaN) {
+            ValidateBlackWhite(lw, lb);
+            double g = (double.IsNaN(gamma) || gamma <= 0.0) ? HlgSystemGamma(lw) : gamma;
+            double beta = HlgBlackLift(lb, lw, g);
+            double fd = Math.Max(0.0, nits);
+            if (fd <= 0.0) return 0.0;
+            double es = Math.Pow(fd / lw, 1.0 / g);
+            double denom = 1.0 - beta;
+            return denom > 1e-12 ? Clamp((HlgOetf(es) - beta) / denom, 0.0, 1.0) : 0.0;
+        }
+
         public static void ValidateBlackWhite(double white, double black) {
             if (double.IsNaN(white) || double.IsInfinity(white) || white <= 0.0) {
                 throw new ArgumentOutOfRangeException("white", "Luminanza di bianco non valida: " + white.ToString("R", CultureInfo.InvariantCulture));
@@ -435,6 +515,16 @@ namespace D65Cal {
             V v = ICtCp(From2020.Apply(a)) - ICtCp(From2020.Apply(b));
             v.Y *= 0.5;
             return 720.0 * v.Norm;
+        }
+
+        public static double ItpComponents(V a, V b, out double deI, out double deC) {
+            V v = ICtCp(From2020.Apply(a)) - ICtCp(From2020.Apply(b));
+            double di = 720.0 * v.X;
+            double dct = 360.0 * v.Y;
+            double dcp = 720.0 * v.Z;
+            deI = Math.Abs(di);
+            deC = Math.Sqrt(dct * dct + dcp * dcp);
+            return Math.Sqrt(di * di + deC * deC);
         }
 
         const double Rad = Math.PI / 180.0;

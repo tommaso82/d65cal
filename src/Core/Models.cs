@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 
 namespace D65Cal {
+    public enum SignalStandard { Sdr = 0, Hdr10 = 1, Hlg = 2 }
     public enum PatternSourceKind { Dx11 = 0, Dlna = 1 }
     public enum HlgSignalingMode { VuiAribStdB67 = 0, DvbCompatAtcSei = 1 }
     public enum PatternBackgroundMode { Black = 0, FixedSurround = 1, ConstantAplSignal = 2, ConstantAplLinear = 3 }
@@ -63,7 +64,29 @@ namespace D65Cal {
             return -1;
         }
 
-        public bool Hdr;
+        SignalStandard signal = SignalStandard.Sdr;
+        public SignalStandard Standard {
+            get { return signal; }
+            set { signal = value; }
+        }
+        public bool Hdr {
+            get { return signal != SignalStandard.Sdr; }
+            set { signal = value ? (signal == SignalStandard.Hlg ? SignalStandard.Hlg : SignalStandard.Hdr10) : SignalStandard.Sdr; }
+        }
+        public bool IsSdr { get { return signal == SignalStandard.Sdr; } }
+        public bool IsHdr10 { get { return signal == SignalStandard.Hdr10; } }
+        public bool IsHlg { get { return signal == SignalStandard.Hlg; } }
+        public bool IsHdr { get { return signal != SignalStandard.Sdr; } }
+
+        public double HlgNominalPeak = 1000.0;
+        public double HlgMeasuredWhite = double.NaN;
+        public double HlgMeasuredBlack = double.NaN;
+        public bool OverrideHlgBlack = false;
+        public bool HlgBlackFallback = false;
+        public bool HlgBlackBelowFloor = false;
+        public bool HlgAutoGamma = true;
+        public double HlgGammaOverride = 1.2;
+
         public bool Limited;
         public bool LimitedPassthrough;
         public bool Hardware;
@@ -200,6 +223,9 @@ namespace D65Cal {
                 !Hdr && TempLinearLutSdr, !Hdr && RelativeSdr, !Hdr && OverrideSdrBlack, Hdr ? 0 : Black };
             string key = string.Join("|", fields.Select(v => v is double ? ((double)v).ToString("R", inv)
                 : Uri.EscapeDataString(Convert.ToString(v, inv) ?? "")));
+            if (IsHlg) {
+                key += "|HLG|" + EffectiveHlgGamma.ToString("R", inv) + "|" + HlgAutoGamma + "|" + HlgNominalPeak.ToString("R", inv);
+            }
             return PatternSource == PatternSourceKind.Dlna ? key + "|DLNA" : key;
         }
 
@@ -208,7 +234,7 @@ namespace D65Cal {
         }
 
         public string Context {
-            get { return (Hdr ? "HDR10" : "SDR") + "|" + Input + "|" + Mode; }
+            get { return (IsHlg ? "HLG" : (IsHdr10 ? "HDR10" : "SDR")) + "|" + Input + "|" + Mode; }
         }
 
         public Matrix RGB {
@@ -223,15 +249,59 @@ namespace D65Cal {
             get { return !Hdr && RelativeSdr && !double.IsNaN(MeasuredWhite) && !double.IsInfinity(MeasuredWhite) && MeasuredWhite > 1.0; }
         }
 
+        public bool HasHlgAnchor {
+            get { return IsHlg && !double.IsNaN(HlgMeasuredWhite) && !double.IsInfinity(HlgMeasuredWhite) && HlgMeasuredWhite > 1.0; }
+        }
+
+        public double EffectiveHlgWhite {
+            get { return HasHlgAnchor ? HlgMeasuredWhite : HlgNominalPeak; }
+        }
+
+        public double EffectiveHlgBlack {
+            get {
+                if (IsHlg && !OverrideHlgBlack && HlgBlackFallback) return HcfrFallbackNit;
+                if (IsHlg && !OverrideHlgBlack && !double.IsNaN(HlgMeasuredBlack) && HlgMeasuredBlack >= 0.0 && HlgMeasuredBlack < EffectiveHlgWhite * 0.25) {
+                    return HlgMeasuredBlack;
+                }
+                return Black;
+            }
+        }
+
+        public double EffectiveHlgGamma {
+            get { return HlgAutoGamma ? Science.HlgSystemGamma(EffectiveHlgWhite) : Science.Clamp(HlgGammaOverride, 0.80, 2.00); }
+        }
+
+        public void CopyHlgAnchor(Setup from) {
+            HlgMeasuredWhite = from.HlgMeasuredWhite;
+            HlgMeasuredBlack = from.HlgMeasuredBlack;
+            HlgBlackFallback = from.HlgBlackFallback;
+            HlgBlackBelowFloor = from.HlgBlackBelowFloor;
+        }
+
+        public void ClearHlgAnchor() {
+            HlgBlackFallback = HlgBlackBelowFloor = false;
+            HlgMeasuredWhite = double.NaN;
+            HlgMeasuredBlack = double.NaN;
+        }
+
         // Scoped to one AutoCal operation. MeasuredWhite always remains the actual pre-calibration reading.
         internal NitGoal ActiveGoal;
         public double EffectiveWhite {
-            get { return ActiveGoal != null ? ActiveGoal.Target : HasSdrAnchor ? MeasuredWhite : White; }
+            get {
+                if (IsHlg) return EffectiveHlgWhite;
+                return ActiveGoal != null ? ActiveGoal.Target : HasSdrAnchor ? MeasuredWhite : White;
+            }
         }
 
         public string BlackReferenceLabel {
             get {
-                if (Hdr) return "PQ assoluta";
+                if (IsHdr10) return "PQ assoluta";
+                if (IsHlg) {
+                    if (OverrideHlgBlack) return "impostato dall’utente";
+                    if (HlgBlackFallback) return "sostitutivo HCFR 0,012 nit · nero non misurato";
+                    if (double.IsNaN(HlgMeasuredBlack)) return "nero HLG da misurare";
+                    return HlgBlackBelowFloor || HlgMeasuredBlack < Floor ? "misurato sotto soglia · indicativo" : "misurato";
+                }
                 if (!RelativeSdr) return "riferimento fisso";
                 if (OverrideSdrBlack) return "impostato dall’utente";
                 if (BlackFallback) return "sostitutivo HCFR 0,012 nit · nero non misurato";
@@ -243,6 +313,7 @@ namespace D65Cal {
 
         public double EffectiveBlack {
             get {
+                if (IsHlg) return EffectiveHlgBlack;
                 if (!Hdr && RelativeSdr && !OverrideSdrBlack && BlackFallback) return HcfrFallbackNit;
                 if (!Hdr && RelativeSdr && !OverrideSdrBlack && !double.IsNaN(MeasuredBlack) && MeasuredBlack >= 0.0 && MeasuredBlack < EffectiveWhite * 0.25) {
                     return MeasuredBlack;
@@ -252,12 +323,17 @@ namespace D65Cal {
         }
 
         public double ColorReferenceLevel {
-            get { return Hdr ? HdrDiffuseWhite : EffectiveWhite; }
+            get {
+                if (IsHdr10) return HdrDiffuseWhite;
+                if (IsHlg) return Science.HlgEotf(0.75, EffectiveHlgWhite, EffectiveHlgBlack, EffectiveHlgGamma);
+                return EffectiveWhite;
+            }
         }
 
         public double CmsSweepLevel {
             get {
-                if (Hdr) return CmsStimulus75 ? HdrDiffuseWhite * 0.75 : HdrDiffuseWhite;
+                if (IsHdr10) return CmsStimulus75 ? HdrDiffuseWhite * 0.75 : HdrDiffuseWhite;
+                if (IsHlg) return CmsStimulus75 ? ColorReferenceLevel * 0.75 : ColorReferenceLevel;
                 return CmsStimulus75 ? Decode(0.75) : EffectiveWhite;
             }
         }
@@ -310,7 +386,8 @@ namespace D65Cal {
 
         public double Decode(double v) {
             v = Science.Clamp(v, 0.0, 1.0);
-            if (Hdr) return Science.Nits(v);
+            if (IsHdr10) return Science.Nits(v);
+            if (IsHlg) return Science.HlgEotf(v, EffectiveHlgWhite, EffectiveHlgBlack, EffectiveHlgGamma);
             double w = EffectiveWhite;
             double bl = EffectiveBlack;
             double g = EffectiveGamma;
@@ -322,7 +399,8 @@ namespace D65Cal {
         }
 
         public double Encode(double n) {
-            if (Hdr) return Science.PQ(n);
+            if (IsHdr10) return Science.PQ(n);
+            if (IsHlg) return Science.HlgEotfInverse(n, EffectiveHlgWhite, EffectiveHlgBlack, EffectiveHlgGamma);
             double w = EffectiveWhite;
             double g = EffectiveGamma;
             if (g > 0.0) {
@@ -336,6 +414,16 @@ namespace D65Cal {
             double b = Math.Pow(bl, 1.0 / 2.4);
             double wp = Math.Pow(w, 1.0 / 2.4);
             return (Math.Pow(Math.Max(0.0, n), 1.0 / 2.4) - b) / (wp - b);
+        }
+
+        public V DecodeRgb(V sig01) {
+            if (IsHlg) return Science.HlgEotf(sig01, EffectiveHlgWhite, EffectiveHlgBlack, EffectiveHlgGamma);
+            return sig01.Map(Decode);
+        }
+
+        public V EncodeRgb(V linearNits) {
+            if (IsHlg) return Science.HlgEotfInverse(linearNits, EffectiveHlgWhite, EffectiveHlgBlack, EffectiveHlgGamma);
+            return linearNits.Map(Encode);
         }
 
         public double Code(double v) { return Science.Code(v, Hdr, Limited); }
@@ -404,13 +492,19 @@ namespace D65Cal {
             IsHdr = cfg.Hdr;
             IsLimited = cfg.Limited;
             Passthrough = cfg.Limited && cfg.LimitedPassthrough;
-            GammaSetting = cfg.Hdr ? -1.0 : cfg.EffectiveGamma;
+            GammaSetting = cfg.IsHdr10 ? -1.0 : (cfg.IsHlg ? -2.0 : cfg.EffectiveGamma);
             Area = area > 0 ? area : cfg.Area;
             Master = master > 0 ? master : cfg.Master;
             CLL = master > 0 ? master : cfg.CLL;
-            Fall = cfg.Hdr ? cfg.Fall : 0;
+            Fall = cfg.IsHdr10 ? cfg.Fall : 0;
             V signal = codes.Map(cfg.Signal);
-            Linear = signal.Map(cfg.Decode);
+            if (!grey && cfg.IsHdr && cfg.PatternSource == PatternSourceKind.Dlna) {
+                ushort ty, tcb, tcr;
+                Bt2020Ycbcr.SignalToYcbcr10(signal, out ty, out tcb, out tcr);
+                Linear = cfg.DecodeRgb(Bt2020Ycbcr.Ycbcr10ToSignal(ty, tcb, tcr));
+            } else {
+                Linear = cfg.DecodeRgb(signal);
+            }
             Target = cfg.RGB.Apply(Linear);
             Ire = double.IsNaN(ire) ? (grey ? Science.Clamp(signal.Y, 0.0, 1.0) * 100.0 : double.NaN) : ire;
             bool isConstantApl = cfg.Constant
@@ -443,7 +537,7 @@ namespace D65Cal {
 
         internal Patch WithReference(Setup c) {
             var copy = (Patch)MemberwiseClone();
-            copy.Linear = Codes.Map(c.Signal).Map(c.Decode);
+            copy.Linear = c.DecodeRgb(Codes.Map(c.Signal));
             copy.Target = c.RGB.Apply(copy.Linear);
             return copy;
         }
@@ -514,16 +608,22 @@ namespace D65Cal {
             P = p;
             Conditions = c.AcquisitionKey();
             BlackSource = c.BlackReferenceLabel;
-            Reference = c.Hdr ? "PQ" : c.EffectiveWhite.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
-                + "|" + c.EffectiveBlack.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
-                + "|" + c.BlackReferenceLabel + "|" + c.HasSdrAnchor;
+            Reference = c.IsHdr10 ? "PQ"
+                : (c.IsHlg
+                    ? "HLG|" + c.EffectiveHlgWhite.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
+                        + "|" + c.EffectiveHlgBlack.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
+                        + "|" + c.EffectiveHlgGamma.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
+                        + "|" + c.HasHlgAnchor
+                    : c.EffectiveWhite.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
+                        + "|" + c.EffectiveBlack.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
+                        + "|" + c.BlackReferenceLabel + "|" + c.HasSdrAnchor);
             Raw = raw = raw ?? new V[0];
             Phase = phase;
             RadialError = double.NaN;
             Gamma = double.NaN;
             Temperature = double.NaN;
             Duv = double.NaN;
-            RollOff = c.Hdr && p.Linear.Max > c.HdrLinearPeak;
+            RollOff = c.IsHdr10 && p.Linear.Max > c.HdrLinearPeak;
             GamutClipped = p.OutOfGamutClipped;
             Quality = ReadingQuality.StableAverage;
             Flag = "";
@@ -532,7 +632,7 @@ namespace D65Cal {
             TargetXyY = p.Target.XYy();
             TargetUV = Science.UV(p.Target);
             // Compare the quantized stimulus, never the meter reading, with content metadata.
-            AboveMaxCLL = c.Hdr && p.CLL > 0 &&
+            AboveMaxCLL = c.IsHdr10 && p.CLL > 0 &&
                 Math.Max(p.Codes.Max, p.Area < 100 ? p.Back : 0) > c.Code(c.Encode(p.CLL));
             Balance = new V(double.NaN, double.NaN, double.NaN);
             if (!(c.Floor >= 0 && c.Ceiling > c.Floor) || double.IsInfinity(c.Ceiling))

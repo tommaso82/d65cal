@@ -188,6 +188,27 @@ def main() -> int:
                     sat_custom_cases.append((cg, ax, s, stim75))
     add_block("sat_custom_gamma", [f"SAT\t0\t{ax}\t{s}\t{s75}\t0\t{cg}" for cg, ax, s, s75 in sat_custom_cases])
 
+    # 10. ITU-R BT.2100-2 HLG EOTF + Inv (1024 gray levels × 3 (Lw, Lb) pairs = 3072 samples)
+    hlg_gray_envs = [(400.0, 0.0), (1000.0, 0.044), (2000.0, 0.01)]
+    q_hlg_gray: list[str] = []
+    for lw, lb in hlg_gray_envs:
+        for code in range(1024):
+            q_hlg_gray.append(f"HLG\t{code}\t{lw}\t{lb}\t0")
+    add_block("hlg_gray", q_hlg_gray)
+
+    # 11. ITU-R BT.2100-2 HLG 3D RGB coupled OOTF + Inv (100 chromatic RGB triplets)
+    hlg_rgb_pts = rng.uniform(0.05, 1.0, size=(100, 3))
+    add_block("hlg_rgb", [f"HLGRGB\t{p[0]:.17g}\t{p[1]:.17g}\t{p[2]:.17g}\t1000\t0.044\t0" for p in hlg_rgb_pts])
+
+    # 12. Orthogonal ΔE_ITP decomposition (ΔE_I² + ΔE_C² = ΔE_ITP², 200 pairs incl. pure-Y D65)
+    itp_a = hdr_xyz1[:200].copy()
+    itp_b = hdr_xyz2[:200].copy()
+    d65_xyz_vec = colour.xyY_to_XYZ([0.3127, 0.3290, 1.0])
+    for k in range(20):
+        itp_a[k] = d65_xyz_vec * (50.0 + k * 25.0)
+        itp_b[k] = d65_xyz_vec * (55.0 + k * 25.0)
+    add_block("itp_parts", [f"ITPPARTS\t{a[0]:.17g}\t{a[1]:.17g}\t{a[2]:.17g}\t{b[0]:.17g}\t{b[1]:.17g}\t{b[2]:.17g}" for a, b in zip(itp_a, itp_b)])
+
     # Run D65Cal oracle in a single subprocess batch
     out = run_oracle(queries)
 
@@ -394,6 +415,59 @@ def main() -> int:
         f"CC24 ΔE {max_cc_cust_de:.4f} · CMS r ±{max_cs_r:.2f}% · {max_cs_hue:.2f}° · Y ±{max_cs_y:.2f}%",
         "ΔE < 0.02 · r/° < 1.5",
         max_cc_cust_de < 0.02 and max_cs_r < 1.5 and max_cs_hue < 1.5 and max_cs_y < 2.5,
+    ))
+
+    # Verify 10) ITU-R BT.2100-2 HLG EOTF + Inv (grays 10-bit × 3 (Lw, Lb))
+    from colour.models.rgb.transfer_functions import itur_bt_2100 as bt2100
+    hlg_g_out = np.array([[float(v) for v in line.split("\t")] for line in block("hlg_gray")])
+    c10 = np.arange(1024, dtype=float) / 1023.0
+    max_hlg_g_nits = 0.0
+    max_hlg_g_inv = 0.0
+    cursor = 0
+    for lw, lb in hlg_gray_envs:
+        ref_fd = bt2100.eotf_BT2100_HLG(c10, L_B=lb, L_W=lw, method="ITU-R BT.2100-2")
+        ref_ep = bt2100.eotf_inverse_BT2100_HLG(ref_fd, L_B=lb, L_W=lw, method="ITU-R BT.2100-2")
+        chunk = hlg_g_out[cursor:cursor + 1024]
+        cursor += 1024
+        max_hlg_g_nits = max(max_hlg_g_nits, float(np.max(np.abs(chunk[:, 0] - ref_fd))))
+        max_hlg_g_inv = max(max_hlg_g_inv, float(np.max(np.abs(chunk[:, 1] - ref_ep))))
+    results.append((
+        "ITU-R BT.2100-2 HLG EOTF + Inv (1024×3)",
+        len(hlg_g_out),
+        f"{max_hlg_g_nits:.2e} nit · inv {max_hlg_g_inv:.2e}",
+        "< 1e-8 nit & < 1e-11",
+        max_hlg_g_nits < 1e-8 and max_hlg_g_inv < 1e-11,
+    ))
+
+    # Verify 11) ITU-R BT.2100-2 HLG 3D RGB coupled OOTF + Inv
+    hlg_rgb_out = np.array([[float(v) for v in line.split("\t")] for line in block("hlg_rgb")])
+    ref_rgb_fd = bt2100.eotf_BT2100_HLG(hlg_rgb_pts, L_B=0.044, L_W=1000.0, method="ITU-R BT.2100-2")
+    ref_rgb_ep = bt2100.eotf_inverse_BT2100_HLG(ref_rgb_fd, L_B=0.044, L_W=1000.0, method="ITU-R BT.2100-2")
+    max_hlg_rgb_nits = float(np.max(np.abs(hlg_rgb_out[:, :3] - ref_rgb_fd)))
+    max_hlg_rgb_inv = float(np.max(np.abs(hlg_rgb_out[:, 3:] - ref_rgb_ep)))
+    results.append((
+        "ITU-R BT.2100-2 HLG 3D RGB OOTF + Inv",
+        len(hlg_rgb_out),
+        f"{max_hlg_rgb_nits:.2e} nit · inv {max_hlg_rgb_inv:.2e}",
+        "< 1e-8 nit & < 1e-11",
+        max_hlg_rgb_nits < 1e-8 and max_hlg_rgb_inv < 1e-11,
+    ))
+
+    # Verify 12) Orthogonal ΔE_ITP decomposition
+    itp_p_out = np.array([[float(v) for v in line.split("\t")] for line in block("itp_parts")])
+    ref_ic_a = colour.XYZ_to_ICtCp(itp_a)
+    ref_ic_b = colour.XYZ_to_ICtCp(itp_b)
+    ref_itp_vals = colour.difference.delta_E_ITP(ref_ic_a, ref_ic_b)
+    pyth = np.hypot(itp_p_out[:, 1], itp_p_out[:, 2])
+    max_pyth_self = float(np.max(np.abs(pyth - itp_p_out[:, 0])))
+    max_itp_tot = float(np.max(np.abs(itp_p_out[:, 0] - ref_itp_vals)))
+    max_pure_y_dc = float(np.max(itp_p_out[:20, 2]))
+    results.append((
+        "Decomposizione ortogonale ΔE ITP (ΔE_I²+ΔE_C²)",
+        len(itp_p_out),
+        f"self {max_pyth_self:.2e} · ref {max_itp_tot:.2e} · dC@Y {max_pure_y_dc:.2e}",
+        "self<1e-12 · ref<1e-5 · dC@Y<1e-9",
+        max_pyth_self < 1e-12 and max_itp_tot < 1e-5 and max_pure_y_dc < 1e-9,
     ))
 
     # Print console table and save Markdown independent numerical validation report

@@ -2,7 +2,7 @@
 
 - **Independent Oracle:** [`colour-science`](https://github.com/colour-science/colour) `0.4.7` (Python 3.13.18, zero shared code with D65Cal C#)
 - **Target Binary Verified:** `Test.exe --oracle` (same compiled `ColorScience.cs` / `Models.cs` / `Patterns.cs` used in `D65Cal.exe`)
-- **Overall Verdict:** **PASS (ALL 13 NUMERICAL SUITES PASSED)**
+- **Overall Verdict:** **PASS (ALL 16 NUMERICAL SUITES PASSED)**
 - **Scope Note:** Independent numerical verification of colorimetric transforms and target generators (not a formal accredited ISO/NIST laboratory certification).
 
 | Suite di Validazione | Campioni | Scarto Massimo Misurato | Tolleranza | Esito |
@@ -20,6 +20,9 @@
 | BabelColor 24 (Bradford D50→D65 · SDR & HDR10) | 48 | `max ΔE 0.0000 (grey=0)` | `< 0.02 & grey=0` | **PASS** |
 | Saturazioni CIE xy (distanza + tinta + Y) | 96 | `r ±0.87% · ⊥ 0.0010 (1.33°) · Y ±1.11%` | `< 1.5% / < 1.5° (8-bit)` | **PASS** |
 | Gamma SDR custom 1.95 & 2.15 (CC24 + CMS 75%/100%) | 144 | `CC24 ΔE 0.0000 · CMS r ±0.61% · 0.00° · Y ±1.37%` | `ΔE < 0.02 · r/° < 1.5` | **PASS** |
+| ITU-R BT.2100-2 HLG EOTF + Inv (1024×3) | 3,072 | `4.55e-13 nit · inv 2.22e-16` | `< 1e-8 nit & < 1e-11` | **PASS** |
+| ITU-R BT.2100-2 HLG 3D RGB OOTF + Inv | 100 | `1.14e-13 nit · inv 2.22e-16` | `< 1e-8 nit & < 1e-11` | **PASS** |
+| Decomposizione ortogonale ΔE ITP (ΔE_I²+ΔE_C²) | 200 | `self 0.00e+00 · ref 3.24e-09 · dC@Y 5.92e-11` | `self<1e-12 · ref<1e-5 · dC@Y<1e-9` | **PASS** |
 
 ## Reproducibility (Pinned Dependencies)
 

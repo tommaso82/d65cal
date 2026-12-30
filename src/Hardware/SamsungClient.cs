@@ -698,22 +698,26 @@ namespace D65Cal {
             return "SDR";
         }
 
-        public static void ValidateSignalForCalibration(string gammaMode, bool setupHdr) {
-            string sig = ClassifySignalMode(gammaMode, setupHdr);
-            if (sig == "SDR" && !IsEq(gammaMode, "BT.1886") || string.IsNullOrWhiteSpace(gammaMode))
+        public static string GammaKeyForSignal(SignalStandard sig) {
+            if (sig == SignalStandard.Hlg) return "gamma.HLG";
+            if (sig == SignalStandard.Hdr10) return "gamma.ST2084";
+            return "gamma.BT1886";
+        }
+
+        public static void ValidateSignalForCalibration(string gammaMode, SignalStandard expected) {
+            if (string.IsNullOrWhiteSpace(gammaMode))
                 throw new InvalidOperationException("Curva TV non identificata o priva di slider supportato. AutoCal bloccata.");
-            if (IsEq(sig, "HLG")) {
-                throw new InvalidOperationException("Contesto TV HLG rilevato: HLG è distinto da HDR10 e non è ancora supportato dal motore di calibrazione automatica. AutoCal bloccata.");
+            string sig = ClassifySignalMode(gammaMode);
+            if (sig == "SDR" && !IsEq(gammaMode, "BT.1886"))
+                throw new InvalidOperationException("Curva TV non identificata o priva di slider supportato. AutoCal bloccata.");
+            string expStr = expected == SignalStandard.Hlg ? "HLG" : (expected == SignalStandard.Hdr10 ? "HDR10" : "SDR");
+            if (!IsEq(sig, expStr)) {
+                throw new InvalidOperationException("Incoerenza segnale: sessione impostata su " + expStr + " ma il TV riporta " + gammaMode.Trim() + " (" + sig + "). Calibrazione bloccata.");
             }
-            string gm = (gammaMode ?? "").Trim();
-            if (!string.IsNullOrEmpty(gm)) {
-                if (setupHdr && !IsEq(sig, "HDR10")) {
-                    throw new InvalidOperationException("Incoerenza segnale: sessione impostata su HDR10 ma il TV riporta " + gm + " (" + sig + "). Calibrazione bloccata.");
-                }
-                if (!setupHdr && !IsEq(sig, "SDR")) {
-                    throw new InvalidOperationException("Incoerenza segnale: sessione impostata su SDR ma il TV riporta " + gm + " (" + sig + "). Calibrazione bloccata.");
-                }
-            }
+        }
+
+        public static void ValidateSignalForCalibration(string gammaMode, bool setupHdr) {
+            ValidateSignalForCalibration(gammaMode, setupHdr ? SignalStandard.Hdr10 : SignalStandard.Sdr);
         }
 
         static string SanitizePathSegment(string raw, string fallback) {
@@ -3203,9 +3207,9 @@ namespace D65Cal {
             inputSource = ctxParts.Length >= 1 ? ctxParts[0] : "";
             pictureMode = ctxParts.Length >= 2 ? ctxParts[1] : "";
             gammaMode = ctxParts.Length >= 3 ? ctxParts[2] : "";
-            SamsungClient.ValidateSignalForCalibration(gammaMode, cfg.Hdr);
+            SamsungClient.ValidateSignalForCalibration(gammaMode, cfg.Standard);
             tvSignalMode = SamsungClient.ClassifySignalMode(gammaMode, cfg.Hdr);
-            gammaKey = cfg.Hdr ? "gamma.ST2084" : "gamma.BT1886";
+            gammaKey = SamsungClient.GammaKeyForSignal(cfg.Standard);
             int len = multipoint ? 86 : 26;
             cache = new int[len];
             initialOnActivate = new int[len];
@@ -3225,7 +3229,7 @@ namespace D65Cal {
             if (!snap.ContextVerified) {
                 throw new IOException("Contesto TV instabile durante lo snapshot iniziale.");
             }
-            SamsungClient.ValidateSignalForCalibration(snap.GammaMode, cfg.Hdr);
+            SamsungClient.ValidateSignalForCalibration(snap.GammaMode, cfg.Standard);
             for (int i = 0; i < 6; i++) {
                 string v; int iv;
                 if (!snap.Values.TryGetValue(Wb2Keys[i], out v) || !TryParseInt(v, out iv)) {
@@ -3347,6 +3351,10 @@ namespace D65Cal {
         // Strict fail-closed validator: verifies a reloaded SHA-256 backup contains valid in-range originals
         // for EVERY modifiable parameter of every enabled calibration stage (plus completeness & signal match).
         public static void ValidateBackupCompleteForCalibration(TvBackupRecord b, CalibrationOptions opts, bool isHdr, bool multipoint) {
+            ValidateBackupCompleteForCalibration(b, opts, isHdr ? SignalStandard.Hdr10 : SignalStandard.Sdr, multipoint);
+        }
+
+        public static void ValidateBackupCompleteForCalibration(TvBackupRecord b, CalibrationOptions opts, SignalStandard signal, bool multipoint) {
             if (b == null || b.Values == null) {
                 throw new InvalidOperationException("AutoCal BLOCCATA · backup originale assente o vuoto.");
             }
@@ -3367,7 +3375,7 @@ namespace D65Cal {
                 }
             }
             string gm = !string.IsNullOrEmpty(b.GammaMode) ? b.GammaMode : (b.Values.ContainsKey("gammaMode") ? b.Values["gammaMode"] : "");
-            SamsungClient.ValidateSignalForCalibration(gm, isHdr);
+            SamsungClient.ValidateSignalForCalibration(gm, signal);
 
             bool needEotf = opts == null || opts.RunEotf;
             bool needWb2 = opts == null || opts.RunWb2;
@@ -3405,7 +3413,7 @@ namespace D65Cal {
             };
 
             if (needEotf) {
-                checkIntSpec(isHdr ? "gamma.ST2084" : "gamma.BT1886");
+                checkIntSpec(SamsungClient.GammaKeyForSignal(signal));
                 checkIntSpec("brightness");
             }
             if (needWb2) {
@@ -3500,7 +3508,7 @@ namespace D65Cal {
                 }
             };
             if (needEotf) {
-                preCheckInt(cfg.Hdr ? "gamma.ST2084" : "gamma.BT1886");
+                preCheckInt(SamsungClient.GammaKeyForSignal(cfg.Standard));
                 preCheckInt("brightness");
             }
             if (needWb2) {
@@ -3520,7 +3528,7 @@ namespace D65Cal {
                 if (!string.Equals(liveCtx, tvContext, StringComparison.OrdinalIgnoreCase)) {
                     throw new IOException("Contesto TV cambiato prima dell'avvio veloce (" + tvContext + " → " + liveCtx + ").");
                 }
-                SamsungClient.ValidateSignalForCalibration(gammaMode, cfg.Hdr);
+                SamsungClient.ValidateSignalForCalibration(gammaMode, cfg.Standard);
 
                 string ctxDirFast = SamsungClient.BuildContextBackupFolder(tvSignalMode, inputSource, pictureMode);
                 string reusedPath;
@@ -3565,7 +3573,7 @@ namespace D65Cal {
             if (!fullSnap.ContextVerified || !string.Equals(fullSnap.Context, tvContext, StringComparison.OrdinalIgnoreCase)) {
                 throw new IOException("Contesto TV instabile durante il backup integrale pre-AutoCal.");
             }
-            SamsungClient.ValidateSignalForCalibration(fullSnap.GammaMode, cfg.Hdr);
+            SamsungClient.ValidateSignalForCalibration(fullSnap.GammaMode, cfg.Standard);
 
             // Step 5: Save & SHA-256 verify final definitive integral backup to BOTH session journal AND context-separated archive
             bool complete = fullSnap.ContextVerified &&
@@ -3589,7 +3597,7 @@ namespace D65Cal {
                 throw new InvalidOperationException("AutoCal bloccata. Backup incompleto. Verificare " +
                     string.Join(", ", SamsungClient.ComputeMissingExpectedControls(verifiedRec)));
             }
-            ValidateBackupCompleteForCalibration(verifiedRec, opts, cfg.Hdr, multipoint);
+            ValidateBackupCompleteForCalibration(verifiedRec, opts, cfg.Standard, multipoint);
             if (opts != null && opts.ConfirmBaseline != null)
                 BeginContinuity(ctxDir, verifiedRec, opts.ConfirmBaseline, log);
             tv.PersistVerifiedBackup(finalRec, Path.Combine(ctxDir, "latest-pre-autocal.json"));

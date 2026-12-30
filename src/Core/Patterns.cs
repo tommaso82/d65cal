@@ -74,9 +74,12 @@ namespace D65Cal {
             V xyzD50 = new V(BabelColorD50[index, 0], BabelColorD50[index, 1], BabelColorD50[index, 2]).ToXYZ();
             V xyzD65 = Science.BradfordD50ToD65.Apply(xyzD50) * refWhite;
             V rawRgb = c.Inverse.Apply(xyzD65);
-            bool clipped = rawRgb.Min < -1e-6 || (!c.Hdr && rawRgb.Max > c.EffectiveWhite * 1.0001) || (c.Hdr && rawRgb.Max > 10000.0);
+            bool clipped = rawRgb.Min < -1e-6
+                || (c.IsSdr && rawRgb.Max > c.EffectiveWhite * 1.0001)
+                || (c.IsHdr10 && rawRgb.Max > 10000.0)
+                || (c.IsHlg && rawRgb.Max > c.EffectiveHlgWhite * 1.0001);
             V rgbLin = rawRgb.Map(v => Math.Max(0.0, v));
-            var patch = new Patch(c, "CC " + (index + 1), rgbLin.Map(c.Encode).Map(c.Code), false);
+            var patch = new Patch(c, "CC " + (index + 1), c.EncodeRgb(rgbLin).Map(c.Code), false);
             patch.OutOfGamutClipped = clipped;
             return patch;
         }
@@ -97,7 +100,7 @@ namespace D65Cal {
             string space = wide ? "2020 " : (c.Hdr ? "P3 " : "709 ");
             string lvlText = !string.IsNullOrEmpty(levelTag) ? levelTag : level.ToString("0.#", CultureInfo.InvariantCulture) + "n";
             string label = space + Six[i] + " " + Math.Round(sat * 100.0).ToString(CultureInfo.InvariantCulture) + "% · " + lvlText;
-            var patch = new Patch(c, label, rgb.Map(c.Encode).Map(c.Code), false, i);
+            var patch = new Patch(c, label, c.EncodeRgb(rgb).Map(c.Code), false, i);
             patch.PrimarySweep = (wide || !c.Hdr) && sat >= 0.999 && i < 3 && string.IsNullOrEmpty(levelTag);
             patch.OutOfGamutClipped = clipped;
             return patch;
@@ -105,7 +108,8 @@ namespace D65Cal {
 
         // Standard 75% stimulus (exact 191 Full / 180 Limited in SDR; 75% of HDR diffuse white in HDR10)
         public static Patch Colour75(Setup c, int i, double sat, bool wide = false) {
-            double level = c.Hdr ? c.HdrDiffuseWhite * 0.75 : c.Decode(0.75);
+            double level = c.IsHdr10 ? c.HdrDiffuseWhite * 0.75
+                : (c.IsHlg ? c.ColorReferenceLevel * 0.75 : c.Decode(0.75));
             return Colour(c, i, sat, level, wide, "75%st");
         }
 

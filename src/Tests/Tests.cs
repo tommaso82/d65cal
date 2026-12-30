@@ -2518,7 +2518,7 @@ namespace D65Cal {
         }
 
         // Reusable stateful strict mock Samsung Q90T with fine-grained fault injection for pre-AutoCal safety testing.
-        sealed class FaultableMockQ90T {
+        internal sealed class FaultableMockQ90T {
             public readonly Fields Store;
             public readonly Dictionary<string, int[]> Wb20 = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<string, int[]> Cms = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
@@ -3847,6 +3847,33 @@ namespace D65Cal {
                     V a = new V(double.Parse(t[1], inv), double.Parse(t[2], inv), double.Parse(t[3], inv));
                     V b = new V(double.Parse(t[4], inv), double.Parse(t[5], inv), double.Parse(t[6], inv));
                     Console.WriteLine(Science.ITP(a, b).ToString("G17", inv));
+                } else if (op == "ITPPARTS") {
+                    V a = new V(double.Parse(t[1], inv), double.Parse(t[2], inv), double.Parse(t[3], inv));
+                    V b = new V(double.Parse(t[4], inv), double.Parse(t[5], inv), double.Parse(t[6], inv));
+                    double deI, deC;
+                    double itp = Science.ItpComponents(a, b, out deI, out deC);
+                    Console.WriteLine(string.Format(inv, "{0:G17}\t{1:G17}\t{2:G17}", itp, deI, deC));
+                } else if (op == "HLG") {
+                    int code = int.Parse(t[1], inv);
+                    double lw = double.Parse(t[2], inv);
+                    double lb = double.Parse(t[3], inv);
+                    double gIn = double.Parse(t[4], inv);
+                    double g = gIn <= 0.0 ? double.NaN : gIn;
+                    double gUsed = double.IsNaN(g) ? Science.HlgSystemGamma(lw) : g;
+                    double e = code / 1023.0;
+                    double nits = Science.HlgEotf(e, lw, lb, g);
+                    double back = Science.HlgEotfInverse(nits, lw, lb, g);
+                    Console.WriteLine(string.Format(inv, "{0:G17}\t{1:G17}\t{2:G17}", nits, back, gUsed));
+                } else if (op == "HLGRGB") {
+                    V rgb = new V(double.Parse(t[1], inv), double.Parse(t[2], inv), double.Parse(t[3], inv));
+                    double lw = double.Parse(t[4], inv);
+                    double lb = double.Parse(t[5], inv);
+                    double gIn = double.Parse(t[6], inv);
+                    double g = gIn <= 0.0 ? double.NaN : gIn;
+                    V fd = Science.HlgEotf(rgb, lw, lb, g);
+                    V back = Science.HlgEotfInverse(fd, lw, lb, g);
+                    Console.WriteLine(string.Format(inv, "{0:G17}\t{1:G17}\t{2:G17}\t{3:G17}\t{4:G17}\t{5:G17}",
+                        fd.X, fd.Y, fd.Z, back.X, back.Y, back.Z));
                 } else if (op == "PQ") {
                     int code = int.Parse(t[1], inv);
                     double e = code / 1023.0;
@@ -4515,6 +4542,7 @@ namespace D65Cal {
                 AutoCalIsolationTests();
                 BenchHardeningQ90tLiveTests();
                 DlnaTests.Run(Assert);
+                HlgTests.Run(Assert);
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
                     foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {

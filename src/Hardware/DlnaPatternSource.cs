@@ -461,9 +461,10 @@ namespace D65Cal {
             Bt2020Ycbcr.SignalToYcbcr10(V.Grey(bgSig), out bgY, out bgCb, out bgCr);
 
             string x265 = BuildX265Params(cfg, p);
+            string sigTag = cfg.IsHlg ? ("HLG-" + cfg.DlnaHlgSignaling) : (cfg.IsHdr10 ? "HDR10" : "SDR");
             string keyRaw = string.Format(CultureInfo.InvariantCulture,
                 "v1|{0}|{1:F2}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}",
-                cfg.Hdr ? "HDR10" : "SDR", p.Area, p.BorderGuard ? 1 : 0,
+                sigTag, p.Area, p.BorderGuard ? 1 : 0,
                 fgY, fgCb, fgCr, bgY, bgCb, bgCr, x265);
             string keyHash = Sha256Hex(keyRaw);
 
@@ -548,7 +549,13 @@ namespace D65Cal {
 
         public static string BuildX265Params(Setup cfg, Patch p) {
             string common = "qp=4:bframes=0:scenecut=0:open-gop=0:repeat-headers=1:aud=1:range=limited";
-            if (cfg.Hdr) {
+            if (cfg.IsHlg) {
+                if (cfg.DlnaHlgSignaling == HlgSignalingMode.DvbCompatAtcSei) {
+                    return common + ":colorprim=bt2020:colormatrix=bt2020nc:transfer=bt2020-10:atc-sei=18";
+                }
+                return common + ":colorprim=bt2020:colormatrix=bt2020nc:transfer=arib-std-b67";
+            }
+            if (cfg.IsHdr10) {
                 int masterNits = Math.Max(1, p.Master);
                 int cll = Math.Max(1, p.CLL);
                 int fall = Math.Max(1, Math.Min(cll, p.Fall));
