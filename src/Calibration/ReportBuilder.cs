@@ -32,6 +32,7 @@ namespace D65Cal {
         public CmsRun Cms;
         public NitRun NitRun;
         public DomainVerificationResult CandidateGate;
+        public DiscoveryReport Discovery;
         public string ReviewDecision;
         internal void RebasePre(List<Reading> rows) { series["Prima"] = new List<Reading>(rows); }
         public string LutSessionSummary = "";
@@ -48,7 +49,7 @@ namespace D65Cal {
 
         public Report(Setup setup, string job) {
             c = setup;
-            Name = (c.Hardware ? "MISURA-" : "SIM-") + (c.Hdr ? "HDR-" : "SDR-")
+            Name = (c.Hardware ? "MISURA-" : "SIM-") + (c.IsHlg ? "HLG-" : (c.IsHdr10 ? "HDR10-" : "SDR-"))
                 + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture) + "-"
                 + Guid.NewGuid().ToString("N").Substring(0, 5);
             folder = Local.Folder(Archive + "\\" + Name);
@@ -58,7 +59,7 @@ namespace D65Cal {
             raw = Writer("campioni.csv");
             raw.WriteLine("id,replica,X,Y,Z");
             table.WriteLine("id,fase,stimolo,R,G,B,area_pct,sfondo,master_nit,MaxCLL,MaxFALL,Xrif,Yrif,Zrif,X,Y,Z,x,y,sdX,sdY,sdZ,deltaE,rumoreDE,errore_nit,errore_pct,gamma,CCT_K,Duv,roll_off,gamut_clip,valido,R_pct,G_pct,B_pct,delta_raggio_uv,stato,consiglio,qualita,foto_valido,croma_valido,gamma_target,oltre_MaxCLL,origine_nero");
-            Log(job + " | " + c.Context + (c.Hdr ? "" : " | " + c.GammaShortLabel) + " | " + Name);
+            Log(job + " | " + c.Context + (c.IsHlg ? " | HLG γ=" + c.EffectiveHlgGamma.ToString("F2", CultureInfo.InvariantCulture) : (c.IsHdr10 ? "" : " | " + c.GammaShortLabel)) + " | " + Name);
         }
 
         StreamWriter Writer(string name) {
@@ -96,14 +97,14 @@ namespace D65Cal {
             }
             table.WriteLine(ResultCsv(
                 id, phase, p.Name, p.Codes.X, p.Codes.Y, p.Codes.Z, p.Area, p.Back,
-                c.Hdr ? p.Master : 0, c.Hdr ? p.CLL : 0, c.Hdr ? p.Fall : 0,
+                c.IsHdr10 ? p.Master : 0, c.IsHdr10 ? p.CLL : 0, c.IsHdr10 ? p.Fall : 0,
                 p.Target.X, p.Target.Y, p.Target.Z, r.XYZ.X, r.XYZ.Y, r.XYZ.Z, r.xyY.X, r.xyY.Y,
                 r.Deviation.X, r.Sigma, r.Deviation.Z, double.IsNaN(r.Delta) ? null : (object)r.Delta, r.Noise, r.XYZ.Y - p.Target.Y,
                 r.Relative, double.IsNaN(r.Gamma) ? null : (object)r.Gamma, r.Temperature, r.Duv, r.RollOff ? 1 : 0, r.GamutClipped ? 1 : 0, r.IsStatisticValid ? 1 : 0,
                 r.Balance.X, r.Balance.Y, r.Balance.Z,
                 r.RadialError, r.Flag, r.Advice,
                 r.Quality.ToString(), r.IsPhotometricValid ? 1 : 0, r.IsChromaticValid ? 1 : 0,
-                c.Hdr ? "PQ" : (c.IsBt1886 ? "BT.1886" : c.EffectiveGamma.ToString("F2", CultureInfo.InvariantCulture)), r.AboveMaxCLL, r.BlackSource));
+                c.IsHlg ? ("HLG(" + c.EffectiveHlgGamma.ToString("F2", CultureInfo.InvariantCulture) + ")") : (c.IsHdr10 ? "PQ" : (c.IsBt1886 ? "BT.1886" : c.EffectiveGamma.ToString("F2", CultureInfo.InvariantCulture))), r.AboveMaxCLL, r.BlackSource));
 
             if (phase.StartsWith("Prova") || phase == "Base" || phase == "Conferma" || phase.StartsWith("ADIO ") || phase == "Ancoraggio Post") return;
             // Preserve a rejected CMS series separately when the WB-only fallback
@@ -187,6 +188,12 @@ namespace D65Cal {
                         new JavaScriptSerializer().Serialize(DomainVerification.ToDto()));
                 } catch { }
             }
+            if (Discovery != null) {
+                try {
+                    Local.VerifiedOverwrite(FileName("discovery.json"),
+                        new JavaScriptSerializer().Serialize(Discovery.ToDto()));
+                } catch (Exception ex) { Log("Esportazione Discovery fallita · " + ex.Message); }
+            }
             var inv = CultureInfo.InvariantCulture;
             var b = new StringBuilder();
             b.Append("<!doctype html><html lang='it'><head><meta charset='utf-8'><title>D65Cal · " + Html(Name) + "</title><style>");
@@ -206,19 +213,35 @@ namespace D65Cal {
 
             b.Append("<div class='card'><span class='badge'>" + Html(status) + "</span><h1>D65Cal · " + Html(Name) + "</h1>");
             b.Append("<p style='color:#95aac0;margin:6px 0'>" + Html(c.Context + " · " + (c.Panel == "" ? "Simulatore" : c.Panel) + " · " + c.Meter + (string.IsNullOrWhiteSpace(c.Notes) ? "" : " · " + c.Notes)) + "</p>");
-            string modeSummary = c.Hdr
-                ? string.Format(inv, "BT.2020 PQ (Absolute Y) · ΔE ITP · Bianco diffuso {0:0} nit ({1})", c.HdrDiffuseWhite, Math.Abs(c.HdrDiffuseWhite - 203.0) < 1.0 ? "BT.2408" : "conservativo")
-                : string.Format(inv, "Rec.709 · ΔE2000 · {0} · {1} (W={2:F1} nit, B={3:F4} nit)",
-                    c.GammaShortLabel,
-                    NitRun != null ? "Target SDR" : c.RelativeSdr ? "Relative Y" : "Absolute Y", NitRun != null ? NitRun.Goal.Target : c.EffectiveWhite, c.EffectiveBlack);
-            b.AppendFormat(inv, "<p style='color:#7d93aa;font-size:12.5px;margin:0'>{0} · {1} · strategia {2} · repliche {3} chiaro / {4} scuro (&lt;{5:0.#} nit) · attesa {6} ms · timeout patch {7} s · intervallo prudenziale {8}–{9} cd/m² · correzione {10}</p>",
+            string modeSummary = c.IsHlg
+                ? string.Format(inv, "BT.2020 HLG (ITU-R BT.2100-2) · ΔE ITP · Lw={0:0.#} nit · Lb={1:F4} nit · γ={2:F2} ({3})",
+                    c.EffectiveHlgWhite, c.EffectiveHlgBlack, c.EffectiveHlgGamma, c.HlgAutoGamma ? "auto" : "manuale")
+                : (c.IsHdr10
+                    ? string.Format(inv, "BT.2020 PQ (Absolute Y) · ΔE ITP · Bianco diffuso {0:0} nit ({1}) · Ginocchio lineare {2:0} nit",
+                        c.HdrDiffuseWhite, Math.Abs(c.HdrDiffuseWhite - 203.0) < 1.0 ? "BT.2408" : "conservativo", c.HdrLinearPeak)
+                    : string.Format(inv, "Rec.709 · ΔE2000 · {0} · {1} (W={2:F1} nit, B={3:F4} nit)",
+                        c.GammaShortLabel,
+                        NitRun != null ? "Target SDR" : c.RelativeSdr ? "Relative Y" : "Absolute Y", NitRun != null ? NitRun.Goal.Target : c.EffectiveWhite, c.EffectiveBlack));
+            string srcSummary = c.PatternSource == PatternSourceKind.Dlna
+                ? string.Format(inv, "DLNA Live MPEG-TS ({0}:{1}{2})",
+                    string.IsNullOrWhiteSpace(c.DlnaTvIp) ? "auto" : c.DlnaTvIp.Trim(),
+                    c.DlnaPort,
+                    c.IsHlg ? " · " + c.DlnaHlgSignaling : "")
+                : "HDMI DirectX 11";
+            string bgSummary = c.BackgroundMode.ToString() + (c.WindowBorderGuard ? " + bordo nero 16px" : "");
+            b.AppendFormat(inv, "<p style='color:#7d93aa;font-size:12.5px;margin:0'>{0} · sorgente {1} · sfondo {2} · {3} · strategia {4} · repliche {5} chiaro / {6} scuro (&lt;{7:0.#} nit) · attesa {8} ms · timeout patch {9} s · intervallo prudenziale {10}–{11} cd/m² · correzione {12}</p>",
                 modeSummary,
+                Html(srcSummary),
+                Html(bgSummary),
                 c.Limited ? (c.LimitedPassthrough ? "Limited (passthrough)" : "Limited (Studio)") : "Full",
                 Html(c.StrategyLabel),
                 c.Repeat, c.DarkRepeat, c.DarkThreshold, c.Delay, c.PatchTimeoutSec, c.Floor, c.Ceiling, string.IsNullOrEmpty(c.Correction) ? "assente" : Html(c.ReportCopy().Correction));
             if (!string.IsNullOrEmpty(c.DisplayTechnology))
                 b.Append("<p>Tecnologia display · " + Html(c.DisplayTechnologyLabel) + "</p>");
-            if (!c.Hdr && c.RelativeSdr) {
+            if (c.IsHlg) {
+                b.AppendFormat(inv, "<p>Ancora HLG · Lw {0:0.#} nit ({1}) · Lb {2:F4} nit</p>",
+                    c.EffectiveHlgWhite, c.HasHlgAnchor ? "misurato" : "nominale", c.EffectiveHlgBlack);
+            } else if (!c.Hdr && c.RelativeSdr) {
                 b.Append("<p>Riferimento nero SDR · " + Html(c.BlackReferenceLabel) + "</p>");
             }
             if ((!c.Hdr && c.RelativeSdr && (c.BlackBelowFloor || c.MeasuredBlack < c.Floor)) || series.Values.Any(group => group.Any(r => r.Quality == ReadingQuality.BelowMeterFloor))) {
@@ -228,6 +251,34 @@ namespace D65Cal {
                 b.Append("<p class='" + LutSummaryClass(LutSessionSummary) + "' style='font-size:12.5px;margin:6px 0 0;font-weight:600'>" + Html(LutSessionSummary) + "</p>");
             }
             b.Append("</div>");
+
+            if (Discovery != null) {
+                var disc = Discovery;
+                b.Append("<div class='card'><h2>Discovery (0 scritture)</h2>");
+                b.Append("<p>" + Html(disc.Summary) + "</p><div class='kpis'>");
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Picco Misurato</div><div class='val'>{0}</div></div>",
+                    double.IsNaN(disc.MeasuredPeakNit) ? "—" : disc.MeasuredPeakNit.ToString("0.#", inv) + " nit");
+                b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Nero Misurato</div><div class='val'>{0}</div></div>",
+                    double.IsNaN(disc.MeasuredBlackNit) ? "—" : disc.MeasuredBlackNit.ToString("F4", inv) + " nit" + (disc.BlackBelowFloor ? " (sotto soglia)" : ""));
+                if (disc.Standard == SignalStandard.Hdr10) {
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Ginocchio Roll-Off</div><div class='val'>{0}</div></div>",
+                        double.IsNaN(disc.EstimatedRollOffKneeNit) ? "—" : "~" + disc.EstimatedRollOffKneeNit.ToString("0", inv) + " nit");
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>HdrLinearPeak Consigliato</div><div class='val good'>{0}</div></div>",
+                        double.IsNaN(disc.RecommendedLinearPeakNit) ? "—" : disc.RecommendedLinearPeakNit.ToString("0", inv) + " nit");
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>MAPE Zona Lineare</div><div class='val'>{0}</div></div>",
+                        double.IsNaN(disc.LinearZoneMapePct) ? "—" : disc.LinearZoneMapePct.ToString("F2", inv) + "%");
+                } else if (disc.Standard == SignalStandard.Hlg) {
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>γ Target (BT.2100-2)</div><div class='val'>{0}</div></div>",
+                        double.IsNaN(disc.HlgTargetGamma) ? "—" : disc.HlgTargetGamma.ToString("F2", inv));
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>γ Empirico Rilevato</div><div class='val'>{0}</div></div>",
+                        double.IsNaN(disc.HlgEmpiricalGamma) ? "—" : disc.HlgEmpiricalGamma.ToString("F2", inv));
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Diffuso 75% HLG</div><div class='val'>{0}</div></div>",
+                        double.IsNaN(disc.HlgDiffuse75Nit) ? "—" : string.Format(inv, "{0:0.#} nit ({1:F1}%)", disc.HlgDiffuse75Nit, disc.HlgDiffuse75PctOfPeak));
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Compressione 95%</div><div class='val'>{0}</div></div>",
+                        double.IsNaN(disc.HlgHighlightCompressionPct) ? "—" : disc.HlgHighlightCompressionPct.ToString("+0.0;-0.0;0.0", inv) + "%");
+                }
+                b.Append("</div></div>");
+            }
 
             if (!string.IsNullOrEmpty(ReviewDecision))
                 b.Append("<div class='card'><h2>Decisione operatore</h2>" + Html(ReviewDecision) + "</div>");
@@ -325,8 +376,11 @@ namespace D65Cal {
             if (Joint != null) {
                 var j = Joint;
                 var history = (j.Earlier ?? new List<JointRun>()).Concat(new[] {j}).ToList();
+                string probeLevelsLbl = c.IsHlg ? "30/75/100% HLG" : (c.IsHdr10 ? "10/100/hi nit" : "30/80/100%");
+                string deRmsLbl = c.IsHlg ? "ΔE ITP RMS" : (c.IsHdr10 ? "ΔE_C ITP RMS" : "ΔE00 RMS");
+                string hiAnchorLbl = c.IsHlg ? "Lw 100% nit" : (c.IsHdr10 ? "Y_hi nit" : "W100 nit");
                 b.Append("<div class='card'><h2>ADIO · selezione WB2 Multi-Scala</h2>");
-                b.Append("<p>Valori assoluti in ordine Gain R/G/B e Offset R/G/B. Sonde direzionali su 30/80/100% e verifica di curva sui 6 livelli.</p>");
+                b.Append("<p>Valori assoluti in ordine Gain R/G/B e Offset R/G/B. Sonde direzionali su " + probeLevelsLbl + " e verifica di curva sui 6 livelli.</p>");
                 b.AppendFormat(inv, "<p>Luce fissa · ricentraggi eseguiti {0}/{1} · conferme dirette {2}</p>",
                     history.Count(h => h.Experimental != null && h.Experimental.RbIndex > 0),
                     j.Experimental != null ? j.Experimental.RbLimit : 0,
@@ -339,18 +393,18 @@ namespace D65Cal {
                     b.AppendFormat(inv, "<p>{0}{1} · {2:F0} s · {3} combinazioni · {4} · {5}</p>",
                         Html(phaseLbl), Html(trLbl), sec, h.Evaluated, Html(h.Reason), Html(warnLbl));
                     foreach (var t in h.Trials.Where(x => x.Measurement != null))
-                        b.AppendFormat(inv, "<p>{0} · {1} · ΔE00 RMS previsto {2}, misurato {3:F2} · {4} · {5}</p>",
+                        b.AppendFormat(inv, "<p>{0} · {1} · {6} previsto {2}, misurato {3:F2} · {4} · {5}</p>",
                             Html(t.Source), string.Join(", ", h.Controls.Select(k => t.Measurement.State[k])),
                             t.Empirical ? "—" : t.PredictedDe.ToString("F2", inv), t.MeasuredDe,
-                            Html(t.Outcome) + (t.PredictionFailed ? " · previsione fuori tolleranza" : ""), Html(t.GuardDetail));
+                            Html(t.Outcome) + (t.PredictionFailed ? " · previsione fuori tolleranza" : ""), Html(t.GuardDetail), deRmsLbl);
                 }
                 b.Append("<h3>Ultima mappa WB2</h3>");
                 b.AppendFormat(inv, "<p>{0} · {1} configurazioni di mappatura · {2} combinazioni esaminate, incluse le rivalutazioni.</p>",
                     j.Reused ? "Pendenze della prima mappa" : "Mappa della sessione", j.MappingTrials, j.Evaluated);
                 if (j.Controls != null) b.Append("<p>Ordine delle variazioni in tacche · " + Html(string.Join(", ", j.Controls)) + "</p>");
                 if (j.Trials.Count > 0) {
-                    b.AppendFormat(inv, "<p>Stato iniziale · ΔE00 RMS {0:F2} · errore cromatico {1:F2} m-u′v′ · punteggio {2:F2}. Punteggi più bassi indicano errori minori.</p>", j.InitialDe, j.InitialUv, j.InitialScore);
-                    b.Append("<table><tr><th>Prova</th><th>Tacche</th><th>Previsto</th><th>Misurato</th><th>ΔE00 RMS</th><th>W100 nit</th><th>Esito locale</th></tr>");
+                    b.AppendFormat(inv, "<p>Stato iniziale · {3} {0:F2} · errore cromatico {1:F2} m-u′v′ · punteggio {2:F2}. Punteggi più bassi indicano errori minori.</p>", j.InitialDe, j.InitialUv, j.InitialScore, deRmsLbl);
+                    b.Append("<table><tr><th>Prova</th><th>Tacche</th><th>Previsto</th><th>Misurato</th><th>" + deRmsLbl + "</th><th>" + hiAnchorLbl + "</th><th>Esito locale</th></tr>");
                     foreach (var t in j.Trials.Where(x => x.Measurement != null))
                         b.AppendFormat(inv, "<tr><td>{0}</td><td>{1}</td><td>{2:F3}</td><td>{3:F3}</td><td>{4:F2}</td><td>{5:F2}</td><td>{6}</td></tr>",
                             Html(t.Measurement.Name), string.Join(", ", t.Delta), t.PredictedScore, t.MeasuredScore, t.MeasuredDe, t.White, Html(t.Outcome));
@@ -403,7 +457,16 @@ namespace D65Cal {
                     b.AppendFormat(inv, "<p class='warn'>Nessuna patch comune valida tra Prima ({0}/{1}) e Dopo ({2}/{3}): confronto ΔE non calcolabile.</p>",
                         cmp.PreValidCount, cmp.TotalPre, cmp.PostValidCount, cmp.TotalPost);
                 }
-                if (!c.Hdr && !double.IsNaN(PreRefWhite) && !double.IsNaN(PostRefWhite)) {
+                if (c.IsHlg && (!double.IsNaN(PreRefWhite) || !double.IsNaN(PostRefWhite))) {
+                    string blkInfo = (!double.IsNaN(PreRefBlack) && !double.IsNaN(PostRefBlack))
+                        ? string.Format(inv, " · Nero Lb: <strong>{0:F4} nit</strong> → <strong>{1:F4} nit</strong>", PreRefBlack, PostRefBlack)
+                        : "";
+                    b.AppendFormat(inv, "<p style='color:#95aac0;font-size:12.5px;margin:4px 0 0'>Ancoraggio HLG (BT.2100-2): Lw_pre = <strong>{0:F2} nit</strong> → Lw_post = <strong>{1:F2} nit</strong>{2}</p>",
+                        PreRefWhite, PostRefWhite, blkInfo);
+                } else if (c.IsHdr10 && !double.IsNaN(PreRefWhite) && !double.IsNaN(PostRefWhite)) {
+                    b.AppendFormat(inv, "<p style='color:#95aac0;font-size:12.5px;margin:4px 0 0'>Ancoraggio HDR10 (PQ diffuso {0:0} nit): Y_pre = <strong>{1:F2} nit</strong> → Y_post = <strong>{2:F2} nit</strong></p>",
+                        c.HdrDiffuseWhite, PreRefWhite, PostRefWhite);
+                } else if (!c.Hdr && !double.IsNaN(PreRefWhite) && !double.IsNaN(PostRefWhite)) {
                     double wDiff = Math.Abs(PostRefWhite - PreRefWhite) / Math.Max(1.0, PreRefWhite) * 100.0;
                     string wNote = NitRun != null ? " (bianco fisico della candidata, target fisso)" : wDiff > 2.0 ? " ⚠ (riferimenti bianco diversi del " + wDiff.ToString("F1", inv) + "%)" : " (riferimento coerente)";
                     string blkInfo = (!double.IsNaN(PreRefBlack) && !double.IsNaN(PostRefBlack))
@@ -435,8 +498,12 @@ namespace D65Cal {
                         ph.PrePureEotfMeanAbsYPct, ph.PostPureEotfMeanAbsYPct, ph.DeltaPureEotfMeanAbsYPct, dv.PassPureEotf ? "good" : "bad");
                 }
                 if (dv.GrayCount > 0) {
-                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Grigi · RMS Δu'v' (m-u'v') / ΔE</div><div class='val {4}'>{0:F2} → {1:F2} · ΔE {2:F2} → {3:F2}</div></div>",
-                        dv.PreGrayRmsUvMilli, dv.PostGrayRmsUvMilli, dv.PreGrayRmsDe, dv.PostGrayRmsDe, dv.PassGrayDomain ? "good" : "bad");
+                    string deLbl = c.IsHdr ? "ΔE ITP" : "ΔE";
+                    string chromaNote = (c.IsHdr10 && !double.IsNaN(dv.PostGrayRmsDeChroma))
+                        ? string.Format(inv, " · ΔE_C {0:F2} → {1:F2}", dv.PreGrayRmsDeChroma, dv.PostGrayRmsDeChroma)
+                        : "";
+                    b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Grigi · RMS Δu'v' (m-u'v') / {5}</div><div class='val {4}'>{0:F2} → {1:F2} · {5} {2:F2} → {3:F2}{6}</div></div>",
+                        dv.PreGrayRmsUvMilli, dv.PostGrayRmsUvMilli, dv.PreGrayRmsDe, dv.PostGrayRmsDe, dv.PassGrayDomain ? "good" : "bad", deLbl, chromaNote);
                 }
                 if (dv.ColorCount > 0) {
                     b.AppendFormat(inv, "<div class='kpi'><div class='lbl'>Colori · RMS ΔE (max)</div><div class='val {4}'>{0:F2} → {1:F2} (max {2:F2} → {3:F2})</div></div>",
@@ -487,7 +554,7 @@ namespace D65Cal {
                 b.Append("<div class='card'>");
                 b.AppendFormat(inv, "<h2>{0} · {1} · {2}/{3} validi ({4} avvisi{5})</h2>",
                     Html(pair.Key), statText, st.ValidCount, rows.Count, flagCnt, extraStat);
-                if (c.Hdr) {
+                if (c.IsHdr10) {
                     double estKnee = Metrics.EstimateHdrRollOff(rows);
                     if (!double.IsNaN(estKnee)) {
                         b.AppendFormat(inv, "<p style='color:#f59e0b;font-size:12.5px;margin:0 0 8px'>Ginocchio Roll-Off HDR stimato dalla curva misurata: <strong>~{0:0} nit</strong> (soglia attiva: {1:0} nit).</p>", estKnee, c.HdrLinearPeak);
@@ -544,7 +611,7 @@ namespace D65Cal {
         void AppendDeltaSvg(StringBuilder b, List<Reading> rows, CultureInfo inv) {
             double maxVal = Math.Max(4.0, Math.Ceiling(rows.Max(r => r.Delta)));
             double w = 520.0 / rows.Count;
-            b.Append("<svg viewBox='0 0 580 240'><text x='14' y='20' fill='#9eb3c8' font-size='12'>Errore ΔE (" + (c.Hdr ? "ITP" : "2000") + ")</text>");
+            b.Append("<svg viewBox='0 0 580 240'><text x='14' y='20' fill='#9eb3c8' font-size='12'>Errore ΔE (" + (c.IsHlg ? "ITP · HLG" : (c.IsHdr10 ? "ITP · HDR10" : "2000")) + ")</text>");
             double y15 = 210.0 - (1.5 / maxVal) * 170.0;
             double y30 = 210.0 - (3.0 / maxVal) * 170.0;
             b.AppendFormat(inv, "<line x1='42' y1='{0:F1}' x2='565' y2='{0:F1}' stroke='#34d399' stroke-dasharray='4 4' opacity='.5'/>", y15);

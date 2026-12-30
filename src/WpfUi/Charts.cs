@@ -162,7 +162,7 @@ namespace D65Cal {
             double w = ActualWidth, h = ActualHeight;
             if (w < 80 || h < 80) return;
             DrawHeader(dc, UseUv ? "CIE 1976 u'v' Chromaticity" : "CIE 1931 xy Chromaticity",
-                ZoomD65 ? "ZOOM D65" : (Cfg.Hdr ? "BT.2020 · P3-D65 · 709" : "Rec.709 · P3-D65"));
+                ZoomD65 ? "ZOOM D65" : (Cfg.IsHlg ? "HLG · BT.2020 · P3-D65" : (Cfg.IsHdr10 ? "HDR10 · BT.2020 · P3-D65" : "Rec.709 · P3-D65")));
 
             double padL = 42, padR = 14, padT = 32, padB = 22;
             double size = Math.Max(50, Math.Min(w - padL - padR, h - padT - padB));
@@ -373,7 +373,11 @@ namespace D65Cal {
             double w = ActualWidth, h = ActualHeight;
             if (w < 80 || h < 80) return;
 
-            if (Cfg.Hdr) {
+            if (Cfg.IsHlg) {
+                DrawHlgEotf(dc, w, h);
+                return;
+            }
+            if (Cfg.IsHdr10) {
                 DrawHdrPq(dc, w, h);
                 return;
             }
@@ -487,8 +491,10 @@ namespace D65Cal {
                 new Point(padL, padT + ph), new Point(padL + pw, padT));
             if (Cfg.HdrLinearPeak > Math.Pow(10.0, minE) && Cfg.HdrLinearPeak < Math.Pow(10.0, maxE)) {
                 double yKnee = sy(Cfg.HdrLinearPeak);
-                dc.DrawLine(new Pen(StudioTheme.Warn, 1.0) { DashStyle = new DashStyle(new[] { 3.0, 3.0 }, 0) },
-                    new Point(padL, yKnee), new Point(padL + pw, yKnee));
+                double xKnee = sx(Cfg.HdrLinearPeak);
+                var kneePen = new Pen(StudioTheme.Warn, 1.0) { DashStyle = new DashStyle(new[] { 3.0, 3.0 }, 0) };
+                dc.DrawLine(kneePen, new Point(padL, yKnee), new Point(padL + pw, yKnee));
+                dc.DrawLine(kneePen, new Point(xKnee, padT), new Point(xKnee, padT + ph));
                 DrawText(dc, "Roll-Off " + Cfg.HdrLinearPeak.ToString("0", CultureInfo.InvariantCulture) + "n", padL + pw - 2, yKnee - 12, 9, StudioTheme.Warn, TextAlignment.Right, false, true);
             }
 
@@ -512,6 +518,86 @@ namespace D65Cal {
             plot(prePts, true);
             plot(pts, false);
         }
+
+        void DrawHlgEotf(DrawingContext dc, double w, double h) {
+            var pts = Data.Where(r => r.P.Grey && r.XYZ.Y > 0).OrderBy(r => double.IsNaN(r.P.Ire) ? Cfg.Signal(r.P.Codes.Y) * 100.0 : r.P.Ire).ToList();
+            var prePts = PreData != null ? PreData.Where(r => r.P.Grey && r.XYZ.Y > 0).OrderBy(r => double.IsNaN(r.P.Ire) ? Cfg.Signal(r.P.Codes.Y) * 100.0 : r.P.Ire).ToList() : new List<Reading>();
+            double lw = Cfg.EffectiveHlgWhite;
+            double lb = Cfg.EffectiveHlgBlack;
+            double gamma = Cfg.EffectiveHlgGamma;
+            string badge = string.Format(CultureInfo.InvariantCulture, "Lw {0:0}n · γ {1:F2} ({2})", lw, gamma, Cfg.HlgAutoGamma ? "auto" : "man");
+            DrawHeader(dc, "HLG EOTF Tracking (BT.2100-2 cd/m²)", badge);
+
+            var all = pts.Concat(prePts).ToList();
+            if (all.Count < 2) { DrawEmpty(dc, "In attesa di misure HLG"); return; }
+
+            double minY = Math.Max(0.01, all.Min(r => r.XYZ.Y));
+            double maxY = Math.Max(lw * 1.1, all.Max(r => r.XYZ.Y));
+            double minE = Math.Floor(Math.Log10(minY));
+            double maxE = Math.Ceiling(Math.Log10(maxY));
+            double span = Math.Max(1.0, maxE - minE);
+            double padL = 48, padR = 16, padT = 34, padB = 22;
+            double pw = Math.Max(40, w - padL - padR), ph = Math.Max(40, h - padT - padB);
+            Func<double, double> sx = pct => padL + Science.Clamp(pct, 0.0, 100.0) / 100.0 * pw;
+            Func<double, double> sy = v => padT + ph - (Math.Log10(Math.Max(Math.Pow(10.0, minE), v)) - minE) / span * ph;
+
+            var gp = new Pen(StudioTheme.ChartGrid, 1);
+            for (double e = minE; e <= maxE; e += 1.0) {
+                double val = Math.Pow(10.0, e);
+                dc.DrawLine(gp, new Point(padL, sy(val)), new Point(padL + pw, sy(val)));
+                string lbl = val >= 1 ? val.ToString("0", CultureInfo.InvariantCulture) : val.ToString("G3", CultureInfo.InvariantCulture);
+                DrawText(dc, lbl, padL - 6, sy(val) - 5.5, 9.5, StudioTheme.TextMuted, TextAlignment.Right, false, true);
+            }
+            foreach (int pct in new[] { 0, 25, 50, 75, 100 }) {
+                double x = sx(pct);
+                dc.DrawLine(gp, new Point(x, padT), new Point(x, padT + ph));
+                DrawText(dc, pct + "%", x, padT + ph + 4, 9.5, StudioTheme.TextMuted, TextAlignment.Center, false, true);
+            }
+
+            // 75% HLG diffuse white vertical marker
+            double x75 = sx(75.0);
+            dc.DrawLine(new Pen(StudioTheme.Warn, 1.0) { DashStyle = new DashStyle(new[] { 3.0, 3.0 }, 0) },
+                new Point(x75, padT), new Point(x75, padT + ph));
+            DrawText(dc, "75% diff.", x75 - 3, padT + 2, 9, StudioTheme.Warn, TextAlignment.Right, false, true);
+
+            // Theoretical BT.2100-2 HLG EOTF reference curve
+            var refGeo = new StreamGeometry();
+            using (var gc = refGeo.Open()) {
+                const int steps = 50;
+                for (int i = 0; i <= steps; i++) {
+                    double e = i / (double)steps;
+                    double y = Math.Max(Math.Pow(10.0, minE), Science.HlgEotf(e, lw, lb, gamma));
+                    var pt = new Point(sx(e * 100.0), sy(y));
+                    if (i == 0) gc.BeginFigure(pt, false, false); else gc.LineTo(pt, true, false);
+                }
+            }
+            refGeo.Freeze();
+            dc.DrawGeometry(null, new Pen(StudioTheme.TargetGold, 1.5) { DashStyle = new DashStyle(new[] { 5.0, 3.0 }, 0) }, refGeo);
+
+            Action<List<Reading>, bool> plot = (list, isPre) => {
+                if (list.Count == 0) return;
+                var pen = new Pen(isPre ? StudioTheme.TextMuted : StudioTheme.Accent, isPre ? 1.2 : 2.1);
+                if (isPre) pen.DashStyle = new DashStyle(new[] { 3.0, 3.0 }, 0);
+                if (list.Count >= 2) {
+                    var g = new StreamGeometry();
+                    using (var gc = g.Open()) {
+                        for (int i = 0; i < list.Count; i++) {
+                            double xp = double.IsNaN(list[i].P.Ire) ? Cfg.Signal(list[i].P.Codes.Y) * 100.0 : list[i].P.Ire;
+                            var pt = new Point(sx(xp), sy(list[i].XYZ.Y));
+                            if (i == 0) gc.BeginFigure(pt, false, false); else gc.LineTo(pt, true, false);
+                        }
+                    }
+                    g.Freeze();
+                    dc.DrawGeometry(null, pen, g);
+                }
+                foreach (var r in list) {
+                    double xp = double.IsNaN(r.P.Ire) ? Cfg.Signal(r.P.Codes.Y) * 100.0 : r.P.Ire;
+                    dc.DrawEllipse(isPre ? StudioTheme.TextMuted : StudioTheme.Accent, null, new Point(sx(xp), sy(r.XYZ.Y)), 3.0, 3.0);
+                }
+            };
+            plot(prePts, true);
+            plot(pts, false);
+        }
     }
 
     // 4) ΔE Bar Chart (synchronizes with RgbBalanceChart)
@@ -529,7 +615,7 @@ namespace D65Cal {
                     : string.Format(CultureInfo.InvariantCulture, "Avg {0:F2} · Max {1:F2}{2}",
                         s.Avg, s.Max,
                         s.ValidCount < rows.Count ? string.Format(CultureInfo.InvariantCulture, " ({0}/{1} validi)", s.ValidCount, rows.Count) : ""));
-            DrawHeader(dc, (GreyOnly ? "Grayscale " : "") + (Cfg.Hdr ? "DeltaE ITP" : "DeltaE 2000"), badge);
+            DrawHeader(dc, (GreyOnly ? "Grayscale " : "") + (Cfg.IsHlg ? "DeltaE ITP (HLG)" : (Cfg.IsHdr10 ? "DeltaE ITP (HDR10)" : "DeltaE 2000")), badge);
 
             if (rows.Count == 0) { DrawEmpty(dc, "Nessuna misura ΔE"); return; }
 
@@ -577,7 +663,7 @@ namespace D65Cal {
                         new Rect(bx + (step - bw) * 0.5, padT + ph - bh, bw, bh));
                 }
                 if (GreyOnly && i % lblStep == 0) {
-                    DrawText(dc, r.P.Name.Replace(" nit", ""), bx + step * 0.5, padT + ph + 4, 9.5, StudioTheme.TextMuted, TextAlignment.Center, false, true);
+                    DrawText(dc, r.P.Name.Replace(" nit", "").Replace("HLG ", ""), bx + step * 0.5, padT + ph + 4, 9.5, StudioTheme.TextMuted, TextAlignment.Center, false, true);
                 }
             }
         }

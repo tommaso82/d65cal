@@ -33,6 +33,8 @@ namespace D65Cal {
         internal static string BlockReason(Setup cfg, bool paired, bool unlocked) {
             if (cfg.PatternOnly) return "Solo pattern. In Meter seleziona la sonda oppure il simulatore.";
             if (!cfg.Hardware) return null;
+            if (cfg.IsHlg && cfg.PatternSource != PatternSourceKind.Dlna)
+                return "HLG richiede sorgente DLNA Live MPEG-TS in Source (DX11 HDMI non supporta HLG).";
             if (!paired) return "Associa il televisore in Display.";
             if (!unlocked) return "Abilita la scrittura in Display per usare il televisore.";
             return null;

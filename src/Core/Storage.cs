@@ -20,6 +20,60 @@ namespace D65Cal {
         public string Spyder2024Technology = "l";
         public string SdrGammaMode = "";
         public double SdrGammaValue = Setup.DefaultCustomGamma;
+        public string PatternSource = "Dx11";
+        public int DlnaPort = 8765;
+        public int DlnaOsdSettleMs = 4000;
+        public int DlnaRelTimeMarginMs = 500;
+        public int DlnaFallbackBufferMs = 4000;
+        public string DlnaHlgSignaling = "VuiAribStdB67";
+        public string FfmpegPath = "";
+        public string BackgroundMode = "Black";
+        public bool WindowBorderGuard = false;
+        public double HlgNominalPeak = 1000.0;
+        public bool HlgAutoGamma = true;
+        public double HlgGammaOverride = 1.2;
+
+        public PatternSourceKind ResolvePatternSource() {
+            return string.Equals((PatternSource ?? "").Trim(), "Dlna", StringComparison.OrdinalIgnoreCase)
+                ? PatternSourceKind.Dlna : PatternSourceKind.Dx11;
+        }
+
+        public HlgSignalingMode ResolveHlgSignaling() {
+            return string.Equals((DlnaHlgSignaling ?? "").Trim(), "DvbCompatAtcSei", StringComparison.OrdinalIgnoreCase)
+                ? HlgSignalingMode.DvbCompatAtcSei : HlgSignalingMode.VuiAribStdB67;
+        }
+
+        public PatternBackgroundMode ResolveBackgroundMode() {
+            PatternBackgroundMode mode;
+            if (!string.IsNullOrWhiteSpace(BackgroundMode) && Enum.TryParse(BackgroundMode.Trim(), true, out mode)
+                && Enum.IsDefined(typeof(PatternBackgroundMode), mode)) {
+                return mode;
+            }
+            return PatternBackgroundMode.Black;
+        }
+
+        public void ApplyTo(Setup s) {
+            if (s == null) return;
+            s.PatternSource = ResolvePatternSource();
+            s.DlnaPort = (DlnaPort >= 1024 && DlnaPort <= 65535) ? DlnaPort : 8765;
+            s.DlnaOsdSettleMs = Math.Max(0, Math.Min(30000, DlnaOsdSettleMs));
+            s.DlnaRelTimeMarginMs = Math.Max(0, Math.Min(10000, DlnaRelTimeMarginMs));
+            s.DlnaFallbackBufferMs = Math.Max(500, Math.Min(20000, DlnaFallbackBufferMs));
+            s.DlnaHlgSignaling = ResolveHlgSignaling();
+            s.FfmpegPath = FfmpegPath ?? "";
+            s.BackgroundMode = ResolveBackgroundMode();
+            s.Constant = s.BackgroundMode == PatternBackgroundMode.ConstantAplSignal
+                || s.BackgroundMode == PatternBackgroundMode.ConstantAplLinear;
+            s.WindowBorderGuard = WindowBorderGuard;
+            s.HlgNominalPeak = (HlgNominalPeak >= 100.0 && HlgNominalPeak <= 10000.0 && !double.IsNaN(HlgNominalPeak) && !double.IsInfinity(HlgNominalPeak))
+                ? HlgNominalPeak : 1000.0;
+            s.HlgAutoGamma = HlgAutoGamma;
+            s.HlgGammaOverride = (double.IsNaN(HlgGammaOverride) || double.IsInfinity(HlgGammaOverride) || HlgGammaOverride <= 0.0)
+                ? 1.2 : Science.Clamp(HlgGammaOverride, 0.80, 2.00);
+            if (string.IsNullOrWhiteSpace(s.DlnaTvIp) && !string.IsNullOrWhiteSpace(TvIp)) {
+                s.DlnaTvIp = TvIp.Trim();
+            }
+        }
 
         public double ResolveSdrGamma() {
             if (string.Equals((SdrGammaMode ?? "").Trim(), GammaModePower, StringComparison.OrdinalIgnoreCase)) {
@@ -66,6 +120,20 @@ namespace D65Cal {
                         if (p.CorrectionPath == null) p.CorrectionPath = "";
                         if (p.SdrGammaMode == null) p.SdrGammaMode = "";
                         p.SdrGammaValue = Setup.ClampCustomGamma(p.SdrGammaValue);
+                        if (p.PatternSource == null) p.PatternSource = "Dx11";
+                        p.DlnaPort = (p.DlnaPort >= 1024 && p.DlnaPort <= 65535) ? p.DlnaPort : 8765;
+                        p.DlnaOsdSettleMs = Math.Max(0, Math.Min(30000, p.DlnaOsdSettleMs));
+                        p.DlnaRelTimeMarginMs = Math.Max(0, Math.Min(10000, p.DlnaRelTimeMarginMs));
+                        p.DlnaFallbackBufferMs = Math.Max(500, Math.Min(20000, p.DlnaFallbackBufferMs));
+                        if (p.DlnaHlgSignaling == null) p.DlnaHlgSignaling = "VuiAribStdB67";
+                        if (p.FfmpegPath == null) p.FfmpegPath = "";
+                        if (p.BackgroundMode == null) p.BackgroundMode = "Black";
+                        if (double.IsNaN(p.HlgNominalPeak) || double.IsInfinity(p.HlgNominalPeak) || p.HlgNominalPeak < 100.0 || p.HlgNominalPeak > 10000.0)
+                            p.HlgNominalPeak = 1000.0;
+                        if (double.IsNaN(p.HlgGammaOverride) || double.IsInfinity(p.HlgGammaOverride) || p.HlgGammaOverride <= 0.0)
+                            p.HlgGammaOverride = 1.2;
+                        else
+                            p.HlgGammaOverride = Science.Clamp(p.HlgGammaOverride, 0.80, 2.00);
                         return p;
                     }
                 }
@@ -97,6 +165,26 @@ namespace D65Cal {
             double norm = Setup.NormalizeGamma(gamma);
             p.SdrGammaMode = norm > 0.0 ? GammaModePower : GammaModeBt1886;
             p.SdrGammaValue = norm > 0.0 ? norm : Setup.ClampCustomGamma(customValue);
+            p.Save(customPath);
+        }
+
+        public static void SaveExtendedFromSetup(Setup s, string customPath = null) {
+            if (s == null) return;
+            var p = Load(customPath);
+            p.PatternSource = s.PatternSource == PatternSourceKind.Dlna ? "Dlna" : "Dx11";
+            p.DlnaPort = (s.DlnaPort >= 1024 && s.DlnaPort <= 65535) ? s.DlnaPort : 8765;
+            p.DlnaOsdSettleMs = Math.Max(0, Math.Min(30000, s.DlnaOsdSettleMs));
+            p.DlnaRelTimeMarginMs = Math.Max(0, Math.Min(10000, s.DlnaRelTimeMarginMs));
+            p.DlnaFallbackBufferMs = Math.Max(500, Math.Min(20000, s.DlnaFallbackBufferMs));
+            p.DlnaHlgSignaling = s.DlnaHlgSignaling == HlgSignalingMode.DvbCompatAtcSei ? "DvbCompatAtcSei" : "VuiAribStdB67";
+            p.FfmpegPath = s.FfmpegPath ?? "";
+            p.BackgroundMode = s.BackgroundMode.ToString();
+            p.WindowBorderGuard = s.WindowBorderGuard;
+            p.HlgNominalPeak = (s.HlgNominalPeak >= 100.0 && s.HlgNominalPeak <= 10000.0 && !double.IsNaN(s.HlgNominalPeak) && !double.IsInfinity(s.HlgNominalPeak))
+                ? s.HlgNominalPeak : 1000.0;
+            p.HlgAutoGamma = s.HlgAutoGamma;
+            p.HlgGammaOverride = (double.IsNaN(s.HlgGammaOverride) || double.IsInfinity(s.HlgGammaOverride) || s.HlgGammaOverride <= 0.0)
+                ? 1.2 : Science.Clamp(s.HlgGammaOverride, 0.80, 2.00);
             p.Save(customPath);
         }
 

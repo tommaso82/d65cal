@@ -39,6 +39,10 @@ namespace D65Cal {
         public Action OnTvTestWrite;
         public Action OnTvRestore;
         public Action OnMeasureSdrAnchor;
+        public Action OnMeasureHlgAnchor;
+        public Action OnRunDiscovery;
+        public Action OnTestDlnaPattern;
+        public Action OnDlnaOrTargetPrefsChanged;
         public Action OnSignalAudit;
         public Action OnTestChroma444;
         public Action OnTestClipping;
@@ -53,16 +57,19 @@ namespace D65Cal {
         public StackPanel TechnologyPanel;
         public TextBlock OemTitle;
         public Button BrowseCorrection;
-        public ComboBox CbMeter, CbCcss, CbSignal, CbDisplay, CbRange, CbGamma, CbHdrDiffuse, CbStrategy;
+        public ComboBox CbMeter, CbCcss, CbSignal, CbPatternSource, CbDlnaHlgSignaling, CbWindowSize, CbBgMode, CbDisplay, CbRange, CbGamma, CbHdrDiffuse, CbStrategy;
         public ComboBox CbDdcWb20Interval, CbDdcCmsAxis;
-        public CheckBox ChkPersistent, ChkConstApl, ChkRelativeSdr, ChkManualBlack, ChkRetryInstable, ChkTempLinearLut;
-        public TextBlock TxtOem, TxtCcssStatus, TxtTvStatus, TxtTvSafety, TxtDdcMode, TxtSdrAnchor;
-        public TextBox TbTvIp, TbArea, TbDelay, TbRepeat, TbDarkRepeat, TbDarkThreshold, TbPatchTimeout, TbWhite, TbBlack, TbCustomGamma, TbMaster, TbCll, TbFall, TbHdrKnee;
+        public CheckBox ChkPersistent, ChkConstApl, ChkWindowBorderGuard, ChkHlgAutoGamma, ChkRelativeSdr, ChkManualBlack, ChkRetryInstable, ChkTempLinearLut;
+        public TextBlock TxtOem, TxtCcssStatus, TxtSourceWarning, TxtTvStatus, TxtTvSafety, TxtDdcMode, TxtSdrAnchor, TxtHlgAnchor;
+        public TextBox TbTvIp, TbDlnaIp, TbDlnaPort, TbDlnaOsdSettle, TbDlnaRelTimeMargin, TbDlnaFallbackBuffer, TbFfmpegPath;
+        public TextBox TbArea, TbDelay, TbRepeat, TbDarkRepeat, TbDarkThreshold, TbPatchTimeout, TbWhite, TbBlack, TbCustomGamma, TbMaster, TbCll, TbFall, TbHdrKnee, TbHlgNominalPeak, TbHlgGammaOverride;
         public TextBox TbFloor, TbCeiling, TbBg, TbApl, TbLimit, TbInput, TbMode, TbNotes;
         public TextBox TbManR, TbManG, TbManB;
         public Button BtnTvVerify, BtnTvPair, BtnTvRead, BtnTvFullGrids, BtnTvBackup, BtnTvUnlock, BtnTvTestWrite, BtnTvRestore, BtnApplyTargets;
-        public StackPanel SpTvAudit, SpDdcBody, SpSignalAudit, SpCustomGamma;
+        public Button BtnTestDlna, BtnHdrPreset1000, BtnHdrPreset4000, BtnHdrPreset10000, BtnDiscoveryHdr10, BtnDiscoveryHlg, BtnMeasureHlgAnchor, BtnClearHlgAnchor;
+        public StackPanel SpTvAudit, SpDdcBody, SpSignalAudit, SpCustomGamma, SpDx11Section, SpDlnaSection;
         public double LastCustomGamma = Setup.DefaultCustomGamma;
+        static readonly int[] WindowSizePresets = { 2, 5, 10, 18, 25, 50, 100 };
 
         readonly Setup cfg;
         bool suppressingEvents;
@@ -247,15 +254,48 @@ namespace D65Cal {
             CbSignal = new ComboBox();
             CbSignal.Items.Add("SDR · Rec.709 (8 bit)");
             CbSignal.Items.Add("HDR10 · PQ ST.2084 / BT.2020 (10 bit)");
+            CbSignal.Items.Add("HLG · ITU-R BT.2100-2 / BT.2020 (10 bit)");
             CbSignal.SelectedIndex = 0;
             CbSignal.SelectionChanged += (s, e) => {
                 if (suppressingEvents) return;
-                bool hdr = CbSignal.SelectedIndex == 1;
-                if (cfg.Hdr != hdr) { cfg.Hdr = hdr; if (OnSetupChanged != null) OnSetupChanged(); }
+                SignalStandard std = (SignalStandard)Math.Max(0, Math.Min(2, CbSignal.SelectedIndex));
+                if (cfg.Standard != std) {
+                    cfg.Standard = std;
+                    UpdateSourceVisibility();
+                    if (OnSetupChanged != null) OnSetupChanged();
+                }
             };
             sp.Children.Add(CbSignal);
 
-            sp.Children.Add(Sec("Uscita HDMI (DirectX 11)"));
+            sp.Children.Add(Sec("Generatore Pattern"));
+            CbPatternSource = new ComboBox();
+            CbPatternSource.Items.Add("HDMI DirectX 11 (GPU locale)");
+            CbPatternSource.Items.Add("DLNA Live MPEG-TS (LAN · HEVC 10-bit)");
+            CbPatternSource.SelectedIndex = 0;
+            CbPatternSource.SelectionChanged += (s, e) => {
+                if (suppressingEvents) return;
+                PatternSourceKind src = CbPatternSource.SelectedIndex == 1 ? PatternSourceKind.Dlna : PatternSourceKind.Dx11;
+                if (cfg.PatternSource != src) {
+                    cfg.PatternSource = src;
+                    UpdateSourceVisibility();
+                    if (OnDlnaOrTargetPrefsChanged != null) OnDlnaOrTargetPrefsChanged();
+                    if (OnSetupChanged != null) OnSetupChanged();
+                }
+            };
+            sp.Children.Add(CbPatternSource);
+
+            TxtSourceWarning = new TextBlock {
+                Text = "⚠ HLG non è supportato su HDMI DX11 locale: selezionare DLNA Live MPEG-TS per misure o AutoCal su TV reale.",
+                TextWrapping = TextWrapping.Wrap,
+                FontSize = 11,
+                Foreground = StudioTheme.Warn,
+                Margin = new Thickness(0, 4, 0, 2),
+                Visibility = Visibility.Collapsed
+            };
+            sp.Children.Add(TxtSourceWarning);
+
+            SpDx11Section = new StackPanel();
+            SpDx11Section.Children.Add(Sec("Uscita HDMI (DirectX 11)"));
             var dRow = new DockPanel();
             var bRef = new Button { Content = "↻", Margin = new Thickness(6, 0, 0, 0), ToolTip = "Aggiorna schermi" };
             bRef.Click += (s, e) => { if (OnRefreshDisplays != null) OnRefreshDisplays(); };
@@ -271,9 +311,9 @@ namespace D65Cal {
                 }
             };
             dRow.Children.Add(CbDisplay);
-            sp.Children.Add(dRow);
+            SpDx11Section.Children.Add(dRow);
 
-            sp.Children.Add(Lbl("Range Livelli Buffer"));
+            SpDx11Section.Children.Add(Lbl("Range Livelli Buffer"));
             CbRange = new ComboBox();
             CbRange.Items.Add("RGB Full (0–255 / 0–1023)");
             CbRange.Items.Add("RGB Limited Passthrough (16–235 / 64–940)");
@@ -285,26 +325,15 @@ namespace D65Cal {
                 cfg.LimitedPassthrough = CbRange.SelectedIndex == 1;
                 if (OnSetupChanged != null) OnSetupChanged();
             };
-            sp.Children.Add(CbRange);
+            SpDx11Section.Children.Add(CbRange);
 
-            var g = TwoCol();
-            TbArea = AddNum(g, 0, 0, "Finestra (%)", "10");
-            TbBg = AddNum(g, 0, 1, "Sfondo (%)", "0");
-            TbApl = AddNum(g, 1, 0, "APL (%)", "20");
-            sp.Children.Add(g);
-            ChkConstApl = new CheckBox { Content = "APL di segnale costante" };
-            sp.Children.Add(ChkConstApl);
-            var bApplySrc = new Button { Content = "Applica Sorgente", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 8, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
-            bApplySrc.Click += (s, e) => ApplyNumericFields();
-            sp.Children.Add(bApplySrc);
-
-            sp.Children.Add(Sec("Integrità Segnale (API Windows)"));
+            SpDx11Section.Children.Add(Sec("Integrità Segnale (API Windows)"));
             var bAudit = new Button { Content = "Verifica RGB 4:4:4 / LUT / ICC", Margin = new Thickness(0, 0, 0, 6), HorizontalAlignment = HorizontalAlignment.Stretch };
             bAudit.Click += (s, e) => { if (OnSignalAudit != null) OnSignalAudit(); };
-            sp.Children.Add(bAudit);
+            SpDx11Section.Children.Add(bAudit);
 
             SpSignalAudit = new StackPanel { Margin = new Thickness(0, 0, 0, 6) };
-            sp.Children.Add(SpSignalAudit);
+            SpDx11Section.Children.Add(SpSignalAudit);
 
             ChkTempLinearLut = new CheckBox {
                 Content = "LUT GPU 1:1 temporanea (solo SDR)",
@@ -314,7 +343,7 @@ namespace D65Cal {
             };
             ChkTempLinearLut.Checked += (s, e) => { if (!suppressingEvents) cfg.TempLinearLutSdr = true; };
             ChkTempLinearLut.Unchecked += (s, e) => { if (!suppressingEvents) cfg.TempLinearLutSdr = false; };
-            sp.Children.Add(ChkTempLinearLut);
+            SpDx11Section.Children.Add(ChkTempLinearLut);
 
             var visRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 4) };
             var b444 = new Button { Content = "Test 4:4:4 (1px)", Margin = new Thickness(0, 0, 6, 0), ToolTip = "Pattern DirectX 11 bit-exact a 1 pixel per verificare RGB 4:4:4 e Nitidezza=0 (ESC o click chiude)" };
@@ -322,7 +351,122 @@ namespace D65Cal {
             var bClip = new Button { Content = "Test Clipping (0–255)", ToolTip = "Barre near-black (0..32) e near-white (224..255) per verificare Full vs Limited (ESC o click chiude)" };
             bClip.Click += (s, e) => { if (OnTestClipping != null) OnTestClipping(); };
             visRow.Children.Add(b444); visRow.Children.Add(bClip);
-            sp.Children.Add(visRow);
+            SpDx11Section.Children.Add(visRow);
+            sp.Children.Add(SpDx11Section);
+
+            SpDlnaSection = new StackPanel { Visibility = Visibility.Collapsed };
+            SpDlnaSection.Children.Add(Sec("DLNA Live MPEG-TS (LAN · HEVC Main10)"));
+            SpDlnaSection.Children.Add(Lbl("IP TV DLNA (vuoto = usa IP Samsung Remote)"));
+            TbDlnaIp = new TextBox { Text = "", FontFamily = StudioTheme.MonoFontFamily, FontSize = 12 };
+            SpDlnaSection.Children.Add(TbDlnaIp);
+
+            var dg = TwoCol(2);
+            TbDlnaPort = AddNum(dg, 0, 0, "Porta HTTP", "8765");
+            TbDlnaOsdSettle = AddNum(dg, 0, 1, "Settle OSD (ms)", "4000");
+            TbDlnaRelTimeMargin = AddNum(dg, 1, 0, "Margine RelTime (ms)", "500");
+            TbDlnaFallbackBuffer = AddNum(dg, 1, 1, "Buffer fallback (ms)", "4000");
+            SpDlnaSection.Children.Add(dg);
+
+            SpDlnaSection.Children.Add(Lbl("Segnalazione HLG HEVC"));
+            CbDlnaHlgSignaling = new ComboBox();
+            CbDlnaHlgSignaling.Items.Add("VUI ARIB STD-B67 (BT.2100 standard)");
+            CbDlnaHlgSignaling.Items.Add("DVB Compat + ATC SEI 18");
+            CbDlnaHlgSignaling.SelectedIndex = 0;
+            CbDlnaHlgSignaling.SelectionChanged += (s, e) => {
+                if (suppressingEvents) return;
+                cfg.DlnaHlgSignaling = CbDlnaHlgSignaling.SelectedIndex == 1
+                    ? HlgSignalingMode.DvbCompatAtcSei : HlgSignalingMode.VuiAribStdB67;
+                if (OnDlnaOrTargetPrefsChanged != null) OnDlnaOrTargetPrefsChanged();
+            };
+            SpDlnaSection.Children.Add(CbDlnaHlgSignaling);
+
+            SpDlnaSection.Children.Add(Lbl("Percorso ffmpeg (vuoto = auto)"));
+            TbFfmpegPath = new TextBox { Text = "", FontFamily = StudioTheme.MonoFontFamily, FontSize = 11.5 };
+            SpDlnaSection.Children.Add(TbFfmpegPath);
+
+            BtnTestDlna = new Button {
+                Content = "Test DLNA (solo pattern)",
+                Margin = new Thickness(0, 7, 0, 2),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                ToolTip = "Invia un pattern di riferimento al TV via DLNA per ~10 s senza usare la sonda né scrivere controlli immagine."
+            };
+            BtnTestDlna.Click += (s, e) => { if (OnTestDlnaPattern != null) OnTestDlnaPattern(); };
+            SpDlnaSection.Children.Add(BtnTestDlna);
+            sp.Children.Add(SpDlnaSection);
+
+            sp.Children.Add(Sec("Geometria Finestra & Sfondo"));
+            sp.Children.Add(Lbl("Dimensione finestra"));
+            CbWindowSize = new ComboBox();
+            CbWindowSize.Items.Add("2%");
+            CbWindowSize.Items.Add("5%");
+            CbWindowSize.Items.Add("10% (std)");
+            CbWindowSize.Items.Add("18%");
+            CbWindowSize.Items.Add("25%");
+            CbWindowSize.Items.Add("50%");
+            CbWindowSize.Items.Add("100%");
+            CbWindowSize.Items.Add("Personalizzata");
+            CbWindowSize.SelectedIndex = 2;
+            CbWindowSize.SelectionChanged += (s, e) => {
+                if (suppressingEvents) return;
+                if (CbWindowSize.SelectedIndex >= 0 && CbWindowSize.SelectedIndex < WindowSizePresets.Length) {
+                    int area = WindowSizePresets[CbWindowSize.SelectedIndex];
+                    suppressingEvents = true;
+                    try { TbArea.Text = area.ToString(CultureInfo.InvariantCulture); }
+                    finally { suppressingEvents = false; }
+                    cfg.Area = area;
+                    if (OnSetupChanged != null) OnSetupChanged();
+                }
+            };
+            sp.Children.Add(CbWindowSize);
+
+            sp.Children.Add(Lbl("Modalità sfondo"));
+            CbBgMode = new ComboBox();
+            CbBgMode.Items.Add("Nero (Black)");
+            CbBgMode.Items.Add("Sfondo fisso (FixedSurround)");
+            CbBgMode.Items.Add("APL segnale costante (IEC 62977)");
+            CbBgMode.Items.Add("APL lineare costante (fisico)");
+            CbBgMode.SelectedIndex = 0;
+            CbBgMode.SelectionChanged += (s, e) => {
+                if (suppressingEvents) return;
+                cfg.BackgroundMode = (PatternBackgroundMode)Math.Max(0, Math.Min(3, CbBgMode.SelectedIndex));
+                cfg.Constant = cfg.BackgroundMode == PatternBackgroundMode.ConstantAplSignal
+                    || cfg.BackgroundMode == PatternBackgroundMode.ConstantAplLinear;
+                if (ChkConstApl != null) ChkConstApl.IsChecked = cfg.Constant;
+                if (OnDlnaOrTargetPrefsChanged != null) OnDlnaOrTargetPrefsChanged();
+                if (OnSetupChanged != null) OnSetupChanged();
+            };
+            sp.Children.Add(CbBgMode);
+
+            var g = TwoCol(2);
+            TbArea = AddNum(g, 0, 0, "Finestra (%)", "10");
+            TbBg = AddNum(g, 0, 1, "Sfondo (%)", "0");
+            TbApl = AddNum(g, 1, 0, "APL (%)", "20");
+            sp.Children.Add(g);
+            ChkConstApl = new CheckBox { Content = "APL di segnale costante", Visibility = Visibility.Collapsed };
+            sp.Children.Add(ChkConstApl);
+            ChkWindowBorderGuard = new CheckBox {
+                Content = "Bordo nero guardia 16 px (su sfondo > 0)",
+                IsChecked = false,
+                Margin = new Thickness(0, 2, 0, 2),
+                ToolTip = "Disegna un bordo nero di 16 px attorno alla finestra di misura quando lo sfondo è > 0 per ridurre flare/halo ottico."
+            };
+            ChkWindowBorderGuard.Checked += (s, e) => {
+                if (suppressingEvents) return;
+                cfg.WindowBorderGuard = true;
+                if (OnDlnaOrTargetPrefsChanged != null) OnDlnaOrTargetPrefsChanged();
+                if (OnSetupChanged != null) OnSetupChanged();
+            };
+            ChkWindowBorderGuard.Unchecked += (s, e) => {
+                if (suppressingEvents) return;
+                cfg.WindowBorderGuard = false;
+                if (OnDlnaOrTargetPrefsChanged != null) OnDlnaOrTargetPrefsChanged();
+                if (OnSetupChanged != null) OnSetupChanged();
+            };
+            sp.Children.Add(ChkWindowBorderGuard);
+
+            var bApplySrc = new Button { Content = "Applica Sorgente", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 8, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
+            bApplySrc.Click += (s, e) => ApplyNumericFields();
+            sp.Children.Add(bApplySrc);
 
             sp.Children.Add(Sec("Generatore Manuale RGB"));
             var mRow = new StackPanel { Orientation = Orientation.Horizontal };
@@ -411,7 +555,8 @@ namespace D65Cal {
             SpDdcBody.Children.Clear();
             var tv = GetTvClient != null ? GetTvClient() : null;
             bool real = tv != null && tv.IsPaired && tv.WriteUnlocked && cfg.Hardware && !cfg.PatternOnly;
-            if (cfg.Hardware && (!real || tv.LastSnapshot == null || tv.LastSnapshot.SignalMode != (cfg.Hdr ? "HDR10" : "SDR"))) {
+            string expectedSig = cfg.IsHlg ? "HLG" : (cfg.IsHdr10 ? "HDR10" : "SDR");
+            if (cfg.Hardware && (!real || tv.LastSnapshot == null || tv.LastSnapshot.SignalMode != expectedSig)) {
                 TxtDdcMode.Text = "DDC bloccato · verificare sonda, sblocco e segnale TV.";
                 return;
             }
@@ -459,8 +604,8 @@ namespace D65Cal {
             if (real) {
                 addTv("Backlight", "backlight");
                 addTv("Shadow Detail", "brightness");
-                string gk = cfg.Hdr ? "gamma.ST2084" : "gamma.BT1886";
-                addTv(cfg.Hdr ? "ST.2084" : "BT.1886", gk);
+                string gk = cfg.IsHlg ? "gamma.HLG" : (cfg.IsHdr10 ? "gamma.ST2084" : "gamma.BT1886");
+                addTv(cfg.IsHlg ? "HLG" : (cfg.IsHdr10 ? "ST.2084" : "BT.1886"), gk);
             } else {
                 addRow("EOTF / Gamma", simVals[6], -3, 3, v => OnDdcSimWrite(6, v));
                 addRow("Shadow Detail", simVals[7], -5, 5, v => OnDdcSimWrite(7, v));
@@ -597,12 +742,110 @@ namespace D65Cal {
             };
             sp.Children.Add(CbHdrDiffuse);
 
-            var g2 = TwoCol();
+            var g2 = TwoCol(2);
             TbMaster = AddNum(g2, 0, 0, "Master (nit)", "1000");
             TbCll = AddNum(g2, 0, 1, "MaxCLL", "1000");
             TbFall = AddNum(g2, 1, 0, "MaxFALL", "400");
             TbHdrKnee = AddNum(g2, 1, 1, "Roll-Off (nit)", "500");
             sp.Children.Add(g2);
+
+            var pRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 4) };
+            Action<int, int, int, Button> applyPreset = (m, cll, fall, btn) => {
+                btn.Click += (s, e) => {
+                    cfg.Master = m; cfg.CLL = cll; cfg.Fall = fall;
+                    TbMaster.Text = m.ToString(CultureInfo.InvariantCulture);
+                    TbCll.Text = cll.ToString(CultureInfo.InvariantCulture);
+                    TbFall.Text = fall.ToString(CultureInfo.InvariantCulture);
+                    if (OnSetupChanged != null) OnSetupChanged();
+                };
+            };
+            BtnHdrPreset1000 = new Button { Content = "1000n", Padding = new Thickness(7, 2, 7, 2), FontSize = 11, Margin = new Thickness(0, 0, 5, 0) };
+            BtnHdrPreset4000 = new Button { Content = "4000n", Padding = new Thickness(7, 2, 7, 2), FontSize = 11, Margin = new Thickness(0, 0, 5, 0) };
+            BtnHdrPreset10000 = new Button { Content = "10000n", Padding = new Thickness(7, 2, 7, 2), FontSize = 11, Margin = new Thickness(0, 0, 5, 0) };
+            applyPreset(1000, 1000, 400, BtnHdrPreset1000);
+            applyPreset(4000, 4000, 400, BtnHdrPreset4000);
+            applyPreset(10000, 10000, 400, BtnHdrPreset10000);
+            pRow.Children.Add(BtnHdrPreset1000);
+            pRow.Children.Add(BtnHdrPreset4000);
+            pRow.Children.Add(BtnHdrPreset10000);
+            sp.Children.Add(pRow);
+
+            BtnDiscoveryHdr10 = new Button {
+                Content = "Discovery HDR10 (0 scritture)",
+                Margin = new Thickness(0, 2, 0, 4),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                ToolTip = "Rileva picco reale e ginocchio di roll-off PQ senza modificare controlli sul TV."
+            };
+            BtnDiscoveryHdr10.Click += (s, e) => {
+                if (cfg.Standard != SignalStandard.Hdr10) {
+                    MessageBox.Show("Selezionare HDR10 in Source prima di avviare Discovery HDR10.", "Discovery HDR10");
+                    return;
+                }
+                if (OnRunDiscovery != null) OnRunDiscovery();
+            };
+            sp.Children.Add(BtnDiscoveryHdr10);
+
+            sp.Children.Add(Sec("HLG · ITU-R BT.2100-2"));
+            var gh = TwoCol(1);
+            TbHlgNominalPeak = AddNum(gh, 0, 0, "Lw nominale (nit)", "1000");
+            TbHlgGammaOverride = AddNum(gh, 0, 1, "γ manuale (0.8–2.0)", "1.20");
+            sp.Children.Add(gh);
+
+            ChkHlgAutoGamma = new CheckBox {
+                Content = "γ sistema automatico da Lw (BT.2100-2)",
+                IsChecked = true,
+                Margin = new Thickness(0, 2, 0, 4)
+            };
+            ChkHlgAutoGamma.Checked += (s, e) => {
+                if (suppressingEvents) return;
+                cfg.HlgAutoGamma = true;
+                if (TbHlgGammaOverride != null) TbHlgGammaOverride.IsEnabled = false;
+                UpdateAnchorLabel();
+                if (OnDlnaOrTargetPrefsChanged != null) OnDlnaOrTargetPrefsChanged();
+                if (OnSetupChanged != null) OnSetupChanged();
+            };
+            ChkHlgAutoGamma.Unchecked += (s, e) => {
+                if (suppressingEvents) return;
+                cfg.HlgAutoGamma = false;
+                if (TbHlgGammaOverride != null) TbHlgGammaOverride.IsEnabled = true;
+                UpdateAnchorLabel();
+                if (OnDlnaOrTargetPrefsChanged != null) OnDlnaOrTargetPrefsChanged();
+                if (OnSetupChanged != null) OnSetupChanged();
+            };
+            sp.Children.Add(ChkHlgAutoGamma);
+
+            TxtHlgAnchor = new TextBlock {
+                Text = "Ancora HLG: usa Lw nominale fino a misura",
+                FontSize = 10.8,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 4)
+            };
+            TxtHlgAnchor.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+            sp.Children.Add(TxtHlgAnchor);
+
+            BtnDiscoveryHlg = new Button {
+                Content = "Discovery HLG (0 scritture)",
+                Margin = new Thickness(0, 2, 0, 4),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                ToolTip = "Rileva picco Lw, nero Lb, γ empirico e diffuso 75% HLG senza modificare controlli sul TV."
+            };
+            BtnDiscoveryHlg.Click += (s, e) => {
+                if (cfg.Standard != SignalStandard.Hlg) {
+                    MessageBox.Show("Selezionare HLG in Source prima di avviare Discovery HLG.", "Discovery HLG");
+                    return;
+                }
+                if (OnRunDiscovery != null) OnRunDiscovery();
+            };
+            sp.Children.Add(BtnDiscoveryHlg);
+
+            var hlgRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 4) };
+            BtnMeasureHlgAnchor = new Button { Content = "Misura Lw/Lb", Margin = new Thickness(0, 0, 6, 0), Padding = new Thickness(8, 3, 8, 3), FontSize = 11 };
+            BtnMeasureHlgAnchor.Click += (s, e) => { if (OnMeasureHlgAnchor != null) OnMeasureHlgAnchor(); };
+            BtnClearHlgAnchor = new Button { Content = "Reset Lw/Lb", Padding = new Thickness(8, 3, 8, 3), FontSize = 11 };
+            BtnClearHlgAnchor.Click += (s, e) => { cfg.ClearHlgAnchor(); UpdateAnchorLabel(); if (OnAnchorReset != null) OnAnchorReset(); };
+            hlgRow.Children.Add(BtnMeasureHlgAnchor);
+            hlgRow.Children.Add(BtnClearHlgAnchor);
+            sp.Children.Add(hlgRow);
 
             sp.Children.Add(Sec("Acquisizione, Basse Luci (LLH) & Soglie"));
             sp.Children.Add(Lbl("Strategia di acquisizione serie"));
@@ -671,6 +914,20 @@ namespace D65Cal {
             if (CbGamma != null) CbGamma.IsEnabled = en;
             if (SpCustomGamma != null) SpCustomGamma.IsEnabled = en;
             if (BtnApplyTargets != null) BtnApplyTargets.IsEnabled = en;
+            if (BtnTestDlna != null) BtnTestDlna.IsEnabled = en;
+            if (BtnDiscoveryHdr10 != null) BtnDiscoveryHdr10.IsEnabled = en;
+            if (BtnDiscoveryHlg != null) BtnDiscoveryHlg.IsEnabled = en;
+            if (BtnMeasureHlgAnchor != null) BtnMeasureHlgAnchor.IsEnabled = en;
+            if (BtnClearHlgAnchor != null) BtnClearHlgAnchor.IsEnabled = en;
+        }
+
+        void UpdateSourceVisibility() {
+            bool isDlna = cfg.PatternSource == PatternSourceKind.Dlna;
+            if (SpDx11Section != null) SpDx11Section.Visibility = isDlna ? Visibility.Collapsed : Visibility.Visible;
+            if (SpDlnaSection != null) SpDlnaSection.Visibility = isDlna ? Visibility.Visible : Visibility.Collapsed;
+            if (TxtSourceWarning != null) {
+                TxtSourceWarning.Visibility = (cfg.IsHlg && !isDlna) ? Visibility.Visible : Visibility.Collapsed;
+            }
         }
 
         static Grid TwoCol(int rowCount = 3) {
@@ -759,7 +1016,22 @@ namespace D65Cal {
                 RbHw.IsChecked = cfg.Hardware && !cfg.PatternOnly;
                 RbPattern.IsChecked = cfg.Hardware && cfg.PatternOnly;
                 ChkPersistent.IsChecked = cfg.PersistentMeter;
-                CbSignal.SelectedIndex = cfg.Hdr ? 1 : 0;
+                CbSignal.SelectedIndex = (int)cfg.Standard;
+                if (CbPatternSource != null) CbPatternSource.SelectedIndex = cfg.PatternSource == PatternSourceKind.Dlna ? 1 : 0;
+                if (TbDlnaIp != null) TbDlnaIp.Text = cfg.DlnaTvIp ?? "";
+                if (TbDlnaPort != null) TbDlnaPort.Text = cfg.DlnaPort.ToString(CultureInfo.InvariantCulture);
+                if (TbDlnaOsdSettle != null) TbDlnaOsdSettle.Text = cfg.DlnaOsdSettleMs.ToString(CultureInfo.InvariantCulture);
+                if (TbDlnaRelTimeMargin != null) TbDlnaRelTimeMargin.Text = cfg.DlnaRelTimeMarginMs.ToString(CultureInfo.InvariantCulture);
+                if (TbDlnaFallbackBuffer != null) TbDlnaFallbackBuffer.Text = cfg.DlnaFallbackBufferMs.ToString(CultureInfo.InvariantCulture);
+                if (CbDlnaHlgSignaling != null) CbDlnaHlgSignaling.SelectedIndex = cfg.DlnaHlgSignaling == HlgSignalingMode.DvbCompatAtcSei ? 1 : 0;
+                if (TbFfmpegPath != null) TbFfmpegPath.Text = cfg.FfmpegPath ?? "";
+                if (CbWindowSize != null) {
+                    int wIdx = Array.IndexOf(WindowSizePresets, cfg.Area);
+                    CbWindowSize.SelectedIndex = wIdx >= 0 ? wIdx : WindowSizePresets.Length;
+                }
+                if (CbBgMode != null) CbBgMode.SelectedIndex = (int)cfg.BackgroundMode;
+                if (ChkWindowBorderGuard != null) ChkWindowBorderGuard.IsChecked = cfg.WindowBorderGuard;
+                UpdateSourceVisibility();
                 CbRange.SelectedIndex = !cfg.Limited ? 0 : (cfg.LimitedPassthrough ? 1 : 2);
                 double effG = cfg.EffectiveGamma;
                 if (effG <= 0.0) {
@@ -794,6 +1066,12 @@ namespace D65Cal {
                 TbCll.Text = cfg.CLL.ToString(CultureInfo.InvariantCulture);
                 TbFall.Text = cfg.Fall.ToString(CultureInfo.InvariantCulture);
                 TbHdrKnee.Text = cfg.HdrLinearPeak.ToString(CultureInfo.InvariantCulture);
+                if (TbHlgNominalPeak != null) TbHlgNominalPeak.Text = cfg.HlgNominalPeak.ToString(CultureInfo.InvariantCulture);
+                if (ChkHlgAutoGamma != null) ChkHlgAutoGamma.IsChecked = cfg.HlgAutoGamma;
+                if (TbHlgGammaOverride != null) {
+                    TbHlgGammaOverride.Text = cfg.HlgGammaOverride.ToString("F2", CultureInfo.InvariantCulture);
+                    TbHlgGammaOverride.IsEnabled = !cfg.HlgAutoGamma;
+                }
                 CbStrategy.SelectedIndex = cfg.Strategy == AcquisitionStrategy.Fast1x ? 1 : (cfg.Strategy == AcquisitionStrategy.StrictLab ? 2 : 0);
                 ChkRetryInstable.IsChecked = cfg.RetryOnInstability;
                 TbDelay.Text = cfg.Delay.ToString(CultureInfo.InvariantCulture);
@@ -820,19 +1098,33 @@ namespace D65Cal {
         }
 
         public void UpdateAnchorLabel() {
-            if (TxtSdrAnchor == null) return;
-            ChkRelativeSdr.IsEnabled = !cfg.Hdr;
-            ChkManualBlack.IsEnabled = !cfg.Hdr && cfg.RelativeSdr;
-            if (cfg.Hdr) {
-                TxtSdrAnchor.Text = "HDR10 attivo · PQ ST.2084 sempre in Absolute Y.";
-            } else if (!cfg.RelativeSdr) {
-                TxtSdrAnchor.Text = "Modalità Absolute Y · usa Bianco/Nero fissi sopra.";
-            } else if (cfg.HasSdrAnchor) {
-                TxtSdrAnchor.Text = string.Format(CultureInfo.InvariantCulture,
-                    "Ancorato (Rel Y): W = {0:F2} nit · B = {1:F4} nit", cfg.EffectiveWhite, cfg.EffectiveBlack) + " · " + cfg.BlackReferenceLabel;
-            } else {
-                TxtSdrAnchor.Text = cfg.OverrideSdrBlack ? "Rel Y · bianco da misurare, nero impostato dall’utente." :
-                    "Rel Y · nero misurato, anche sotto soglia (indicativo).";
+            if (TxtSdrAnchor != null) {
+                ChkRelativeSdr.IsEnabled = !cfg.Hdr;
+                ChkManualBlack.IsEnabled = !cfg.Hdr && cfg.RelativeSdr;
+                if (cfg.IsHlg) {
+                    TxtSdrAnchor.Text = "HLG attivo · usa ancoraggio relativo BT.2100-2 qui sotto.";
+                } else if (cfg.IsHdr10) {
+                    TxtSdrAnchor.Text = "HDR10 attivo · PQ ST.2084 sempre in Absolute Y.";
+                } else if (!cfg.RelativeSdr) {
+                    TxtSdrAnchor.Text = "Modalità Absolute Y · usa Bianco/Nero fissi sopra.";
+                } else if (cfg.HasSdrAnchor) {
+                    TxtSdrAnchor.Text = string.Format(CultureInfo.InvariantCulture,
+                        "Ancorato (Rel Y): W = {0:F2} nit · B = {1:F4} nit", cfg.EffectiveWhite, cfg.EffectiveBlack) + " · " + cfg.BlackReferenceLabel;
+                } else {
+                    TxtSdrAnchor.Text = cfg.OverrideSdrBlack ? "Rel Y · bianco da misurare, nero impostato dall’utente." :
+                        "Rel Y · nero misurato, anche sotto soglia (indicativo).";
+                }
+            }
+            if (TxtHlgAnchor != null) {
+                if (cfg.HasHlgAnchor) {
+                    TxtHlgAnchor.Text = string.Format(CultureInfo.InvariantCulture,
+                        "Ancorato HLG: Lw = {0:F1} nit · Lb = {1:F4} nit · γ = {2:F2} ({3})",
+                        cfg.EffectiveHlgWhite, cfg.EffectiveHlgBlack, cfg.EffectiveHlgGamma, cfg.HlgAutoGamma ? "auto" : "man");
+                } else {
+                    TxtHlgAnchor.Text = string.Format(CultureInfo.InvariantCulture,
+                        "HLG nominale: Lw = {0:0} nit · γ = {1:F2} ({2})",
+                        cfg.HlgNominalPeak, cfg.EffectiveHlgGamma, cfg.HlgAutoGamma ? "auto" : "man");
+                }
             }
         }
 
@@ -846,7 +1138,21 @@ namespace D65Cal {
             cfg.Area = PI(TbArea.Text, cfg.Area, 1, 100);
             cfg.Background = PD(TbBg.Text, cfg.Background, 0, 100);
             cfg.Apl = PD(TbApl.Text, cfg.Apl, 1, 99);
-            cfg.Constant = ChkConstApl.IsChecked == true;
+            if (CbBgMode != null) {
+                cfg.BackgroundMode = (PatternBackgroundMode)Math.Max(0, Math.Min(3, CbBgMode.SelectedIndex));
+            }
+            cfg.Constant = cfg.BackgroundMode == PatternBackgroundMode.ConstantAplSignal
+                || cfg.BackgroundMode == PatternBackgroundMode.ConstantAplLinear;
+            if (ChkConstApl != null) ChkConstApl.IsChecked = cfg.Constant;
+            if (ChkWindowBorderGuard != null) cfg.WindowBorderGuard = ChkWindowBorderGuard.IsChecked == true;
+            if (CbPatternSource != null) cfg.PatternSource = CbPatternSource.SelectedIndex == 1 ? PatternSourceKind.Dlna : PatternSourceKind.Dx11;
+            if (TbDlnaIp != null) cfg.DlnaTvIp = (TbDlnaIp.Text ?? "").Trim();
+            if (TbDlnaPort != null) cfg.DlnaPort = PI(TbDlnaPort.Text, cfg.DlnaPort, 1024, 65535);
+            if (TbDlnaOsdSettle != null) cfg.DlnaOsdSettleMs = PI(TbDlnaOsdSettle.Text, cfg.DlnaOsdSettleMs, 0, 30000);
+            if (TbDlnaRelTimeMargin != null) cfg.DlnaRelTimeMarginMs = PI(TbDlnaRelTimeMargin.Text, cfg.DlnaRelTimeMarginMs, 0, 10000);
+            if (TbDlnaFallbackBuffer != null) cfg.DlnaFallbackBufferMs = PI(TbDlnaFallbackBuffer.Text, cfg.DlnaFallbackBufferMs, 500, 20000);
+            if (CbDlnaHlgSignaling != null) cfg.DlnaHlgSignaling = CbDlnaHlgSignaling.SelectedIndex == 1 ? HlgSignalingMode.DvbCompatAtcSei : HlgSignalingMode.VuiAribStdB67;
+            if (TbFfmpegPath != null) cfg.FfmpegPath = (TbFfmpegPath.Text ?? "").Trim();
             double prevGamma = cfg.EffectiveGamma;
             cfg.Gamma = ReadGammaFromUi();
             cfg.White = PD(TbWhite.Text, cfg.White, 40, 1000);
@@ -861,6 +1167,16 @@ namespace D65Cal {
             cfg.CLL = PI(TbCll.Text, cfg.CLL, 1, 10000);
             cfg.Fall = PI(TbFall.Text, cfg.Fall, 1, cfg.CLL);
             cfg.HdrLinearPeak = PD(TbHdrKnee.Text, cfg.HdrLinearPeak, 100, 10000);
+            if (TbHlgNominalPeak != null) cfg.HlgNominalPeak = PD(TbHlgNominalPeak.Text, cfg.HlgNominalPeak, 100.0, 10000.0);
+            if (ChkHlgAutoGamma != null) cfg.HlgAutoGamma = ChkHlgAutoGamma.IsChecked == true;
+            if (TbHlgGammaOverride != null) cfg.HlgGammaOverride = PD(TbHlgGammaOverride.Text, cfg.HlgGammaOverride, 0.80, 2.00);
+            if (CbWindowSize != null) {
+                int wIdx = Array.IndexOf(WindowSizePresets, cfg.Area);
+                suppressingEvents = true;
+                try { CbWindowSize.SelectedIndex = wIdx >= 0 ? wIdx : WindowSizePresets.Length; }
+                finally { suppressingEvents = false; }
+            }
+            UpdateSourceVisibility();
             cfg.Delay = PI(TbDelay.Text, cfg.Delay, 100, 10000);
             cfg.Repeat = PI(TbRepeat.Text, cfg.Repeat, 1, 10);
             cfg.DarkRepeat = PI(TbDarkRepeat.Text, cfg.DarkRepeat, 1, 15);
@@ -879,6 +1195,7 @@ namespace D65Cal {
             if (Math.Abs(prevGamma - cfg.EffectiveGamma) > 1e-6 && OnSdrGammaChanged != null) {
                 OnSdrGammaChanged(cfg.EffectiveGamma, LastCustomGamma);
             }
+            if (OnDlnaOrTargetPrefsChanged != null) OnDlnaOrTargetPrefsChanged();
             if (OnSetupChanged != null) OnSetupChanged();
         }
     }

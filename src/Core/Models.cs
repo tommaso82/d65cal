@@ -754,7 +754,7 @@ namespace D65Cal {
                 string zone = c.Signal(p.Codes.Y) < 0.38 ? "Offset (ombre)" : "Gain (alte luci)";
                 return "Riduci " + dom + " " + zone + " (eccesso " + (Balance.Max - 100.0).ToString("+0.0;-0.0", System.Globalization.CultureInfo.InvariantCulture) + "%)";
             }
-            return "Luminanza " + (Relative > 0 ? "alta" : "bassa") + (c.Hdr ? " · verifica ST.2084" : " · verifica gamma/backlight");
+            return "Luminanza " + (Relative > 0 ? "alta" : "bassa") + (c.IsHlg ? " · verifica HLG" : (c.IsHdr10 ? " · verifica ST.2084" : " · verifica gamma/backlight"));
         }
 
         static object Clean(double v) {

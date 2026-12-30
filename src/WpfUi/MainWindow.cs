@@ -105,7 +105,8 @@ namespace D65Cal {
         bool preBlackFallback, preBlackManual, preBelow;
         string preConditions, setupConditions;
         Setup preSetup, postSetup, activeSessionSetup;
-        bool lastHdr, lastMultipoint;
+        bool lastMultipoint;
+        SignalStandard lastStandard = SignalStandard.Sdr;
         double lastCeiling = double.NaN;
 
         void ClearPair() {
@@ -123,17 +124,18 @@ namespace D65Cal {
                 lastCeiling = setup.Ceiling;
                 drawer.TbCeiling.Text = lastCeiling.ToString(CultureInfo.InvariantCulture);
             }
-            if (lastHdr != setup.Hdr || lastMultipoint != setup.Multipoint) {
-                lastHdr = setup.Hdr; lastMultipoint = setup.Multipoint;
+            if (lastStandard != setup.Standard || lastMultipoint != setup.Multipoint) {
+                lastStandard = setup.Standard; lastMultipoint = setup.Multipoint;
                 sim = new VirtualTv(setup);
                 activePatch = null;
                 suppressingWorkflowEvent = true;
-                try { cbWorkflow.SelectedIndex = setup.Hdr ? 1 : 0; }
+                try { cbWorkflow.SelectedIndex = (int)setup.Standard; }
                 finally { suppressingWorkflowEvent = false; }
             } else if (sim != null) {
                 sim.Context = setup.Context;
             }
             setup.ClearSdrAnchor();
+            setup.ClearHlgAnchor();
             drawer.UpdateAnchorLabel();
             ClearPair();
             liveReadings.Clear(); ccReadings.Clear();
@@ -252,6 +254,7 @@ namespace D65Cal {
 
             var initPrefs = LocalPrefs.Load();
             setup.Gamma = initPrefs.ResolveSdrGamma();
+            initPrefs.ApplyTo(setup);
             lastEffectiveGamma = setup.EffectiveGamma;
 
             sim = new VirtualTv(setup);
@@ -323,9 +326,10 @@ namespace D65Cal {
             var topLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             var btnToggleSide = new Button { Content = "☰", Style = (Style)Resources["ToolButton"], Padding = new Thickness(7, 3, 7, 3), Margin = new Thickness(0, 0, 6, 0), ToolTip = "Mostra/Nascondi sidebar workflow" };
             btnToggleSide.Click += (s, e) => { sidebarContainer.Visibility = sidebarContainer.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible; };
-            cbWorkflow = new ComboBox { Width = 200, MinHeight = 25, Margin = new Thickness(0, 0, 10, 0) };
+            cbWorkflow = new ComboBox { Width = 222, MinHeight = 25, Margin = new Thickness(0, 0, 10, 0) };
             cbWorkflow.Items.Add("SDR · Rec.709 / BT.1886");
             cbWorkflow.Items.Add("HDR10 · ST.2084 / BT.2020");
+            cbWorkflow.Items.Add("HLG · BT.2100-2 / BT.2020");
             cbWorkflow.Items.Add("Toolkit Avanzato");
             cbWorkflow.SelectedIndex = 0;
             cbWorkflow.SelectionChanged += (s, e) => OnWorkflowChanged();
@@ -780,9 +784,11 @@ namespace D65Cal {
             bRep.Click += (s, e) => RunSeriesAsync(9, "Stabilità");
             var bMast = new Button { Content = "Mastering HDR 1000 / 4000", Margin = new Thickness(0, 0, 6, 0) };
             bMast.Click += (s, e) => RunSeriesAsync(7, "Mastering");
+            var bDisc = new Button { Content = "Discovery (picco e curva)", Margin = new Thickness(0, 0, 6, 0) };
+            bDisc.Click += (s, e) => RunDiscoveryAsync();
             var bPrec = new Button { Content = "Precondizionamento" };
             bPrec.Click += (s, e) => RunSeriesAsync(10, "Precondizionamento");
-            bar.Children.Add(bFald); bar.Children.Add(bRep); bar.Children.Add(bMast); bar.Children.Add(bPrec);
+            bar.Children.Add(bFald); bar.Children.Add(bRep); bar.Children.Add(bMast); bar.Children.Add(bDisc); bar.Children.Add(bPrec);
             var top = StripBox(bar);
             DockPanel.SetDock(top, Dock.Top);
             dock.Children.Add(top);
@@ -842,9 +848,9 @@ namespace D65Cal {
             var strip = new DockPanel();
             var leftBtns = new StackPanel { Orientation = Orientation.Horizontal };
             var b80 = new Button { Content = "80% Gain", Style = (Style)Resources["PrimaryButton"], Margin = new Thickness(0, 0, 4, 0) };
-            b80.Click += (s, e) => SelectPatch(setup.Hdr ? Patterns.Gray(setup, 100) : Patterns.Gray(setup, 80));
+            b80.Click += (s, e) => SelectPatch(setup.IsHlg ? Patterns.GrayHlg(setup, 75) : (setup.IsHdr10 ? Patterns.Gray(setup, 100) : Patterns.Gray(setup, 80)));
             var b25 = new Button { Content = "25% Offset", Margin = new Thickness(0, 0, 8, 0) };
-            b25.Click += (s, e) => SelectPatch(setup.Hdr ? Patterns.Gray(setup, 10) : Patterns.Gray(setup, 25));
+            b25.Click += (s, e) => SelectPatch(setup.IsHlg ? Patterns.GrayHlg(setup, 30) : (setup.IsHdr10 ? Patterns.Gray(setup, 10) : Patterns.Gray(setup, 25)));
             leftBtns.Children.Add(b80); leftBtns.Children.Add(b25);
             for (int ire = 10; ire <= 100; ire += 10) {
                 int v = ire;
@@ -1016,17 +1022,17 @@ namespace D65Cal {
 
         void RebuildActivePatch() {
             if (activePatch == null) {
-                activePatch = setup.Hdr ? Patterns.Gray(setup, 100) : Patterns.Gray(setup, 80);
+                activePatch = setup.IsHlg ? Patterns.GrayHlg(setup, 75) : (setup.IsHdr10 ? Patterns.Gray(setup, 100) : Patterns.Gray(setup, 80));
                 return;
             }
             if (activePatch.Grey && !double.IsNaN(activePatch.Ire)) {
-                activePatch = setup.Hdr ? Patterns.Gray(setup, 100) : Patterns.Gray(setup, activePatch.Ire);
+                activePatch = setup.IsHlg ? Patterns.GrayHlg(setup, 75) : (setup.IsHdr10 ? Patterns.Gray(setup, 100) : Patterns.Gray(setup, activePatch.Ire));
             } else if (activePatch.Color >= 0 && activePatch.Color < 6) {
                 activePatch = setup.CmsStimulus75
                     ? Patterns.Colour75(setup, activePatch.Color, 0.75)
                     : Patterns.Colour(setup, activePatch.Color, 0.75, setup.ColorReferenceLevel);
             } else {
-                activePatch = setup.Hdr ? Patterns.Gray(setup, 100) : Patterns.Gray(setup, 80);
+                activePatch = setup.IsHlg ? Patterns.GrayHlg(setup, 75) : (setup.IsHdr10 ? Patterns.Gray(setup, 100) : Patterns.Gray(setup, 80));
             }
             UpdatePatchSwatch(activePatch);
         }
@@ -1107,6 +1113,10 @@ namespace D65Cal {
             drawer.OnTvTestWrite = TvTestWriteAsync;
             drawer.OnTvRestore = TvRestoreLastAsync;
             drawer.OnMeasureSdrAnchor = MeasureSdrAnchorAsync;
+            drawer.OnMeasureHlgAnchor = MeasureHlgAnchorAsync;
+            drawer.OnRunDiscovery = RunDiscoveryAsync;
+            drawer.OnTestDlnaPattern = RunTestDlnaPatternAsync;
+            drawer.OnDlnaOrTargetPrefsChanged = () => LocalPrefs.SaveExtendedFromSetup(setup);
             drawer.OnSignalAudit = () => RunSignalAudit(true);
             drawer.OnTestChroma444 = () => RunVisualPatternAsync(true);
             drawer.OnTestClipping = () => RunVisualPatternAsync(false);
@@ -1125,14 +1135,15 @@ namespace D65Cal {
         void OnWorkflowChanged() {
             if (suppressingWorkflowEvent || running != null) return;
             int i = cbWorkflow.SelectedIndex;
-            if (i == 0) { setup.Hdr = false; }
-            else if (i == 1) { setup.Hdr = true; }
-            else if (i == 2) { SelectPage(2); return; }
+            if (i == 0) { setup.Standard = SignalStandard.Sdr; }
+            else if (i == 1) { setup.Standard = SignalStandard.Hdr10; }
+            else if (i == 2) { setup.Standard = SignalStandard.Hlg; }
+            else if (i == 3) { SelectPage(2); return; }
             CheckConditions();
             sim = new VirtualTv(setup);
             preReadings.Clear(); postReadings.Clear(); liveReadings.Clear(); ccReadings.Clear();
             allRows.Clear(); greyRows.Clear(); colorRows.Clear();
-            activePatch = setup.Hdr ? Patterns.Gray(setup, 100) : Patterns.Gray(setup, 80);
+            activePatch = setup.IsHlg ? Patterns.GrayHlg(setup, 75) : (setup.IsHdr10 ? Patterns.Gray(setup, 100) : Patterns.Gray(setup, 80));
             drawer.SyncFromSetup();
             UpdateWorkflowSdrLabel();
             UpdateHardwareLeds();
@@ -1182,23 +1193,24 @@ namespace D65Cal {
             UpdatePlan();
 
             if (modePill != null && txtModePill != null) {
+                string dlnaSuffix = setup.PatternSource == PatternSourceKind.Dlna ? " · DLNA" : "";
                 if (!setup.Hardware) {
                     txtModePill.Text = "SIMULATORE OFFLINE";
                     txtModePill.Foreground = StudioTheme.Accent;
                     modePill.BorderBrush = StudioTheme.Accent;
                     modePill.Background = StudioTheme.AccentSubtle;
                 } else if (unlocked && !setup.PatternOnly) {
-                    txtModePill.Text = "TV REALE · SCRITTURA ATTIVA";
+                    txtModePill.Text = "TV REALE · SCRITTURA ATTIVA" + dlnaSuffix;
                     txtModePill.Foreground = StudioTheme.Warn;
                     modePill.BorderBrush = StudioTheme.Warn;
                     modePill.Background = StudioTheme.BgInput;
                 } else if (setup.PatternOnly) {
-                    txtModePill.Text = "SOLO PATTERN HDMI";
+                    txtModePill.Text = setup.PatternSource == PatternSourceKind.Dlna ? "SOLO PATTERN DLNA" : "SOLO PATTERN HDMI";
                     txtModePill.Foreground = StudioTheme.TextSecondary;
                     modePill.BorderBrush = StudioTheme.BorderStrong;
                     modePill.Background = StudioTheme.BgInput;
                 } else {
-                    txtModePill.Text = "HARDWARE REALE · LETTURA";
+                    txtModePill.Text = "HARDWARE REALE · LETTURA" + dlnaSuffix;
                     txtModePill.Foreground = StudioTheme.Good;
                     modePill.BorderBrush = StudioTheme.Good;
                     modePill.Background = StudioTheme.BgInput;
@@ -1207,6 +1219,16 @@ namespace D65Cal {
         }
 
         SignalAuditResult RunSignalAudit(bool logResult) {
+            if (setup.PatternSource == PatternSourceKind.Dlna) {
+                lastSignalAudit = null;
+                drawer.ShowSignalAudit(null);
+                if (txtSignalSummary != null) {
+                    string ip = !string.IsNullOrWhiteSpace(setup.DlnaTvIp) ? setup.DlnaTvIp.Trim() : (tvClient != null ? tvClient.Ip : "—");
+                    txtSignalSummary.Text = "✓ DLNA Live MPEG-TS · " + ip + ":" + setup.DlnaPort + " (pipeline HDMI PC bypassata)";
+                    txtSignalSummary.Foreground = StudioTheme.Good;
+                }
+                return null;
+            }
             try {
                 var res = SignalAudit.Inspect(setup.Panel, setup.Hdr);
                 lastSignalAudit = res;
@@ -1852,7 +1874,8 @@ namespace D65Cal {
         // ── Measurements, Continuous Read & Staged Calibration ──
         async void MeasureSdrAnchorAsync() {
             if (running != null) return;
-            if (setup.Hdr) {
+            if (setup.IsHlg) { MeasureHlgAnchorAsync(); return; }
+            if (setup.IsHdr10) {
                 MessageBox.Show(this, "In HDR10 (ST.2084 PQ) la luminanza è sempre in modalità assoluta (Absolute Y).", "Ancoraggio SDR");
                 return;
             }
@@ -1909,6 +1932,184 @@ namespace D65Cal {
                     drawer.UpdateAnchorLabel();
                 }
                 SetBusy(false, anchorSuccess ? "Ancoraggio SDR aggiornato · " + cfg.BlackReferenceLabel : "Ancoraggio SDR non acquisito.");
+            }
+        }
+
+        async void MeasureHlgAnchorAsync() {
+            if (running != null) return;
+            if (!setup.IsHlg) {
+                MessageBox.Show(this, "Selezionare HLG in Source per misurare Lw/Lb.", "Ancoraggio HLG");
+                return;
+            }
+            if (setup.PatternOnly) { MessageBox.Show(this, "Selezionare una sonda per misurare Lw/Lb HLG."); return; }
+            var cfg = setup.Clone();
+            if (cfg.Hardware && cfg.PatternSource != PatternSourceKind.Dlna) {
+                MessageBox.Show(this, "HLG su TV reale richiede sorgente DLNA Live MPEG-TS in Source.", "Ancoraggio HLG",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            if (!ConfirmHardware(cfg)) return;
+            bool anchorSuccess = false;
+            running = new CancellationTokenSource();
+            var ct = running.Token;
+            SetBusy(true, "Misura ancora HLG (Lw 100% e Lb 0%)…");
+            IMeter meter = null; bool owns = false;
+            try {
+                await Task.Run(() => {
+                    Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+                    meter = AcquireMeter(cfg, ct, out owns);
+                    OpenSurface(cfg, running);
+                    if (meter != null) {
+                        var eng = new Engine {
+                            C = cfg,
+                            Meter = meter,
+                            Stop = ct,
+                            Log = AddLog,
+                            BackendLabel = (meter is Argyll) ? ((Argyll)meter).BackendLabel : "VirtualTv",
+                            OnReplicaProgress = prog => Dispatcher.BeginInvoke(new Action(() => UpdateReplicaTelemetry(prog)))
+                        };
+                        if (cfg.Hardware) {
+                            eng.Display = p => {
+                                InvokeOnSource(() => surface.PaintPatch(p, ct));
+                                if (ct.WaitHandle.WaitOne(cfg.Delay)) ct.ThrowIfCancellationRequested();
+                            };
+                            eng.CoolDown = () => {
+                                var s = surface;
+                                if (s != null && s.Kind == PatternSourceKind.Dlna) s.CoolDown(cfg, 1500, ct);
+                            };
+                        }
+                        eng.AnchorHlg(true, true);
+                    }
+                });
+                setup.CopyHlgAnchor(cfg);
+                RebuildActivePatch();
+                anchorSuccess = cfg.HasHlgAnchor;
+                drawer.UpdateAnchorLabel();
+                RefreshAllCharts();
+            } catch (Exception ex) {
+                CloseSurface();
+                if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Misura Lw/Lb HLG");
+            } finally {
+                if (owns && meter != null) try { meter.Dispose(); } catch { }
+                CloseSurface(); running.Dispose(); running = null;
+                SetBusy(false, anchorSuccess ? "Ancora HLG aggiornata · Lw=" + cfg.EffectiveHlgWhite.ToString("0.#", CultureInfo.InvariantCulture) + " nit" : "Ancora HLG non acquisita.");
+            }
+        }
+
+        async void RunDiscoveryAsync() {
+            if (running != null) return;
+            var cfg = setup.Clone();
+            if (cfg.PatternOnly) {
+                MessageBox.Show(this, "Discovery richiede una sonda attiva o il simulatore offline.", "Discovery");
+                return;
+            }
+            if (cfg.Hardware && cfg.IsHlg && cfg.PatternSource != PatternSourceKind.Dlna) {
+                MessageBox.Show(this, "Discovery HLG su TV reale richiede sorgente DLNA Live MPEG-TS in Source.", "Discovery HLG",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            if (!ConfirmHardware(cfg)) return;
+            running = new CancellationTokenSource();
+            var ct = running.Token;
+            liveReadings.Clear(); allRows.Clear(); greyRows.Clear(); colorRows.Clear();
+            SetBusy(true, "Discovery " + cfg.Standard + " (0 scritture)…");
+            IMeter meter = null; bool owns = false; GpuLutGuard lutGuard = null;
+            DiscoveryReport disc = null;
+            try {
+                await Task.Run(() => {
+                    Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+                    meter = AcquireMeter(cfg, ct, out owns);
+                    OpenSurface(cfg, running);
+                    lutGuard = TryCreateLutGuard(cfg);
+                    using (var report = new Report(cfg, "Discovery " + cfg.Standard)) {
+                        var eng = BuildEngine(cfg, meter, report, ct, lutGuard);
+                        if (cfg.Hardware && cfg.PatternSource == PatternSourceKind.Dlna) {
+                            eng.CheckSignalHealth = () => surface != null ? surface.CheckTransportHealth() : "Sorgente DLNA non attiva.";
+                        }
+                        report.Notify = (ph, r) => Dispatcher.Invoke(() => {
+                            liveReadings.Add(r);
+                            var row = ReadingRow.From(r);
+                            allRows.Add(row);
+                            if (r.P.Grey) greyRows.Add(row); else colorRows.Add(row);
+                            UpdateLiveTelemetry(r);
+                            RefreshAllCharts();
+                        });
+                        string finalStatus = "Completata";
+                        try {
+                            disc = eng.RunDiscovery(true, "Discovery");
+                            report.Discovery = disc;
+                        } catch (Exception ex) {
+                            finalStatus = ct.IsCancellationRequested ? "Interrotta" : "Errore · " + ex.GetBaseException().Message;
+                            throw;
+                        } finally {
+                            CloseSurface();
+                            if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
+                            try {
+                                report.Complete(finalStatus);
+                                lastReportPath = report.FileName("report.html");
+                            } catch { }
+                        }
+                    }
+                });
+                if (disc != null) {
+                    if (cfg.IsHdr10 && !double.IsNaN(disc.RecommendedLinearPeakNit)) {
+                        setup.HdrLinearPeak = disc.RecommendedLinearPeakNit;
+                    } else if (cfg.IsHlg) {
+                        setup.CopyHlgAnchor(cfg);
+                    }
+                    LocalPrefs.SaveExtendedFromSetup(setup);
+                    drawer.SyncFromSetup();
+                    drawer.UpdateAnchorLabel();
+                    RefreshAllCharts();
+                    MessageBox.Show(this, disc.Summary + (string.IsNullOrEmpty(lastReportPath) ? "" : "\n\nReport: " + lastReportPath),
+                        "Discovery completata (0 scritture)", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+            } catch (Exception ex) {
+                CloseSurface();
+                if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Discovery");
+            } finally {
+                if (owns && meter != null) try { meter.Dispose(); } catch { }
+                if (lutGuard != null) try { lutGuard.Dispose(); } catch { }
+                CloseSurface(); running.Dispose(); running = null;
+                SetBusy(false, disc != null ? disc.Summary : "Discovery terminata.");
+            }
+        }
+
+        async void RunTestDlnaPatternAsync() {
+            if (running != null) return;
+            var cfg = setup.Clone();
+            cfg.Hardware = true;
+            cfg.PatternOnly = true;
+            cfg.PatternSource = PatternSourceKind.Dlna;
+            if (string.IsNullOrWhiteSpace(cfg.DlnaTvIp) && tvClient != null) cfg.DlnaTvIp = tvClient.Ip;
+            if (string.IsNullOrWhiteSpace(cfg.DlnaTvIp)) {
+                MessageBox.Show(this, "Indicare l'IP del TV in Source (DLNA) o in Display (Samsung Remote).", "Test DLNA",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            if (!ConfirmHardware(cfg)) return;
+            running = new CancellationTokenSource();
+            var ct = running.Token;
+            SetBusy(true, "Test DLNA (solo pattern · 10 s)…");
+            try {
+                await Task.Run(() => {
+                    Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+                    OpenSurface(cfg, running);
+                    Patch testPatch = cfg.IsHlg
+                        ? Patterns.GrayHlg(cfg, 75)
+                        : (cfg.IsHdr10 ? Patterns.Gray(cfg, 203) : Patterns.Gray(cfg, 80));
+                    InvokeOnSource(() => surface.PaintPatch(testPatch, ct));
+                    AddLog("Test DLNA pattern attivo: " + testPatch.Name + " (10 s, ESC interrompe).");
+                    for (int i = 0; i < 100 && !ct.IsCancellationRequested; i++) {
+                        if (ct.WaitHandle.WaitOne(100)) break;
+                    }
+                });
+            } catch (Exception ex) {
+                CloseSurface();
+                if (!ct.IsCancellationRequested) MessageBox.Show(this, ex.GetBaseException().Message, "Test DLNA");
+            } finally {
+                CloseSurface(); running.Dispose(); running = null;
+                SetBusy(false, "Test DLNA terminato.");
             }
         }
         void SetBusy(bool isBusy, string status = null) {
@@ -2224,6 +2425,16 @@ namespace D65Cal {
                                 cfg.OverrideSdrBlack = preBlackManual;
                                 if (preBlackManual) cfg.Black = preRefBlack;
                                 cfg.MeasuredBlack = preBlackManual || preBlackFallback ? double.NaN : preRefBlack;
+                            } else if (cfg.IsHlg && !cfg.PatternOnly && (phase == "Prima" || phase == "Dopo" || kind == 1 || kind == 11 || !cfg.HasHlgAnchor)) {
+                                engine.AnchorHlg(true, true);
+                                Dispatcher.Invoke(() => {
+                                    activeSessionSetup = cfg.Clone();
+                                    if (phase == "Prima") preSetup = cfg.Clone();
+                                    else if (phase == "Dopo") postSetup = cfg.Clone();
+                                    setup.CopyHlgAnchor(cfg);
+                                    RebuildActivePatch();
+                                    drawer.UpdateAnchorLabel();
+                                });
                             } else if (!cfg.Hdr && cfg.RelativeSdr && !cfg.PatternOnly && (phase == "Prima" || phase == "Dopo" || kind == 1 || kind == 11 || !cfg.HasSdrAnchor)) {
                                 engine.AnchorSdr(true);
                                 Dispatcher.Invoke(() => {
@@ -2238,11 +2449,15 @@ namespace D65Cal {
                                 Dispatcher.Invoke(() => { activeSessionSetup = cfg.Clone(); });
                             }
                             if (phase == "Prima") {
-                                preRefWhite = cfg.EffectiveWhite; preRefBlack = cfg.EffectiveBlack;
-                                preBelow = cfg.BlackBelowFloor;
-                                preBlackFallback = cfg.BlackFallback; preBlackManual = cfg.OverrideSdrBlack || !cfg.RelativeSdr;
+                                preRefWhite = cfg.IsHlg ? cfg.EffectiveHlgWhite : cfg.EffectiveWhite;
+                                preRefBlack = cfg.IsHlg ? cfg.EffectiveHlgBlack : cfg.EffectiveBlack;
+                                preBelow = cfg.IsHlg ? cfg.HlgBlackBelowFloor : cfg.BlackBelowFloor;
+                                preBlackFallback = cfg.IsHlg ? cfg.HlgBlackFallback : cfg.BlackFallback;
+                                preBlackManual = cfg.IsHlg ? cfg.OverrideHlgBlack : (cfg.OverrideSdrBlack || !cfg.RelativeSdr);
+                            } else if (phase == "Dopo") {
+                                postRefWhite = cfg.IsHlg ? cfg.EffectiveHlgWhite : cfg.EffectiveWhite;
+                                postRefBlack = cfg.IsHlg ? cfg.EffectiveHlgBlack : cfg.EffectiveBlack;
                             }
-                            else if (phase == "Dopo") { postRefWhite = cfg.EffectiveWhite; postRefBlack = cfg.EffectiveBlack; }
                             report.PreRefWhite = preRefWhite;
                             report.PostRefWhite = postRefWhite;
                             report.PreRefBlack = preRefBlack;
@@ -2250,9 +2465,11 @@ namespace D65Cal {
                             var seq = Patterns.Series(cfg, kind);
                             totalPatches = seq.Count;
                             engine.TotalPatchCount = seq.Count;
+                            var discRows = kind == 13 ? new List<Reading>() : null;
                             int n = 0;
                             report.Notify = (ph, r) => {
                                 n++;
+                                if (discRows != null) discRows.Add(r);
                                 Dispatcher.Invoke(() => {
                                     liveReadings.Add(r);
                                     if (phase == "Prima") preReadings.Add(r);
@@ -2275,6 +2492,7 @@ namespace D65Cal {
                                 if (cfg.Hardware && p.Hot(cfg)) engine.CoolDown();
                             }
                             ct.ThrowIfCancellationRequested();
+                            if (discRows != null) report.Discovery = DiscoveryAnalyzer.Analyze(cfg, discRows);
                             if (phase == "Prima" && !cfg.PatternOnly) {
                                 preConditions = conditions;
                                 preSetup = cfg.Clone();
@@ -2425,10 +2643,11 @@ namespace D65Cal {
                         engine.OnAnchorUpdated = anchored => Dispatcher.Invoke(() => {
                             activeSessionSetup = anchored.Clone();
                             preSetup = anchored.Clone();
-                            preRefWhite = anchored.EffectiveWhite;
-                            preRefBlack = anchored.EffectiveBlack;
+                            preRefWhite = anchored.IsHlg ? anchored.EffectiveHlgWhite : anchored.EffectiveWhite;
+                            preRefBlack = anchored.IsHlg ? anchored.EffectiveHlgBlack : anchored.EffectiveBlack;
                             if (anchored.Hardware == setup.Hardware && !setup.PatternOnly) {
-                                setup.CopySdrAnchor(anchored);
+                                if (anchored.IsHlg) setup.CopyHlgAnchor(anchored);
+                                else setup.CopySdrAnchor(anchored);
                                 RebuildActivePatch();
                             }
                             drawer.UpdateAnchorLabel();
@@ -2501,7 +2720,8 @@ namespace D65Cal {
                                     preSetup.ActiveGoal = postSetup.ActiveGoal = engine.LastNitRun.Goal;
                                 }
                                 if (cfg.Hardware == setup.Hardware && !setup.PatternOnly) {
-                                    setup.CopySdrAnchor(cfg);
+                                    if (cfg.IsHlg) setup.CopyHlgAnchor(cfg);
+                                    else setup.CopySdrAnchor(cfg);
                                     RebuildActivePatch();
                                 }
                                 drawer.UpdateAnchorLabel();
@@ -2616,7 +2836,7 @@ namespace D65Cal {
                         return;
                     }
                     var black = cfg.Clone();
-                    black.Constant = false; black.Area = 100; black.Background = 0;
+                    black.Constant = false; black.BackgroundMode = PatternBackgroundMode.Black; black.WindowBorderGuard = false; black.Area = 100; black.Background = 0;
                     InvokeOnSource(() => surface.PaintPatch(new Patch(black, "Pausa", V.Grey(cfg.Code(0))), ct));
                     if (ct.WaitHandle.WaitOne(1200)) ct.ThrowIfCancellationRequested();
                 };
@@ -2812,7 +3032,12 @@ namespace D65Cal {
             }
             if (txtPostWhiteRef != null) {
                 bool refShifted = preReadings.Count > 0 && postReadings.Count > 0 && Metrics.ComparePaired(preReadings, postReadings).ReferenceShifted;
-                if (setup.Hdr) {
+                if (setup.IsHlg) {
+                    double lw = double.IsNaN(preRefWhite) ? setup.EffectiveHlgWhite : preRefWhite;
+                    double lwPost = double.IsNaN(postRefWhite) ? setup.EffectiveHlgWhite : postRefWhite;
+                    txtPostWhiteRef.Text = string.Format(inv, "HLG BT.2100-2 · Lw {0:F1} → {1:F1} nit · γ={2:F2}", lw, lwPost, setup.EffectiveHlgGamma);
+                    txtPostWhiteRef.SetResourceReference(TextBlock.ForegroundProperty, "TextMuted");
+                } else if (setup.IsHdr10) {
                     double estKnee = Metrics.EstimateHdrRollOff(resData);
                     string kneeHint = double.IsNaN(estKnee) ? "" : string.Format(inv, " · Roll-Off stimato ~{0:0} nit", estKnee);
                     txtPostWhiteRef.Text = string.Format(inv, "HDR10 PQ (Absolute Y) · Bianco diffuso {0:0} nit · Ginocchio Roll-Off {1:0} nit{2}", setup.HdrDiffuseWhite, setup.HdrLinearPeak, kneeHint);
@@ -2848,6 +3073,7 @@ namespace D65Cal {
         internal void RenderPreviews(string outDir) {
             Directory.CreateDirectory(outDir);
             if (drawer != null && drawer.TbTvIp != null) drawer.TbTvIp.Text = "192.168.1.100"; // Never embed local LAN IP in screenshots!
+            if (drawer != null && drawer.TbDlnaIp != null) drawer.TbDlnaIp.Text = "192.168.1.100";
             // Populate realistic Pre-Cal, Grayscale 21pt, ColorChecker 24 & sample 20pt Q90T grid
             foreach (var p in Patterns.Series(setup, 11)) {
                 var r = new Reading(setup, p, new[] { sim.Read(p, CancellationToken.None), sim.Read(p, CancellationToken.None) }, "Prima");

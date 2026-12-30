@@ -14,7 +14,7 @@ namespace D65Cal {
         TextBox nitWhite, nitLow, nitHigh, nitTol, nitWarn, nitMean, nitMeanWarn, nitMax, nitMaxWarn,
             nitShape, nitShapeWarn, wbMinutes, nitMinutes, calCandidates, calCmsPasses, calRefinements;
         WrapPanel nitLimits, iterationFields;
-        TextBlock destination, preview, explanation;
+        TextBlock destination, preview, explanation, hdrScopeNote;
         Button startCal;
         Expander advancedCal, cmsAdvanced;
         CheckBox cmsWarningsOnly;
@@ -169,27 +169,29 @@ namespace D65Cal {
 
         CalibrationOptions OptionsFor(Setup cfg, AutoCalPlan plan) {
             bool adio20 = plan.HasAdioWb20(cfg);
-            if (!cfg.Hdr && (plan.HasWb || adio20 || plan.HasCms || plan.UsesGoal(cfg))) {
+            bool hdrAdioWb2 = cfg.IsHdr && plan.Profile == CalProfile.Balance && !plan.HdrTone && !plan.HdrFine;
+            if ((!cfg.Hdr && (plan.HasWb || adio20 || plan.HasCms || plan.UsesGoal(cfg))) || hdrAdioWb2) {
                 var it = plan.Iterations = new AdioIterations();
-                if (plan.HasWb || plan.HasCms) it.Candidates = IterationValue(calCandidates,1,20);
-                if (plan.HasCms) {
+                if (plan.HasWb || plan.HasCms || hdrAdioWb2) it.Candidates = IterationValue(calCandidates,1,20);
+                if (plan.HasCms && !cfg.Hdr) {
                     it.CmsPasses = IterationValue(calCmsPasses,1,5);
                     it.Refinements = IterationValue(calRefinements,0,3);
                     plan.CmsSettings = ReadCmsControls();
                 }
-                it.Minutes = IterationValue(!plan.HasCms && !plan.UsesGoal(cfg) ? wbMinutes : nitMinutes,1,180);
+                it.Minutes = IterationValue((!plan.HasCms && !plan.UsesGoal(cfg)) || hdrAdioWb2 ? wbMinutes : nitMinutes,1,180);
             }
             if (plan.UsesGoal(cfg)) plan.Goal = ReadNitGoal(plan.Light);
             return plan.Build(cfg);
         }
 
         string CalDestination() {
-            if (setup.PatternOnly) return "Solo pattern HDMI";
+            if (setup.PatternOnly) return setup.PatternSource == PatternSourceKind.Dlna ? "Solo pattern DLNA" : "Solo pattern HDMI";
             if (!setup.Hardware) return "Simulatore offline · nessuna scrittura sul televisore";
             string tv = tvClient == null || !tvClient.IsPaired ? "TV da associare" : "TV Samsung · " + tvClient.Ip;
             var snap = tvClient == null ? null : tvClient.LastSnapshot;
             if (snap != null) tv += " · ultima lettura " + snap.InputSource + " / " + snap.PictureMode;
-            return tv + " · " + (string.IsNullOrEmpty(setup.Meter) ? "Sonda automatica" : setup.Meter) +
+            string dlnaTag = setup.PatternSource == PatternSourceKind.Dlna ? " · DLNA" : "";
+            return tv + dlnaTag + " · " + (string.IsNullOrEmpty(setup.Meter) ? "Sonda automatica" : setup.Meter) +
                 (string.IsNullOrEmpty(setup.DisplayTechnology) ? "" : " · " + setup.DisplayTechnologyLabel) +
                 (string.IsNullOrEmpty(setup.Correction) ? "" : " · " + Path.GetFileName(setup.Correction));
         }
@@ -199,13 +201,17 @@ namespace D65Cal {
         }
 
         bool ConfirmAutoCal(Setup cfg, AutoCalPlan plan, CalibrationOptions opts, string address, string context) {
-            var audit = RunSignalAudit(true);
+            bool isDlna = cfg.PatternSource == PatternSourceKind.Dlna;
+            var audit = isDlna ? null : RunSignalAudit(true);
             bool fail = audit != null && audit.HasFail;
-            string signal = audit == null ? "Controllo segnale non disponibile." : audit.SummaryLine;
+            string signal = isDlna
+                ? "Sorgente pattern · DLNA Live MPEG-TS (" + address + ":" + cfg.DlnaPort + ")"
+                : (audit == null ? "Controllo segnale non disponibile." : audit.SummaryLine);
             if (fail) signal += "\nAttenzione, anomalie del segnale. Le misure potrebbero essere alterate.\n" +
                 string.Join("\n", audit.Items.Where(i => i.Severity == "fail").Select(i => i.Check + " · " + i.Value + " · " + i.Detail));
+            string srcLine = isDlna ? ("DLNA Live MPEG-TS · " + address + ":" + cfg.DlnaPort) : ("Uscita HDMI · " + cfg.Panel);
             string message = "TV Samsung · " + address + " · " + context.Replace("|", " / ") +
-                "\nUscita HDMI · " + cfg.Panel + "\n" + signal + "\n\n" + plan.Summary(cfg, opts) +
+                "\n" + srcLine + "\n" + signal + "\n\n" + plan.Summary(cfg, opts) +
                 "\n\n" + (opts.DryRun ? "Modifiche reali e temporanee. Al termine verrà richiesto il ripristino del backup." :
                     "Le modifiche accettate resteranno sul televisore.") +
                 "\nVerifica ingresso, modalità immagine e posizione della sonda. Esc interrompe.\n\n" +
@@ -218,16 +224,28 @@ namespace D65Cal {
             if (startCal == null || updatingPlan || running != null) return;
             updatingPlan = true;
             try {
+                bool isHdr = setup.IsHdr;
+                for (int i = 0; i < calProfile.Items.Count; i++)
+                    ((ComboBoxItem)calProfile.Items[i]).IsEnabled = !isHdr || i == 0;
+                useTools.IsEnabled = !isHdr;
+                bool forcedHdrReset = false;
+                if (isHdr && calProfile.SelectedIndex != 0) {
+                    calProfile.SelectedIndex = 0;
+                    forcedHdrReset = true;
+                }
+                if (isHdr && useTools.IsChecked == true) {
+                    useTools.IsChecked = false;
+                    forcedHdrReset = true;
+                }
+                if (isHdr) {
+                    hdrTone.IsChecked = false;
+                    hdrFine.IsChecked = false;
+                    if (forcedHdrReset) calResult.SelectedIndex = (int)CalResult.Restore;
+                }
                 bool tools = useTools.IsChecked == true;
                 for (int i = 0; i < calTool.Items.Count; i++)
-                    ((ComboBoxItem)calTool.Items[i]).IsEnabled = !setup.Hdr || i == calTool.Items.Count-1;
-                if (setup.Hdr && tools && calTool.SelectedIndex != calTool.Items.Count-1) {
-                    // Switching signal must never turn a diagnostic into a writable WB20 session.
-                    useTools.IsChecked = false;
-                    tools = false;
-                    calResult.SelectedIndex = (int)CalResult.Restore;
-                }
-                if (setup.Hdr && !tools) calTool.SelectedIndex = calTool.Items.Count-1;
+                    ((ComboBoxItem)calTool.Items[i]).IsEnabled = !isHdr || i == calTool.Items.Count-1;
+                if (isHdr && !tools) calTool.SelectedIndex = calTool.Items.Count-1;
                 string curMeter = setup.Meter ?? "";
                 if (wb20Include5 != null && !string.Equals(lastWb20MeterHint, curMeter, StringComparison.Ordinal)) {
                     lastWb20MeterHint = curMeter;
@@ -235,6 +253,7 @@ namespace D65Cal {
                 }
                 ShowField(calProfile,!tools);
                 ShowField(calTool,tools);
+                Visible(hdrScopeNote, isHdr);
                 var plan = ReadPlan();
                 if (plan.Diagnostic) {
                     calResult.SelectedIndex = (int)CalResult.Restore;
@@ -243,32 +262,33 @@ namespace D65Cal {
                 calResult.IsEnabled = !plan.Diagnostic;
                 bool light = plan.UsesGoal(setup);
                 bool wb = plan.HasWb && !setup.Hdr, cms = plan.HasCms && !setup.Hdr;
+                bool hdrWb2 = isHdr && plan.Profile == CalProfile.Balance;
                 bool sdrToolWb20 = !setup.Hdr && plan.Profile == CalProfile.Wb20;
                 bool adio20 = plan.HasAdioWb20(setup);
                 ShowField(calLight,light);
                 ShowField(nitWhite,light && plan.Light == LightChoice.Manual);
                 ShowField(nitLow,light && plan.Light == LightChoice.Range);
                 ShowField(nitHigh,light && plan.Light == LightChoice.Range);
-                Visible(hdrTone,setup.Hdr && plan.HasWb);
-                Visible(hdrFine,setup.Hdr && plan.HasWb && !plan.HasProfileWb20);
+                Visible(hdrTone, false);
+                Visible(hdrFine, false);
                 Visible(sdrWb20,wb && !plan.HasProfileWb20);
                 Visible(adioWb20Tool,sdrToolWb20);
                 Visible(wb20Include5,adio20);
-                ShowField(calRb,wb);
+                ShowField(calRb,wb || hdrWb2);
                 Visible(cmsAdvanced,cms);
                 ShowField(calGrid,plan.Map);
                 Visible(probeMap,plan.Map && setup.Hardware);
-                Visible(measureBlack,!plan.Diagnostic && !setup.Hdr && setup.RelativeSdr && !setup.OverrideSdrBlack);
+                Visible(measureBlack,!plan.Diagnostic && ((!setup.Hdr && setup.RelativeSdr && !setup.OverrideSdrBlack) || (setup.IsHlg && !setup.OverrideHlgBlack)));
                 Visible(skipPreCalBackup,setup.Hardware && !plan.Diagnostic && !light);
-                Visible(iterationFields,wb || adio20 || cms || light);
-                ShowField(calCandidates,wb || cms);
-                ShowField(wbMinutes,(wb || adio20) && !cms);
+                Visible(iterationFields,wb || hdrWb2 || adio20 || cms || light);
+                ShowField(calCandidates,wb || hdrWb2 || cms);
+                ShowField(wbMinutes,(wb || hdrWb2 || adio20) && !cms);
                 ShowField(nitMinutes,cms || light);
                 ShowField(calCmsPasses,cms);
                 ShowField(calRefinements,cms);
                 Visible(nitLimits,light);
                 ShowField(nitTol,plan.Light != LightChoice.Range);
-                Visible(advancedCal,wb || sdrToolWb20 || adio20 || cms || light || plan.Map || (setup.Hdr && plan.HasWb) ||
+                Visible(advancedCal,wb || hdrWb2 || sdrToolWb20 || adio20 || cms || light || plan.Map ||
                     measureBlack.Visibility == Visibility.Visible || skipPreCalBackup.Visibility == Visibility.Visible);
                 destination.Text = CalDestination();
                 if (setup.Hardware && !setup.PatternOnly && CalBlock(setup) == null)
@@ -323,6 +343,16 @@ namespace D65Cal {
             useTools.Unchecked += (s,e) => calResult.SelectedIndex = 0;
             calTool.SelectionChanged += (s,e) => calResult.SelectedIndex = 0;
             top.Children.Add(row);
+
+            hdrScopeNote = new TextBlock {
+                Text = "HDR10 / HLG: attivo ADIO 2.2 WB a 2 punti. WB20 e CMS HDR restano fuori perimetro in questa versione.",
+                TextWrapping = TextWrapping.Wrap,
+                FontSize = 11.5,
+                Foreground = StudioTheme.Warn,
+                Margin = new Thickness(0, 2, 0, 4),
+                Visibility = Visibility.Collapsed
+            };
+            top.Children.Add(hdrScopeNote);
 
             var advanced = new StackPanel();
             var choices = new WrapPanel();

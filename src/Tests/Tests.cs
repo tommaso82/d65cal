@@ -4545,6 +4545,7 @@ namespace D65Cal {
                 HlgTests.Run(Assert);
                 DiscoveryTests.Run(Assert);
                 HdrWb2Tests.Run(Assert);
+                UiReportTests.Run(Assert);
                 Console.WriteLine("Ottimizzazione a stadi (D65Cal):");
                 foreach (bool hdr in new[] { false, true }) {
                     foreach (string s in new[] { "normal", "multi", "dry", "cancel", "flat", "clip", "noise" }) {
