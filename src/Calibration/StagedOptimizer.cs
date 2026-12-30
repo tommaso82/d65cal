@@ -39,9 +39,15 @@ namespace D65Cal {
                     throw new InvalidOperationException("WB20 ADIO 2.2 richiede almeno " + minWb20 + " prove in Targets.");
             }
             if (!UseJointWb2 && !RbIterations.HasValue) return;
-            if (!RbIterations.HasValue || RbIterations < 0 || RbIterations > 4 || !UseJointWb2 || !MapExtended || !cfg.RelativeSdr ||
-                cfg.Hdr || Nits != null || MapPanelLight || RunEotf || (RunWb20 && !UseJointWb20) || (RunCms && Cms22 == null) || LightOnly || JointCmsOnly || ProbeCurve)
-                throw new InvalidOperationException("ADIO 2.2 richiede WB2 SDR Relative Y, luce fissa, mappa estesa e 0–4 iterazioni RB.");
+            bool hdrWb2Only = cfg.IsHdr && UseJointWb2 && RunWb2 && !RunEotf && !RunWb20 && !UseJointWb20 && !RunCms &&
+                Cms22 == null && Nits == null && !MapPanelLight && !LightOnly && !JointCmsOnly && !ProbeCurve && !MapResponse;
+            if (!RbIterations.HasValue || RbIterations < 0 || RbIterations > 4 || !UseJointWb2 || !MapExtended ||
+                (!cfg.IsHdr && !cfg.RelativeSdr) ||
+                (cfg.IsHdr && !hdrWb2Only) ||
+                Nits != null || MapPanelLight || RunEotf || (RunWb20 && !UseJointWb20) || (RunCms && Cms22 == null) || LightOnly || JointCmsOnly || ProbeCurve)
+                throw new InvalidOperationException(cfg.IsHdr
+                    ? "ADIO 2.2 HDR richiede WB2pt puro, luce fissa, mappa estesa e 0–4 iterazioni RB."
+                    : "ADIO 2.2 richiede WB2 SDR Relative Y, luce fissa, mappa estesa e 0–4 iterazioni RB.");
             if (cfg.Limit < 30) throw new InvalidOperationException("ADIO 2.2 richiede almeno 30 prove per due mappe WB2.");
         }
         public NitGoal Nits;
@@ -597,7 +603,7 @@ namespace D65Cal {
             for (int i = 0; i < seq.Count; i++) {
                 Patch p = seq[i];
                 CurrentPatchIndex = i + 1;
-                if (C.Hdr && p.Linear.Max > hdrMaxOp) {
+                if (C.IsHdr10 && p.Linear.Max > hdrMaxOp) {
                     throw new InvalidOperationException("Fuori regione PQ operativa (>" + hdrMaxOp.ToString("0", CultureInfo.InvariantCulture) + " nit)");
                 }
                 // AutoCal ALWAYS forces strict multi-sample verification (never Fast1x, never anchor cache reuse!)
@@ -624,7 +630,7 @@ namespace D65Cal {
             for (int i = 0; i < seq.Count; i++) {
                 Patch p = seq[i];
                 CurrentPatchIndex = i + 1;
-                if (C.Hdr && p.Linear.Max > hdrMaxOp) {
+                if (C.IsHdr10 && p.Linear.Max > hdrMaxOp) {
                     throw new InvalidOperationException("Fuori regione PQ operativa (>" + hdrMaxOp.ToString("0", CultureInfo.InvariantCulture) + " nit)");
                 }
                 var r = SampleCore(p, phase, true, false, false, true);
@@ -1208,7 +1214,9 @@ namespace D65Cal {
                 opts.Cms22 = opts.Cms22.Snapshot();
             }
             opts.ValidateWb22(C);
-            if ((opts.JointSession && (C.Hdr || opts.MapResponse)) ||
+            bool hdrJointWb2Only = C.IsHdr && opts.UseJointWb2 && opts.RunWb2 && !opts.RunCms && !opts.RunWb20 &&
+                !opts.UseJointWb20 && !opts.RunEotf && !opts.MapResponse && !opts.LightOnly && !opts.JointCmsOnly && !opts.ProbeCurve;
+            if ((opts.JointSession && (opts.MapResponse || (C.Hdr && !hdrJointWb2Only))) ||
                 (opts.LightOnly && (opts.RunWb2 || opts.RunCms || opts.RunEotf || opts.RunWb20 || opts.Nits == null)) ||
                 (opts.JointCmsOnly && (opts.RunWb2 || !opts.RunCms || opts.UseJointWb2 || opts.UseJointWb20 || opts.RunWb20 || opts.RunEotf)) ||
                 (opts.ProbeCurve && (!opts.RunEotf || !opts.CurveOnly || !opts.DryRun)) ||
@@ -1224,9 +1232,8 @@ namespace D65Cal {
                     opts.DomainGate != null || C.Limit < 15)
                     throw new InvalidOperationException("Il target in nit richiede ADIO 2.2 SDR, controllo luce dedicato, almeno 15 prove e guardie standard.");
             }
-            if (opts.UseJointWb2 && (opts.MapResponse || C.Hdr || !opts.RunWb2 ||
-                opts.Wb2HighIreSdr != 80 || opts.Wb2LowIreSdr != 30))
-                throw new InvalidOperationException("ADIO 2.2 richiede WB2 SDR 30/80.");
+            if (opts.UseJointWb2 && (opts.MapResponse || !opts.RunWb2 || (C.IsSdr && (opts.Wb2HighIreSdr != 80 || opts.Wb2LowIreSdr != 30))))
+                throw new InvalidOperationException("ADIO 2.2 richiede WB2 SDR 30/80 o HDR10/HLG WB2pt.");
             CandidateGate = null;
             ReviewDecision = null;
             if (opts.MapResponse && (C.Hdr || !opts.DryRun || !opts.RunWb2 || opts.RunCms || opts.RunEotf || opts.RunWb20))
@@ -1240,18 +1247,30 @@ namespace D65Cal {
                 MapDisplay(tv, tx, opts, expectedContext);
                 return;
             }
-            if (!C.Hdr && C.RelativeSdr) {
-                EmitProgress("Ancoraggio SDR", "Misura bianco 100% e nero 0% reali (Relative Y)", 0, 5, 0);
-                AnchorSdr(true, true); // AutoCal always uses strict multi-sample anchor
-                C.ValidateSdrReference();
+            if (C.IsHlg && opts.JointSession) {
+                EmitProgress("Ancoraggio HLG", "Misura picco Lw 100% e nero 0% HLG", 0, 5, 0);
+                AnchorHlg(true, true);
                 if (OnAnchorUpdated != null) OnAnchorUpdated(C.Clone());
+                PreAnchor = PhotometricAnchor.FromSetup(C, !C.OverrideHlgBlack && !C.HlgBlackFallback && !double.IsNaN(C.HlgMeasuredBlack));
+            } else if (C.IsHdr10 && opts.JointSession) {
+                EmitProgress("Ancoraggio HDR10", "Misura ancora lineare BT.2408 e picco", 0, 5, 0);
+                PreAnchor = MeasureHdr10Anchor(true, false);
+            } else {
+                if (!C.Hdr && C.RelativeSdr) {
+                    EmitProgress("Ancoraggio SDR", "Misura bianco 100% e nero 0% reali (Relative Y)", 0, 5, 0);
+                    AnchorSdr(true, true); // AutoCal always uses strict multi-sample anchor
+                    C.ValidateSdrReference();
+                    if (OnAnchorUpdated != null) OnAnchorUpdated(C.Clone());
+                }
+                PreAnchor = PhotometricAnchor.FromSetup(C, !C.Hdr && C.RelativeSdr && !C.OverrideSdrBlack && !C.BlackFallback && !double.IsNaN(C.MeasuredBlack));
             }
-            PreAnchor = PhotometricAnchor.FromSetup(C, !C.Hdr && C.RelativeSdr && !C.OverrideSdrBlack && !C.BlackFallback && !double.IsNaN(C.MeasuredBlack));
             if (opts.Nits != null) opts.Nits = opts.Nits.Resolve(C, PreAnchor.White);
             C.ActiveGoal = opts.Nits;
             C.ValidateSdrReference();
             if (opts.JointSession) StartLearning(tx, opts, expectedContext);
-            var independent = Patterns.Fit(C, true, opts.UseJointWb20);
+            var independent = (opts.UseJointWb2 && C.IsHdr)
+                ? Patterns.Wb2BlindSeries(C, false)
+                : Patterns.Fit(C, true, opts.UseJointWb20);
             if (opts.JointColor)
                 for (int i = 0; i < 24; i++) independent.Add(Patterns.ColorCheckerPatch(C, i, C.ColorReferenceLevel));
             int[] state = tv.Snapshot();
@@ -1449,6 +1468,7 @@ namespace D65Cal {
                     }
                     PostAnchor = PreAnchor == null ? null : new PhotometricAnchor {
                         White = PreAnchor.White,
+                        PeakNit = PreAnchor.PeakNit,
                         Black = PreAnchor.Black,
                         BlackMeasured = false,
                         BlackBelowFloor = PreAnchor.BlackBelowFloor,
@@ -1456,7 +1476,7 @@ namespace D65Cal {
                     };
                     bool useDomainGate = opts.EnforceDomainGate || opts.DomainGate != null || opts.JointSession;
                     var gateCriteria = opts.DomainGate ?? (opts.AdioGuards != null ? opts.AdioGuards.ToDomainGateCriteria() : DomainGateCriteria.AdioSdrV1PreRegistered());
-                    if (opts.FixedWbPolicy) gateCriteria = PhotometricReview.FixedWbCriteria(false);
+                    if (opts.FixedWbPolicy) gateCriteria = PhotometricReview.FixedWbCriteria(C, false);
                     LastDomainVerification = Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, preIndep, gateCriteria);
                     LastDomainVerification.RejectionReasons.Clear();
                     LastDomainVerification.Warnings.Add("Nessuna modifica applicata · i controlli ottimali coincidono già con lo stato iniziale verificato.");
@@ -1502,7 +1522,7 @@ namespace D65Cal {
                         PhotometricReview.IsPassiveWhiteAttenuation(tx.Original, state, PreAnchor, PostAnchor, LastJoint);
                     bool useDomainGate = opts.EnforceDomainGate || opts.DomainGate != null || opts.JointSession;
                     var gateCriteria = opts.DomainGate ?? (opts.AdioGuards != null ? opts.AdioGuards.ToDomainGateCriteria() : DomainGateCriteria.AdioSdrV1PreRegistered());
-                    if (opts.FixedWbPolicy) gateCriteria = PhotometricReview.FixedWbCriteria(passiveGain);
+                    if (opts.FixedWbPolicy) gateCriteria = PhotometricReview.FixedWbCriteria(C, passiveGain);
                     if ((opts.JointCmsOnly || opts.LightOnly) && opts.DomainGate == null && opts.AdioGuards == null)
                         gateCriteria.RequireGrayImprovement = false;
                     LastDomainVerification = cms22 ? Metrics.MeasureDomains(C,PreAnchor,PostAnchor,preIndep,candIndep) :
@@ -1520,7 +1540,7 @@ namespace D65Cal {
                             PostAnchor.BlackMeasured ? "misurato" : "ereditato da B0"));
                     }
 
-                    bool review = !opts.DryRun && !C.Hdr && C.RelativeSdr && opts.JointSession &&
+                    bool review = !opts.DryRun && ((!C.Hdr && C.RelativeSdr) || (C.IsHdr && opts.UseJointWb2)) && opts.JointSession &&
                         ReviewWarning != null && opts.DomainGate == null && opts.AdioGuards == null;
                     bool candidateWarning = opts.Nits == null ? PhotometricReview.Eligible(CandidateGate, independent.Count, passiveGain)
                         : CheckNitGate(CandidateGate, candIndep, independent.Count, "Candidata");
@@ -1566,13 +1586,13 @@ namespace D65Cal {
                     if (keep) {
                         if (useDomainGate) {
                             if (review || opts.JointSession) {
-                                VerifySignalBetweenStages("Conferma ADIO SDR");
+                                VerifySignalBetweenStages(C.IsHlg ? "Conferma ADIO HLG" : (C.IsHdr10 ? "Conferma ADIO HDR10" : "Conferma ADIO SDR"));
                                 tx.VerifyCurrent();
                                 PostAnchor = MeasurePostAnchor(PreAnchor, opts.MeasurePostBlack);
                             }
                             bool finalPassiveGain = opts.FixedWbPolicy &&
                                 PhotometricReview.IsPassiveWhiteAttenuation(tx.Original, state, PreAnchor, PostAnchor, LastJoint);
-                            var finalCriteria = opts.FixedWbPolicy ? PhotometricReview.FixedWbCriteria(finalPassiveGain) : gateCriteria;
+                            var finalCriteria = opts.FixedWbPolicy ? PhotometricReview.FixedWbCriteria(C, finalPassiveGain) : gateCriteria;
                             var finalGate = cms22 ? Metrics.MeasureDomains(C,PreAnchor,PostAnchor,preIndep,finalIndep) :
                                 Metrics.EvaluateDomainGate(C, PreAnchor, PostAnchor, preIndep, finalIndep, finalCriteria);
                             LastDomainVerification = finalGate;

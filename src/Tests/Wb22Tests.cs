@@ -448,7 +448,10 @@ namespace D65Cal {
                 !opt.RunCms && !opt.RunEotf && !opt.RunWb20 && opt.Nits == null, "Multi-Scala · profilo WB2 isolato");
             Assert(new AutoCalPlan().Build(c).RbIterations == 2, "Multi-Scala · motore SDR predefinito");
             Throws<InvalidOperationException>(() => form.Build(new Setup { RelativeSdr = false }));
-            Assert(!form.Build(new Setup { Hdr = true }).UseJointWb2, "HDR separato");
+            Assert(form.Build(new Setup { Standard = SignalStandard.Hdr10 }).UseJointWb2
+                && form.Build(new Setup { Standard = SignalStandard.Hlg }).UseJointWb2
+                && !new AutoCalPlan { Profile = CalProfile.BalanceCms }.Build(new Setup { Hdr = true }).UseJointWb2,
+                "HDR10/HLG WB2pt ADIO 2.2 abilitato · BalanceCms HDR separato");
             Throws<InvalidOperationException>(() => form.Build(new Setup { Limit = 29 }));
             foreach (int n in new[] { -1, 5 }) {
                 form.RbIterations = n;

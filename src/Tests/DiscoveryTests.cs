@@ -22,10 +22,11 @@ namespace D65Cal {
                 var blind = Patterns.BlindGrayLevels(c);
                 bool disjoint = !blind.Any(b => fast.Any(f => Math.Abs(f - b) < 1e-6))
                     && !blind.Any(b => cp.Any(k => Math.Abs(k - b) < 1e-6));
+                bool subset = fast.All(f => cp.Contains(f));
                 var series = Patterns.Wb2BlindSeries(c);
                 int expectedGray = std == SignalStandard.Sdr ? 7 : 6;
-                assert(disjoint && series.Count(p => p.Grey) == expectedGray && series.Count(p => !p.Grey) == 6,
-                    "Disgiunzione training/blind WB2 e composizione serie per " + std);
+                assert(disjoint && subset && series.Count(p => p.Grey) == expectedGray && series.Count(p => !p.Grey) == 6,
+                    "Disgiunzione training/blind WB2, FastLevels ⊂ CheckpointLevels e composizione serie per " + std);
             }
 
             // HDR10 matrix across HdrLinearPeak x Ceiling
@@ -39,11 +40,12 @@ namespace D65Cal {
                     var series = Patterns.Wb2BlindSeries(c);
                     bool disjoint = !blind.Any(b => fast.Any(f => Math.Abs(f - b) < 1e-6))
                         && !blind.Any(b => cp.Any(k => Math.Abs(k - b) < 1e-6));
+                    bool subset = fast.All(f => cp.Contains(f));
                     bool bounds = fast.All(v => v < peak && v < ceil)
                         && cp.All(v => v < peak && v < ceil)
                         && blind.All(v => v < peak && v < ceil);
                     bool counts = series.Count(p => p.Grey) == 6 && series.Count(p => !p.Grey) == 6;
-                    if (!disjoint || !bounds || !counts) {
+                    if (!disjoint || !subset || !bounds || !counts) {
                         allOk = false;
                     }
                 }

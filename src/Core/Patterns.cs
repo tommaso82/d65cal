@@ -167,7 +167,7 @@ namespace D65Cal {
                 int hi = Hdr10HighLinearLevel(c);
                 int mid5 = hi > 215 ? 203 : (hi > 150 ? 140 : 120);
                 if (mid5 == hi) mid5 = hi - 20;
-                return new[] { 5, 15, 50, 100, mid5, hi };
+                return new[] { 5, 10, 50, 100, mid5, hi };
             }
             return new[] { 20, 30, 50, 80, 90, 100 };
         }

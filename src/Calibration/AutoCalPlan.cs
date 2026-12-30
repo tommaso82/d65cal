@@ -25,7 +25,10 @@ namespace D65Cal {
         internal bool HasAdioWb20(Setup cfg) { return !cfg.Hdr && (HasProfileWb20 || (AdioWb20 && (HasWb || Profile == CalProfile.Wb20))); }
         internal bool Diagnostic { get { return Map || Profile == CalProfile.Gamma; } }
         internal bool UsesGoal(Setup cfg) { return Profile == CalProfile.OnlyLight && cfg.RelativeSdr && !cfg.Hdr; }
-        internal bool CanReview(Setup cfg) { return cfg.RelativeSdr && !cfg.Hdr && (HasWb || HasAdioWb20(cfg) || HasCms || UsesGoal(cfg)); }
+        internal bool CanReview(Setup cfg) {
+            return (!cfg.Hdr && cfg.RelativeSdr && (HasWb || HasAdioWb20(cfg) || HasCms || UsesGoal(cfg)))
+                || (cfg.IsHdr && Profile == CalProfile.Balance && !HdrTone && !HdrFine);
+        }
 
         internal static string BlockReason(Setup cfg, bool paired, bool unlocked) {
             if (cfg.PatternOnly) return "Solo pattern. In Meter seleziona la sonda oppure il simulatore.";
@@ -45,6 +48,7 @@ namespace D65Cal {
                 throw new InvalidOperationException("Seleziona SDR Relative Y per WB2, WB20 ADIO e regolazione della luminosità.");
             bool tone = Profile == CalProfile.Gamma;
             bool useAdioWb20 = HasAdioWb20(cfg);
+            bool hdrAdioWb2 = cfg.IsHdr && Profile == CalProfile.Balance && !HdrTone && !HdrFine;
             bool runWb20 = Profile == CalProfile.Wb20 || HasProfileWb20 || useAdioWb20 || (cfg.Hdr && HasWb && HdrFine);
             if (runWb20) cfg.Multipoint = true;
             var o = new CalibrationOptions {
@@ -53,12 +57,12 @@ namespace D65Cal {
                 UseJointWb20 = useAdioWb20,
                 Wb20Include5Pct = useAdioWb20 && Wb20Include5Pct,
                 RunEotf = tone || (cfg.Hdr && HasWb && HdrTone), ProbeCurve = tone,
-                MapResponse = Map, MapExtended = Map ? Extended : HasWb && !cfg.Hdr,
+                MapResponse = Map, MapExtended = Map ? Extended : (HasWb && !cfg.Hdr) || hdrAdioWb2,
                 MapPanelLight = Map && ProbeMap && cfg.Hardware,
-                UseJointWb2 = HasWb && !cfg.Hdr,
+                UseJointWb2 = (HasWb && !cfg.Hdr) || hdrAdioWb2,
                 JointCmsOnly = !cfg.Hdr && Profile == CalProfile.OnlyCms,
                 LightOnly = Profile == CalProfile.OnlyLight,
-                MeasurePostBlack = !Diagnostic && !cfg.Hdr && cfg.RelativeSdr && !cfg.OverrideSdrBlack && PostBlack,
+                MeasurePostBlack = !Diagnostic && ((!cfg.Hdr && cfg.RelativeSdr && !cfg.OverrideSdrBlack) || (cfg.IsHlg && !cfg.OverrideHlgBlack)) && PostBlack,
                 DryRun = Diagnostic || Result == CalResult.Restore,
                 AskBeforeKeep = !Diagnostic && Result == CalResult.Ask,
                 SkipPreCalBackup = !Diagnostic && !UsesGoal(cfg) && cfg.Hardware && SkipPreCalBackup
@@ -93,11 +97,14 @@ namespace D65Cal {
             var g = o.Nits;
             if (g != null) steps.Add("luce ±" + NitGoal.Travel + " tacche");
             if (o.RunEotf) steps.Add(o.ProbeCurve ? "mappa gamma e ombre con rientro" : "gamma e ombre");
+            var sched = Wb2Schedule.For(cfg);
+            string fastTxt = string.Join("/", sched.FastLevels) + sched.LevelUnit;
+            string fullTxt = string.Join("/", sched.FullLevels) + sched.LevelUnit;
             if (o.MapResponse) {
-                steps.Add("mappa " + (o.MapExtended ? "20/30/50/80/90/100%" : "30/80/100%"));
+                steps.Add("mappa " + (o.MapExtended ? fullTxt : fastTxt));
                 if (o.MapPanelLight) steps.Add("luce ±1 se disponibile");
             } else if (o.UseJointWb2) {
-                steps.Add("mappa direzionale rapida 30/80/100%");
+                steps.Add("mappa direzionale rapida " + fastTxt);
             }
             if (o.RbIterations.HasValue) {
                 steps.Add("ADIO Multi-Scala · avvicinamento rapido WB2");
@@ -116,7 +123,7 @@ namespace D65Cal {
             var details = new List<string>();
             if (g != null) details.Add(g.Description());
             if (Map) details.Add("Fino a " + (15 + (o.MapPanelLight ? 2 : 0)) * (o.MapExtended ? 6 : 3) + " patch");
-            if (o.UseJointWb2) details.Add("Sonde direzionali 30/80/100% · checkpoint 20/30/50/80/90/100%");
+            if (o.UseJointWb2) details.Add("Sonde direzionali " + fastTxt + " · checkpoint " + fullTxt);
             if (o.UseJointWb20) details.Add("Pettine 25/55/85% · Tikhonov a banda ΔE00");
             if (o.Cms22 != null) {
                 details.Add("CMS OFAT ±3");
@@ -126,7 +133,7 @@ namespace D65Cal {
                 if (HasWb || HasCms) details.Add("max " + o.Iterations.Candidates + " candidati");
                 details.Add("ricerca max " + o.Iterations.Minutes + " min");
             }
-            string target = cfg.Hdr ? "HDR10 · PQ" : "SDR · D65 · " + cfg.GammaShortLabel;
+            string target = cfg.IsHlg ? "HLG · BT.2100" : (cfg.IsHdr10 ? "HDR10 · PQ" : "SDR · D65 · " + cfg.GammaShortLabel);
             string warn5 = (o.UseJointWb20 && o.Wb20Include5Pct) ? MeterGuidance.Wb20Node5PctWarning(cfg.Meter) : null;
             string warnFast = o.SkipPreCalBackup
                 ? "Backup integrale pre-AutoCal saltato (modalità veloce): nessuna scansione 60+18 celle; rollback locale sui soli controlli modificati."

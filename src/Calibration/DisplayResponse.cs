@@ -133,15 +133,19 @@ namespace D65Cal {
         }
 
         static bool DetectPositiveHighlightClip(ResponseScan baseline, ResponseScan probe, int[] levels) {
-            var p100 = probe.Points.FirstOrDefault(p => p.Level == 100);
+            if (levels == null || levels.Length == 0) return false;
+            int hiLvl = levels[levels.Length - 1];
+            int midLvl = levels.Length >= 2 ? levels[levels.Length - 2] : -1;
+            var p100 = probe.Points.FirstOrDefault(p => p.Level == hiLvl);
             if (p100 != null) {
-                var c100 = baseline.At(100);
+                var c100 = baseline.At(hiLvl);
                 if (100.0 * (p100.Y / c100.Y - 1.0) > 4.5) return true;
             }
-            var p80 = probe.Points.FirstOrDefault(p => p.Level == 80);
+            if (midLvl < 0) return false;
+            var p80 = probe.Points.FirstOrDefault(p => p.Level == midLvl);
             if (p80 == null || p100 == null) return false;
-            var c80 = baseline.At(80);
-            var c100b = baseline.At(100);
+            var c80 = baseline.At(midLvl);
+            var c100b = baseline.At(hiLvl);
             double sigY80 = Math.Sqrt(p80.SigmaY * p80.SigmaY + c80.SigmaY * c80.SigmaY);
             double sigUv80 = Math.Sqrt(p80.SigmaUvMilli * p80.SigmaUvMilli + c80.SigmaUvMilli * c80.SigmaUvMilli);
             double sigY100 = Math.Sqrt(p100.SigmaY * p100.SigmaY + c100b.SigmaY * c100b.SigmaY);

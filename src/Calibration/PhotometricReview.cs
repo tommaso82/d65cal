@@ -47,6 +47,12 @@ namespace D65Cal {
             return anyReduced;
         }
 
+        internal static DomainGateCriteria FixedWbCriteria(Setup cfg, bool passiveGainAttenuation = false) {
+            if (cfg != null && cfg.IsHdr10) return DomainGateCriteria.AdioHdr10Wb2PreRegistered(passiveGainAttenuation);
+            if (cfg != null && cfg.IsHlg) return DomainGateCriteria.AdioHlgWb2PreRegistered(passiveGainAttenuation);
+            return FixedWbCriteria(passiveGainAttenuation);
+        }
+
         internal static DomainGateCriteria FixedWbCriteria(bool passiveGainAttenuation = false) {
             var criteria = DomainGateCriteria.AdioSdrV1PreRegistered();
             if (passiveGainAttenuation) {
@@ -82,7 +88,7 @@ namespace D65Cal {
         public static string Describe(DomainVerificationResult d) {
             var p = d.Photometry;
             return string.Format(CultureInfo.InvariantCulture,
-                "ΔE00 RMS {0:F2} → {1:F2} · grigi {2:F2} → {3:F2} · colori {4:F2} → {5:F2}\n" +
+                "ΔE RMS {0:F2} → {1:F2} · grigi {2:F2} → {3:F2} · colori {4:F2} → {5:F2}\n" +
                 "Bianco {6:F2} → {7:F2} nit ({8:+0.00;-0.00;0}%) · variazione errore Y {9:+0.00;-0.00;0} pp · EOTF {10:+0.00;-0.00;0} pp\n",
                 d.PreOverallRmsDe, d.PostOverallRmsDe, d.PreGrayRmsDe, d.PostGrayRmsDe,
                 d.PreColorRmsDe, d.PostColorRmsDe, p.PreAnchor.White, p.PostAnchor.White,

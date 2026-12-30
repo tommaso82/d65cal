@@ -128,13 +128,23 @@ namespace D65Cal {
                 report("Serie non confrontabili",true);
             } else {
                 double passiveScale = 1.0;
+                string deLbl = C.IsHdr ? "ΔE ITP" : "ΔE00";
+                Setup postHlgSetup = null;
+                if (C.IsHlg && gate.Photometry != null && gate.Photometry.PostAnchor != null && gate.Photometry.PostAnchor.White > 0.0) {
+                    postHlgSetup = C.Clone();
+                    postHlgSetup.HlgMeasuredWhite = gate.Photometry.PostAnchor.White;
+                    if (!double.IsNaN(gate.Photometry.PostAnchor.Black) && gate.Photometry.PostAnchor.Black >= 0.0)
+                        postHlgSetup.HlgMeasuredBlack = gate.Photometry.PostAnchor.Black;
+                }
                 if (fixedWb) {
                     var p = gate.Photometry;
                     if (p == null || !p.HasData || p.LevelCount != gate.GrayCount || p.Levels.Count != gate.GrayCount ||
                         gate.GrayCount == 0 || gate.ColorCount == 0) {
                         report("Verifica indipendente incompleta", true);
                     } else {
-                        var strict = DomainGateCriteria.AdioSdrV1PreRegistered();
+                        var strict = C.IsHlg ? DomainGateCriteria.AdioHlgWb2PreRegistered(false)
+                            : (C.IsHdr10 ? DomainGateCriteria.AdioHdr10Wb2PreRegistered(false)
+                                : DomainGateCriteria.AdioSdrV1PreRegistered());
                         if (passiveGain && p.PreAnchor != null && p.PostAnchor != null && p.PostAnchor.White > 0 && p.DeltaWhitePct < -strict.MaxWhiteLossPct)
                             passiveScale = p.PreAnchor.White / p.PostAnchor.White;
                         if (gate.PassDeltaWhite && Math.Abs(p.DeltaWhitePct) > strict.MaxWhiteLossPct)
@@ -148,28 +158,43 @@ namespace D65Cal {
                             report(string.Format(CultureInfo.InvariantCulture, "MAPE EOTF +{0:F2} pp", p.DeltaPureEotfMeanAbsYPct), false);
                     }
                     double noise = Math.Sqrt(before.Zip(after, (a,b) => a.Noise*a.Noise + b.Noise*b.Noise).Average());
-                    if (!(gate.PostOverallRmsDe <= gate.PreOverallRmsDe + AdaptiveSearch.Margin(noise)))
-                        report("Regressione del ΔE00 RMS complessivo oltre il rumore", true);
+                    double overallAfter = gate.PostOverallRmsDe;
+                    if (C.IsHdr10 && passiveGain && passiveScale > 1.0) {
+                        double sumSq = 0.0;
+                        for (int i = 0; i < after.Count; i++) {
+                            double dScaled = C.Delta(after[i].XYZ * passiveScale, after[i].P.Target);
+                            sumSq += dScaled * dScaled;
+                        }
+                        overallAfter = Math.Min(overallAfter, Math.Sqrt(sumSq / after.Count));
+                    }
+                    if (!(overallAfter <= gate.PreOverallRmsDe + AdaptiveSearch.Margin(noise)))
+                        report("Regressione del " + deLbl + " RMS complessivo oltre il rumore", true);
                 }
                 for (int i = 0; i < before.Count; i++) {
                     var a = before[i]; var b = after[i];
                     double uncertainty = Math.Sqrt(a.Noise*a.Noise + b.Noise*b.Noise);
-                    double loss = b.Delta-a.Delta;
-                    if (loss > (fixedWb ? Math.Max(0.50,3*uncertainty) : Math.Max(0.20,2*uncertainty))) {
+                    double bDelta = postHlgSetup != null
+                        ? Science.ITP(b.XYZ, b.P.WithReference(postHlgSetup).Target)
+                        : b.Delta;
+                    double loss = bDelta - a.Delta;
+                    double warnThr = fixedWb ? Math.Max(C.IsHdr ? 0.80 : 0.50, 3*uncertainty) : Math.Max(0.20, 2*uncertainty);
+                    double vetoThr = Math.Max(fixedWb ? (C.IsHdr ? 2.5 : 2.0) : 0.50, 3*uncertainty);
+                    if (loss > warnThr) {
                         double effectiveLoss = loss;
                         if (fixedWb && passiveScale > 1.0 && Reading.ValidXYZ(b.XYZ) && b.XYZ.Y > 0)
                             effectiveLoss = Math.Min(loss, C.Delta(b.XYZ * passiveScale, b.P.Target) - a.Delta);
-                        report(string.Format(CultureInfo.InvariantCulture,"{0} · ΔE00 {1:F2} → {2:F2} (rumore {3:F2})",
-                            a.P.Name,a.Delta,b.Delta,uncertainty), effectiveLoss > Math.Max(fixedWb ? 2.0 : 0.50,3*uncertainty));
+                        report(string.Format(CultureInfo.InvariantCulture,"{0} · {4} {1:F2} → {2:F2} (rumore {3:F2})",
+                            a.P.Name,a.Delta,bDelta,uncertainty,deLbl), effectiveLoss > vetoThr);
                     }
                 }
                 var bands = opts.Nits ?? new NitGoal();
                 var gray = after.Where(r => r.P.Grey).ToList();
                 if ((opts.RunWb2 || opts.UseJointWb20) && opts.Nits == null && gray.Count > 0) {
-                    double mean = gray.Average(r => r.Delta), max = gray.Max(r => r.Delta);
-                    bool exceeds = mean > bands.WarnMeanDe || max > bands.WarnMaxDe;
+                    double mean = postHlgSetup != null ? gray.Average(r => Science.ITP(r.XYZ, r.P.WithReference(postHlgSetup).Target)) : gray.Average(r => r.Delta);
+                    double max = postHlgSetup != null ? gray.Max(r => Science.ITP(r.XYZ, r.P.WithReference(postHlgSetup).Target)) : gray.Max(r => r.Delta);
+                    bool exceeds = C.IsHdr ? (mean > 3.5 || max > 6.0) : (mean > bands.WarnMeanDe || max > bands.WarnMaxDe);
                     if (fixedWb ? exceeds : mean > bands.MeanDe || max > bands.MaxDe)
-                        report(string.Format(CultureInfo.InvariantCulture,"Grigi ΔE00 medio {0:F2}, massimo {1:F2}",mean,max),
+                        report(string.Format(CultureInfo.InvariantCulture,"Grigi {2} medio {0:F2}, massimo {1:F2}",mean,max,deLbl),
                             !fixedWb && exceeds);
                 }
                 if (opts.UseJointWb20 && LastWb20 != null && LastWb20.PreWb20Restored) {

@@ -520,10 +520,10 @@ namespace D65Cal {
                     Back = cfg.Code(Science.Clamp(bgSig, 0.0, 1.0));
                 } else {
                     // Physical linear-luminance constant APL: (Area * Y_patch + (100 - Area) * Y_bg) / 100 = APL% * Y_ref
-                    double refY = cfg.Hdr ? cfg.HdrDiffuseWhite : cfg.EffectiveWhite;
+                    double refY = cfg.IsHdr10 ? cfg.HdrDiffuseWhite : (cfg.IsHlg ? cfg.ColorReferenceLevel : cfg.EffectiveWhite);
                     double desiredMeanY = (cfg.Apl / 100.0) * refY;
                     double bgY = (desiredMeanY * 100.0 - Target.Y * Area) / (100.0 - Area);
-                    double maxBgY = cfg.Hdr ? 10000.0 : cfg.EffectiveWhite;
+                    double maxBgY = cfg.IsHdr10 ? 10000.0 : (cfg.IsHlg ? cfg.EffectiveHlgWhite : cfg.EffectiveWhite);
                     if (bgY < -1e-6 || bgY > maxBgY + 1e-6) throw new ArgumentException("APL irrealizzabile per " + Name);
                     Back = cfg.Code(cfg.Encode(Math.Max(0.0, bgY)));
                 }
@@ -976,6 +976,32 @@ namespace D65Cal {
                 EnforcePhotometricGuards = true
             };
         }
+
+        public static DomainGateCriteria AdioHdr10Wb2PreRegistered(bool passiveGain = false) {
+            return new DomainGateCriteria {
+                MaxWhiteLossPct = passiveGain ? 10.0 : 5.0,
+                MaxWhiteRisePct = 4.5,
+                AllowPassiveWhiteOffset = passiveGain,
+                MaxTotalYRegressionPp = 2.0,
+                MaxPureEotfRegressionPp = 1.5,
+                MaxColorDeRegression = 0.40,
+                RequireGrayImprovement = true,
+                EnforcePhotometricGuards = true
+            };
+        }
+
+        public static DomainGateCriteria AdioHlgWb2PreRegistered(bool passiveGain = false) {
+            return new DomainGateCriteria {
+                MaxWhiteLossPct = passiveGain ? 10.0 : 5.0,
+                MaxWhiteRisePct = 4.5,
+                AllowPassiveWhiteOffset = passiveGain,
+                MaxTotalYRegressionPp = 2.0,
+                MaxPureEotfRegressionPp = 1.5,
+                MaxColorDeRegression = 0.40,
+                RequireGrayImprovement = true,
+                EnforcePhotometricGuards = true
+            };
+        }
     }
 
     public sealed class DomainVerificationResult {
@@ -988,6 +1014,10 @@ namespace D65Cal {
         public double PostGrayMaxUvMilli = double.NaN;
         public double PreGrayRmsDe = double.NaN;
         public double PostGrayRmsDe = double.NaN;
+        public double PreGrayRmsDeChroma = double.NaN;
+        public double PostGrayRmsDeChroma = double.NaN;
+        public double PostGrayRmsDePassiveScaled = double.NaN;
+        public double PostColorRmsDePassiveScaled = double.NaN;
         public double PreGrayNoise = double.NaN;
         public double PostGrayNoise = double.NaN;
         public double PreColorRmsDe = double.NaN;
@@ -1169,21 +1199,37 @@ namespace D65Cal {
             }
 
             foreach (var preR in preList) {
+                if (baseSetup.IsHdr10 && preR.RollOff) continue;
                 string key = PatchKey(preR.P);
                 Queue<Reading> q;
                 if (!postQueues.TryGetValue(key, out q) || q.Count == 0) continue;
                 var postR = q.Dequeue();
+                if (baseSetup.IsHdr10 && postR.RollOff) continue;
                 double sig = baseSetup.Signal(preR.P.Codes.Y);
                 if (sig <= 0.0) continue;
-                double yRef0 = preAnchor != null ? DecodeForAnchor(baseSetup, preAnchor, sig) : preR.P.Target.Y;
-                double yRef1 = postAnchor != null ? DecodeForAnchor(baseSetup, postAnchor, sig) : yRef0;
-                if (yRef0 <= 0.0 || yRef1 <= 0.0 || double.IsNaN(yRef0) || double.IsNaN(yRef1)) continue;
-
-                double purePre = 100.0 * (preR.XYZ.Y / yRef0 - 1.0);
-                if (targetAnchor != null) yRef0 = DecodeForAnchor(baseSetup, targetAnchor, sig);
-                double totPre = 100.0 * (preR.XYZ.Y / yRef0 - 1.0);
-                double totPost = 100.0 * (postR.XYZ.Y / yRef0 - 1.0);
-                double purePost = 100.0 * (postR.XYZ.Y / yRef1 - 1.0);
+                double yRef0, yRef1, purePre, purePost, totPre, totPost;
+                if (baseSetup.IsHdr10) {
+                    double preScale = (preAnchor != null && preAnchor.White > 0.0 && baseSetup.HdrDiffuseWhite > 0.0)
+                        ? (preAnchor.White / baseSetup.HdrDiffuseWhite) : 1.0;
+                    double postScale = (postAnchor != null && postAnchor.White > 0.0 && baseSetup.HdrDiffuseWhite > 0.0)
+                        ? (postAnchor.White / baseSetup.HdrDiffuseWhite) : preScale;
+                    yRef0 = preR.P.Target.Y;
+                    yRef1 = yRef0 * postScale;
+                    if (yRef0 <= 0.0 || yRef1 <= 0.0 || double.IsNaN(yRef0) || double.IsNaN(yRef1)) continue;
+                    purePre = 100.0 * (preR.XYZ.Y / (yRef0 * preScale) - 1.0);
+                    purePost = 100.0 * (postR.XYZ.Y / (yRef0 * postScale) - 1.0);
+                    totPre = 100.0 * (preR.XYZ.Y / yRef0 - 1.0);
+                    totPost = 100.0 * (postR.XYZ.Y / yRef0 - 1.0);
+                } else {
+                    yRef0 = preAnchor != null ? DecodeForAnchor(baseSetup, preAnchor, sig) : preR.P.Target.Y;
+                    yRef1 = postAnchor != null ? DecodeForAnchor(baseSetup, postAnchor, sig) : yRef0;
+                    if (yRef0 <= 0.0 || yRef1 <= 0.0 || double.IsNaN(yRef0) || double.IsNaN(yRef1)) continue;
+                    purePre = 100.0 * (preR.XYZ.Y / yRef0 - 1.0);
+                    if (targetAnchor != null) yRef0 = DecodeForAnchor(baseSetup, targetAnchor, sig);
+                    totPre = 100.0 * (preR.XYZ.Y / yRef0 - 1.0);
+                    totPost = 100.0 * (postR.XYZ.Y / yRef0 - 1.0);
+                    purePost = 100.0 * (postR.XYZ.Y / yRef1 - 1.0);
+                }
                 res.Levels.Add(new PhotometricLevelDelta {
                     Name = preR.P.Name,
                     Ire = preR.P.Ire,
@@ -1252,15 +1298,26 @@ namespace D65Cal {
                 else { preColors.Add(preR); postColors.Add(postR); }
             }
 
+            Setup postHlgSetup = null;
+            if (baseSetup != null && baseSetup.IsHlg && postAnchor != null && postAnchor.White > 0.0) {
+                postHlgSetup = baseSetup.Clone();
+                postHlgSetup.HlgMeasuredWhite = postAnchor.White;
+                if (!double.IsNaN(postAnchor.Black) && postAnchor.Black >= 0.0)
+                    postHlgSetup.HlgMeasuredBlack = postAnchor.Black;
+            }
+            Func<Reading, double> evalPostDe = r => postHlgSetup != null
+                ? Science.ITP(r.XYZ, r.P.WithReference(postHlgSetup).Target)
+                : r.Delta;
+
             if (preCommon.Count > 0) {
                 res.PreOverallRmsDe = Math.Sqrt(preCommon.Average(r => r.Delta * r.Delta));
-                res.PostOverallRmsDe = Math.Sqrt(postCommon.Average(r => r.Delta * r.Delta));
+                res.PostOverallRmsDe = Math.Sqrt(postCommon.Average(r => { double d = evalPostDe(r); return d * d; }));
             }
 
             res.GrayCount = preGrays.Count;
             if (res.GrayCount > 0) {
                 res.PreGrayRmsDe = Math.Sqrt(preGrays.Average(r => r.Delta * r.Delta));
-                res.PostGrayRmsDe = Math.Sqrt(postGrays.Average(r => r.Delta * r.Delta));
+                res.PostGrayRmsDe = Math.Sqrt(postGrays.Average(r => { double d = evalPostDe(r); return d * d; }));
                 res.PreGrayNoise = Math.Sqrt(preGrays.Average(r => r.Noise * r.Noise));
                 res.PostGrayNoise = Math.Sqrt(postGrays.Average(r => r.Noise * r.Noise));
                 var preUvs = preGrays.Select(r => 1000.0 * (r.UV - r.TargetUV).Norm).ToList();
@@ -1269,16 +1326,36 @@ namespace D65Cal {
                 res.PostGrayRmsUvMilli = Math.Sqrt(postUvs.Average(x => x * x));
                 res.PreGrayMaxUvMilli = preUvs.Max();
                 res.PostGrayMaxUvMilli = postUvs.Max();
+                if (baseSetup != null && baseSetup.IsHdr10) {
+                    res.PreGrayRmsDeChroma = Math.Sqrt(preGrays.Average(r => {
+                        double di, dc; Science.ItpComponents(r.XYZ, r.P.Target, out di, out dc); return dc * dc;
+                    }));
+                    res.PostGrayRmsDeChroma = Math.Sqrt(postGrays.Average(r => {
+                        double di, dc; Science.ItpComponents(r.XYZ, r.P.Target, out di, out dc); return dc * dc;
+                    }));
+                    double pScale = (preAnchor != null && postAnchor != null && postAnchor.White > 0.0 && postAnchor.White < preAnchor.White)
+                        ? (preAnchor.White / postAnchor.White) : 1.0;
+                    res.PostGrayRmsDePassiveScaled = Math.Sqrt(postGrays.Average(r => {
+                        double d = Science.ITP(r.XYZ * pScale, r.P.Target); return d * d;
+                    }));
+                }
             }
 
             res.ColorCount = preColors.Count;
             if (res.ColorCount > 0) {
                 res.PreColorRmsDe = Math.Sqrt(preColors.Average(r => r.Delta * r.Delta));
-                res.PostColorRmsDe = Math.Sqrt(postColors.Average(r => r.Delta * r.Delta));
+                res.PostColorRmsDe = Math.Sqrt(postColors.Average(r => { double d = evalPostDe(r); return d * d; }));
                 res.PreColorMaxDe = preColors.Max(r => r.Delta);
-                res.PostColorMaxDe = postColors.Max(r => r.Delta);
+                res.PostColorMaxDe = postColors.Max(r => evalPostDe(r));
                 res.PreColorNoise = Math.Sqrt(preColors.Average(r => r.Noise * r.Noise));
                 res.PostColorNoise = Math.Sqrt(postColors.Average(r => r.Noise * r.Noise));
+                if (baseSetup != null && baseSetup.IsHdr10) {
+                    double pScale = (preAnchor != null && postAnchor != null && postAnchor.White > 0.0 && postAnchor.White < preAnchor.White)
+                        ? (preAnchor.White / postAnchor.White) : 1.0;
+                    res.PostColorRmsDePassiveScaled = Math.Sqrt(postColors.Average(r => {
+                        double d = Science.ITP(r.XYZ * pScale, r.P.Target); return d * d;
+                    }));
+                }
             }
 
             return res;
@@ -1291,8 +1368,9 @@ namespace D65Cal {
             var inv = System.Globalization.CultureInfo.InvariantCulture;
             var crit = criteria ?? DomainGateCriteria.AdioSdrV1PreRegistered();
             var res = MeasureDomains(baseSetup, preAnchor, postAnchor, preReadings, postReadings);
-            // 1. Photometric guards (SDR Relative Y)
-            bool enforceSdrPhoto = crit.EnforcePhotometricGuards && baseSetup != null && !baseSetup.Hdr;
+            // 1. Photometric guards (SDR Relative Y, HLG relative Lw, HDR10 linear anchor)
+            bool enforceSdrPhoto = crit.EnforcePhotometricGuards && baseSetup != null &&
+                (!baseSetup.Hdr || (preAnchor != null && postAnchor != null && preAnchor.White > 0.0 && postAnchor.White > 0.0));
             if (!enforceSdrPhoto) {
                 res.PassDeltaWhite = true;
                 res.PassTotalY = true;
@@ -1352,11 +1430,21 @@ namespace D65Cal {
                 res.PassGrayDomain = !crit.RequireGrayImprovement;
                 if (!res.PassGrayDomain) res.RejectionReasons.Add("Dominio grigi assente nella verifica indipendente.");
             } else {
-                double gFloor = Math.Max(baseSetup != null && baseSetup.Hdr ? 0.04 : 0.015, Math.Max(res.PreGrayNoise, res.PostGrayNoise) * 0.55);
+                double gFloor = Math.Max(baseSetup != null && baseSetup.IsHdr ? 0.20 : 0.015, Math.Max(res.PreGrayNoise, res.PostGrayNoise) * 0.55);
                 if (crit.RequireGrayImprovement) {
                     bool deImproved = res.PostGrayRmsDe + gFloor < res.PreGrayRmsDe;
                     bool uvImprovedNoDeReg = res.PostGrayRmsUvMilli < res.PreGrayRmsUvMilli * 0.90 && res.PostGrayRmsDe <= res.PreGrayRmsDe + gFloor;
-                    res.PassGrayDomain = deImproved || uvImprovedNoDeReg;
+                    bool hdr10ChromaImproved = false;
+                    if (baseSetup != null && baseSetup.IsHdr10) {
+                        bool chromaOk = !double.IsNaN(res.PostGrayRmsDeChroma)
+                            && res.PostGrayRmsDeChroma + gFloor < res.PreGrayRmsDeChroma
+                            && res.PostGrayRmsUvMilli < res.PreGrayRmsUvMilli;
+                        bool itpSafe = res.PostGrayRmsDe <= res.PreGrayRmsDe + gFloor
+                            || (crit.AllowPassiveWhiteOffset && !double.IsNaN(res.PostGrayRmsDePassiveScaled)
+                                && res.PostGrayRmsDePassiveScaled + gFloor < res.PreGrayRmsDe);
+                        hdr10ChromaImproved = chromaOk && itpSafe;
+                    }
+                    res.PassGrayDomain = deImproved || uvImprovedNoDeReg || hdr10ChromaImproved;
                     if (!res.PassGrayDomain) {
                         res.RejectionReasons.Add(string.Format(inv,
                             "Dominio grigi non migliorato: RMS ΔE {0:0.00} → {1:0.00} (soglia rumore {2:0.00}), RMS Δu'v' {3:0.00} → {4:0.00} m-u'v'",
@@ -1376,11 +1464,14 @@ namespace D65Cal {
                 res.PassColorDomain = true;
             } else {
                 double cTol = Math.Max(crit.MaxColorDeRegression, Math.Max(res.PreColorNoise, res.PostColorNoise) * 0.85);
-                res.PassColorDomain = res.PostColorRmsDe <= res.PreColorRmsDe + cTol;
+                double effPostColorDe = (baseSetup != null && baseSetup.IsHdr10 && crit.AllowPassiveWhiteOffset && !double.IsNaN(res.PostColorRmsDePassiveScaled))
+                    ? Math.Min(res.PostColorRmsDe, res.PostColorRmsDePassiveScaled)
+                    : res.PostColorRmsDe;
+                res.PassColorDomain = effPostColorDe <= res.PreColorRmsDe + cTol;
                 if (!res.PassColorDomain) {
                     res.RejectionReasons.Add(string.Format(inv,
                         "Regressione dominio colore/gamut: RMS ΔE {0:0.00} → {1:0.00} (tolleranza +{2:0.00})",
-                        res.PreColorRmsDe, res.PostColorRmsDe, cTol));
+                        res.PreColorRmsDe, effPostColorDe, cTol));
                 }
             }
 

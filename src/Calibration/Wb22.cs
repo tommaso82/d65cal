@@ -5,6 +5,36 @@ using System.Diagnostics;
 using System.Linq;
 
 namespace D65Cal {
+    internal sealed class Wb2Schedule {
+        public SignalStandard Standard;
+        public int[] FastLevels;
+        public int[] FullLevels;
+        public int[] ExtraCheckpoint;
+        public int LowLevel;
+        public int MidHighLevel;
+        public int HighAnchorLevel;
+        public string LevelUnit;
+        public bool NormalizeToHighAnchor;
+        public double DeAtTargetLimit;
+
+        public static Wb2Schedule For(Setup cfg) {
+            var fast = Patterns.Wb2FastLevels(cfg);
+            var full = Patterns.Wb2CheckpointLevels(cfg);
+            return new Wb2Schedule {
+                Standard = cfg.Standard,
+                FastLevels = fast,
+                FullLevels = full,
+                ExtraCheckpoint = full.Where(l => !fast.Contains(l)).ToArray(),
+                LowLevel = fast[0],
+                MidHighLevel = fast[1],
+                HighAnchorLevel = fast[2],
+                LevelUnit = cfg.IsHdr10 ? " nit" : "%",
+                NormalizeToHighAnchor = !cfg.IsHdr10,
+                DeAtTargetLimit = cfg.IsSdr ? 1.0 : (cfg.IsHlg ? 1.5 : 1.4)
+            };
+        }
+    }
+
     public sealed class Wb22Step {
         public string Phase, Warning;
         public int RbLimit, RbIndex, TrustRadius;
@@ -77,15 +107,16 @@ namespace D65Cal {
 
         void RunWb22(IControls tv, Transaction tx, CalibrationOptions opts, int[] state, string context,
             int limit, int stage, int stages, List<JointRun> history) {
+            var sched = Wb2Schedule.For(C);
             int rb = opts.RbIterations.Value;
             int[] initialNative = (int[])state.Take(6).ToArray();
             // Keep enough reserve for local refresh (<= 6 moves) and final +-1 Vernier verification.
             const int reserve = 8;
 
-            // Phase 1: Self-calibrating directional 30/80/100% map + coarse trust-region jump
+            // Phase 1: Self-calibrating directional 3-level map + coarse trust-region jump
             var coarseStep = new Wb22Step {
                 RbLimit = rb, RbIndex = 0, FinalRgb = false,
-                LockGreenOffset = true, Phase = "Avvicinamento rapido 30/80/100%"
+                LockGreenOffset = true, Phase = "Avvicinamento rapido " + string.Join("/", sched.FastLevels) + sched.LevelUnit
             };
             ResponseScan initial6Scan;
             var watch1 = Stopwatch.StartNew();
@@ -93,14 +124,14 @@ namespace D65Cal {
             bool moved1;
             try {
                 moved1 = RunMultiScaleCoarse(tv, tx, opts, state, initialNative, context,
-                    Math.Max(Trials + 8, limit - reserve), stage, stages, history, coarseStep, out initial6Scan);
+                    Math.Max(Trials + 8, limit - reserve), stage, stages, history, coarseStep, sched, out initial6Scan);
             } finally { coarseStep.Seconds = watch1.Elapsed.TotalSeconds; }
 
-            // Phase 2: Up to `rb` trust-region recentering jumps on {30, 80, 100%} reusing Broyden-updated slopes
+            // Phase 2: Up to `rb` trust-region recentering jumps on sched.FastLevels reusing Broyden-updated slopes
             if (moved1 && !LastJoint.AtTarget && !LastJoint.Unreliable) {
                 for (int i = 1; i <= rb; i++) {
                     if (LastJoint.AtTarget || LastJoint.Baseline == null || limit - Trials < reserve + 1) break;
-                    double maxUv3 = FastWb2ProbeLevels.Max(l =>
+                    double maxUv3 = sched.FastLevels.Max(l =>
                         1000.0 * (Science.UV(LastJoint.Trials.Last().Measurement.At(l).Vector()) -
                                   Science.UV(Patterns.Gray(C, l).Target)).Norm);
                     if (maxUv3 <= 1.25) break;
@@ -116,13 +147,13 @@ namespace D65Cal {
                     bool recMoved;
                     try {
                         recMoved = RunMultiScaleRecenter(tv, tx, opts, state, initialNative, context,
-                            limit - reserve, stage, stages, history, recStep);
+                            limit - reserve, stage, stages, history, recStep, sched);
                     } finally { recStep.Seconds = wRec.Elapsed.TotalSeconds; }
                     if (!recMoved || LastJoint.Unreliable) break;
                 }
             }
 
-            // Phase 3: Full 6-level {20, 30, 50, 80, 90, 100%} checkpoint, conditional local refresh, and +-1 Vernier polish
+            // Phase 3: Full 6-level checkpoint, conditional local refresh, and +-1 Vernier polish
             var finalStep = new Wb22Step {
                 RbLimit = rb, RbIndex = 0, FinalRgb = true,
                 TrustRadius = 1, LockGreenOffset = false,
@@ -132,7 +163,7 @@ namespace D65Cal {
             if (Log != null) Log("ADIO · " + finalStep.Phase);
             try {
                 RunMultiScalePolish(tv, tx, opts, state, initialNative, context, limit,
-                    stage, stages, history, finalStep, initial6Scan);
+                    stage, stages, history, finalStep, sched, initial6Scan);
             } finally { finalStep.Seconds = watch3.Elapsed.TotalSeconds; }
         }
     }

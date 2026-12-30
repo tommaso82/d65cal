@@ -18,6 +18,7 @@ namespace D65Cal {
             Stop.ThrowIfCancellationRequested();
             tx.VerifyCurrent();
             VerifySignalBetweenStages(name);
+            string unit = C.IsHdr10 ? " nit" : "%";
             var scan = new ResponseScan { Name = name, State = axes.ToDictionary(a => a.Id, a => a.Center) };
             if (delta != null) {
                 for (int i = 0; i < axes.Length && i < delta.Length; i++)
@@ -27,8 +28,10 @@ namespace D65Cal {
             for (int i = 0; i < levels.Length; i++) {
                 int level = levels[i];
                 CurrentPatchIndex = i + 1;
-                EmitProgress(label, name + " · " + level + "%", stage, stages, i + 1, "patch");
-                var r = SampleCore(Patterns.Gray(C, level), name, true, false, true, false, false);
+                EmitProgress(label, name + " · " + level + unit, stage, stages, i + 1, "patch");
+                var p = Patterns.Gray(C, level);
+                var r = SampleCore(p, name, true, false, true, false, false);
+                if (p.Hot(C) && CoolDown != null) CoolDown();
                 scan.Points.Add(ResponsePoint.From(level, r));
                 if (run != null) run.DecisionReads++;
             }
@@ -38,6 +41,7 @@ namespace D65Cal {
 
         void AcquireDirectionalResponse(DisplayResponse map, Transaction tx, ResponseAxis[] axes,
             Func<int, ResponseSlope[], int> chooseStep, int[] levels, ResponseScan existingBase) {
+            string mapTitle = C.IsHlg ? "Mappa rapida HLG" : (C.IsHdr10 ? "Mappa rapida HDR10" : "Mappa rapida SDR");
             try {
                 map.AcquireDirectional(axes, chooseStep, levels, existingBase,
                     (name, level) => {
@@ -46,12 +50,14 @@ namespace D65Cal {
                             if (Log != null) Log("Mappa · " + name);
                         }
                         bool isOffCenterProbe = name != "Base" && name != "Ritorno";
-                        var r = SampleCore(Patterns.Gray(C, level), "Mappa " + name, true, false, true, false, isOffCenterProbe);
+                        var p = Patterns.Gray(C, level);
+                        var r = SampleCore(p, "Mappa " + name, true, false, true, false, isOffCenterProbe);
+                        if (p.Hot(C) && CoolDown != null) CoolDown();
                         return ResponsePoint.From(level, r);
                     }, (n, count, label) => {
                         CurrentPatchIndex = n;
                         TotalPatchCount = count;
-                        EmitProgress("Mappa rapida SDR", label, n, count, n, "patch");
+                        EmitProgress(mapTitle, label, n, count, n, "patch");
                     }, Stop);
                 if (Learning != null) {
                     var readings = Learning.Samples.Where(x => x.Phase.StartsWith("Mappa ")).ToList();
@@ -69,11 +75,13 @@ namespace D65Cal {
             }
         }
 
-        static int[] PreferredProbeSigns(Setup cfg, ResponseScan baseScan, int[] state, bool realHardware,
+        static int[] PreferredProbeSigns(Setup cfg, Wb2Schedule sched, ResponseScan baseScan, int[] state, bool realHardware,
             int[] initialNative = null, int[] positiveCeiling = null) {
-            V rgb100 = cfg.Inverse.Apply(baseScan.At(100).Vector());
-            V rgb30 = cfg.Inverse.Apply(baseScan.At(30).Vector());
-            double y100 = baseScan.At(100).Y;
+            int hiLvl = sched.HighAnchorLevel;
+            int loLvl = sched.LowLevel;
+            V rgb100 = cfg.Inverse.Apply(baseScan.At(hiLvl).Vector());
+            V rgb30 = cfg.Inverse.Apply(baseScan.At(loLvl).Vector());
+            double y100 = baseScan.At(hiLvl).Y;
             double mean100 = (rgb100.X + rgb100.Y + rgb100.Z) / 3.0;
             double mean30 = (rgb30.X + rgb30.Y + rgb30.Z) / 3.0;
             double[] hi = { rgb100.X, rgb100.Y, rgb100.Z };
@@ -114,34 +122,41 @@ namespace D65Cal {
             }
         }
 
-        static void ProjectSlopesTo6Levels(ResponseScan chk6, V[][] sym3, V[][] min3, V[][] plus3,
+        static void ProjectSlopesTo6Levels(Setup cfg, Wb2Schedule sched, ResponseScan chk6, V[][] sym3, V[][] min3, V[][] plus3,
             int axisCount, out V[][] sym6, out V[][] min6, out V[][] plus6) {
-            sym6 = FullWb2EvalLevels.Select(l => new V[axisCount]).ToArray();
-            min6 = FullWb2EvalLevels.Select(l => new V[axisCount]).ToArray();
-            plus6 = FullWb2EvalLevels.Select(l => new V[axisCount]).ToArray();
-            double y20 = chk6.At(20).Y, y30 = chk6.At(30).Y, y50 = chk6.At(50).Y;
-            double y80 = chk6.At(80).Y, y90 = chk6.At(90).Y, y100 = chk6.At(100).Y;
+            var full = sched.FullLevels;
+            var fast = sched.FastLevels;
+            int f0 = fast[0], f1 = fast[1], f2 = fast[2];
+            sym6 = full.Select(l => new V[axisCount]).ToArray();
+            min6 = full.Select(l => new V[axisCount]).ToArray();
+            plus6 = full.Select(l => new V[axisCount]).ToArray();
+            double y0 = chk6.At(f0).Y, y1 = chk6.At(f1).Y, y2 = chk6.At(f2).Y;
+            double s0 = cfg.Signal(Patterns.Gray(cfg, f0).Codes.Y);
+            double s1 = cfg.Signal(Patterns.Gray(cfg, f1).Codes.Y);
+            double s2 = cfg.Signal(Patterns.Gray(cfg, f2).Codes.Y);
 
             Func<V[][], int, int, V> interp = (src3, lvl, j) => {
-                if (lvl == 30) return src3[0][j];
-                if (lvl == 80) return src3[1][j];
-                if (lvl == 100) return src3[2][j];
-                if (lvl == 20) {
-                    double r20 = (y30 > 0 ? y20 / y30 : 0.4) * (j < 3 ? 1.0 : 1.35);
-                    return src3[0][j] * r20;
+                if (lvl == f0) return src3[0][j];
+                if (lvl == f1) return src3[1][j];
+                if (lvl == f2) return src3[2][j];
+                double yL = chk6.At(lvl).Y;
+                double sL = cfg.Signal(Patterns.Gray(cfg, lvl).Codes.Y);
+                if (lvl < f0) {
+                    double rLo = (y0 > 0 ? yL / y0 : 0.4) * (j < 3 ? 1.0 : (cfg.IsSdr ? 1.35 : 1.25));
+                    return src3[0][j] * rLo;
                 }
-                if (lvl == 50) {
-                    const double t = 0.4; // (50 - 30) / (80 - 30)
-                    return (src3[0][j] * ((1.0 - t) / Math.Max(0.1, y30)) +
-                            src3[1][j] * (t / Math.Max(0.1, y80))) * y50;
+                if (lvl < f1) {
+                    double t = Science.Clamp((sL - s0) / Math.Max(1e-6, s1 - s0), 0.0, 1.0);
+                    return (src3[0][j] * ((1.0 - t) / Math.Max(0.1, y0)) +
+                            src3[1][j] * (t / Math.Max(0.1, y1))) * yL;
                 }
-                const double t90 = 0.5; // (90 - 80) / (100 - 80)
-                return (src3[1][j] * ((1.0 - t90) / Math.Max(0.1, y80)) +
-                        src3[2][j] * (t90 / Math.Max(0.1, y100))) * y90;
+                double tHi = Science.Clamp((sL - s1) / Math.Max(1e-6, s2 - s1), 0.0, 1.0);
+                return (src3[1][j] * ((1.0 - tHi) / Math.Max(0.1, y1)) +
+                        src3[2][j] * (tHi / Math.Max(0.1, y2))) * yL;
             };
 
-            for (int i = 0; i < FullWb2EvalLevels.Length; i++) {
-                int lvl = FullWb2EvalLevels[i];
+            for (int i = 0; i < full.Length; i++) {
+                int lvl = full[i];
                 for (int j = 0; j < axisCount; j++) {
                     sym6[i][j] = interp(sym3, lvl, j);
                     min6[i][j] = interp(min3, lvl, j);
@@ -150,13 +165,42 @@ namespace D65Cal {
             }
         }
 
-        bool Is6LevelAtTarget(ResponseScan scan6, AdioGuards guards) {
-            if (scan6 == null || scan6.Points.Count < FullWb2EvalLevels.Length) return false;
-            double w = scan6.At(100).Y;
+        bool Is6LevelAtTarget(ResponseScan scan6, Wb2Schedule sched, AdioGuards guards) {
+            var full = sched.FullLevels;
+            if (scan6 == null || scan6.Points.Count < full.Length) return false;
+            double w = scan6.At(sched.HighAnchorLevel).Y;
             if (!(w > 5)) return false;
             double de2 = 0.0;
-            for (int i = 0; i < FullWb2EvalLevels.Length; i++) {
-                int lvl = FullWb2EvalLevels[i];
+            if (C.IsHlg) {
+                double gPost = C.HlgAutoGamma ? Science.HlgSystemGamma(w) : C.EffectiveHlgGamma;
+                double lb = C.EffectiveHlgBlack;
+                for (int i = 0; i < full.Length; i++) {
+                    int lvl = full[i];
+                    V v = scan6.At(lvl).Vector();
+                    double sig = C.Signal(Patterns.GrayHlg(C, lvl).Codes.Y);
+                    V tgt = Science.D65 * Science.HlgEotf(sig, w, lb, gPost);
+                    double tol = lvl <= sched.LowLevel ? guards.TargetUv30Milli : guards.TargetUv80Milli;
+                    if (1000.0 * (Science.UV(v) - Science.UV(tgt)).Norm > tol) return false;
+                    double de = Science.ITP(v, tgt);
+                    de2 += de * de;
+                }
+                return Math.Sqrt(de2 / full.Length) <= sched.DeAtTargetLimit;
+            }
+            if (C.IsHdr10) {
+                for (int i = 0; i < full.Length; i++) {
+                    int lvl = full[i];
+                    V v = scan6.At(lvl).Vector();
+                    V tgt = Patterns.Gray(C, lvl).Target;
+                    double tol = lvl <= sched.LowLevel ? guards.TargetUv30Milli : guards.TargetUv80Milli;
+                    if (1000.0 * (Science.UV(v) - Science.UV(tgt)).Norm > tol) return false;
+                    double deI, deC;
+                    Science.ItpComponents(v, tgt, out deI, out deC);
+                    de2 += deC * deC;
+                }
+                return Math.Sqrt(de2 / full.Length) <= sched.DeAtTargetLimit;
+            }
+            for (int i = 0; i < full.Length; i++) {
+                int lvl = full[i];
                 V v = scan6.At(lvl).Vector();
                 V tgt = Patterns.Gray(C, lvl).Target;
                 double tol = lvl <= 30 ? guards.TargetUv30Milli : guards.TargetUv80Milli;
@@ -164,12 +208,12 @@ namespace D65Cal {
                 double de = C.Delta(v * (C.EffectiveWhite / w), tgt);
                 de2 += de * de;
             }
-            return Math.Sqrt(de2 / FullWb2EvalLevels.Length) <= 1.0;
+            return Math.Sqrt(de2 / full.Length) <= 1.0;
         }
 
         bool RunMultiScaleCoarse(IControls tv, Transaction tx, CalibrationOptions opts, int[] state,
             int[] initialNative, string context, int limit, int stage, int stages, List<JointRun> history,
-            Wb22Step step, out ResponseScan initial6Scan) {
+            Wb22Step step, Wb2Schedule sched, out ResponseScan initial6Scan) {
             initial6Scan = null;
             string label = "ADIO · " + step.Phase;
             var guards = (opts.AdioGuards ?? AdioGuards.PreRegisteredSdrV1()).Copy();
@@ -193,15 +237,15 @@ namespace D65Cal {
                 return false;
             };
 
-            if (guards.MaxPatchReads < FullWb2EvalLevels.Length + 2 * FastWb2ProbeLevels.Length || guards.MaxPhysicalMoves < 2)
+            if (guards.MaxPatchReads < sched.FullLevels.Length + 2 * sched.FastLevels.Length || guards.MaxPhysicalMoves < 2)
                 return stop(AdaptiveSearch.Budget, false);
             if (axes.Take(6).All(a => a.Min >= a.Max))
                 return stop("Prova combinata non disponibile ai limiti", false);
 
             // 1. Acquire initial 6-level strict baseline once (reused for 3-level map origin)
-            var base6 = ReadWb2Levels(label, "Mappa Base", axes, null, FullWb2EvalLevels, stage, stages, null, tx);
+            var base6 = ReadWb2Levels(label, "Mappa Base", axes, null, sched.FullLevels, stage, stages, null, tx);
             initial6Scan = base6;
-            if (Is6LevelAtTarget(base6, guards)) {
+            if (Is6LevelAtTarget(base6, sched, guards)) {
                 run.Baseline = base6;
                 run.AtTarget = true;
                 return stop(AdaptiveSearch.Target, false);
@@ -210,11 +254,11 @@ namespace D65Cal {
             if (guards.MaxPhysicalMoves < axes.Count(a => a.Min < a.Max) + 1)
                 return stop(AdaptiveSearch.Budget, false);
 
-            double maxUv0 = FastWb2ProbeLevels.Max(l =>
+            double maxUv0 = sched.FastLevels.Max(l =>
                 1000.0 * (Science.UV(base6.At(l).Vector()) - Science.UV(Patterns.Gray(C, l).Target)).Norm);
-            int[] signs = PreferredProbeSigns(C, base6, state, tv.IsRealHardware, initialNative, null);
+            int[] signs = PreferredProbeSigns(C, sched, base6, state, tv.IsRealHardware, initialNative, null);
 
-            // 2. Self-calibrating directional Jacobian on {30, 80, 100%}
+            // 2. Self-calibrating directional Jacobian on sched.FastLevels
             AcquireDirectionalResponse(run.Profile, tx, axes, (idx, prior) => {
                 int s = signs[idx < signs.Length ? idx : 0];
                 if (idx == 0) return 2 * s;
@@ -227,14 +271,14 @@ namespace D65Cal {
                     return (idx < 3 ? rGain : rOff) * s;
                 }
                 return 2 * s;
-            }, FastWb2ProbeLevels, base6);
+            }, sched.FastLevels, base6);
 
             int probeMoves = Math.Max(1, run.Profile.Scans.Count - 2);
             Trials += probeMoves;
             run.MappingTrials = probeMoves;
             run.Baseline = run.Profile.Scans.Last();
 
-            if (!step.Usable(run.Profile, FastWb2ProbeLevels)) return stop("Mappa non affidabile", true);
+            if (!step.Usable(run.Profile, sched.FastLevels)) return stop("Mappa non affidabile", true);
             if (step.Warning != null && Log != null) Log(label + " · " + step.Warning);
 
             int maxProbedStep = run.Profile.Jacobian.Count == 0 ? 2 : run.Profile.Jacobian.Max(x => x.Step);
@@ -249,19 +293,19 @@ namespace D65Cal {
 
             int remainingMoves = Math.Max(0, limit - Trials);
             int cap = Math.Min(opts.Iterations.Candidates, remainingMoves);
-            cap = Math.Min(cap, (guards.MaxPatchReads - run.DecisionReads) / FastWb2ProbeLevels.Length);
+            cap = Math.Min(cap, (guards.MaxPatchReads - run.DecisionReads) / sched.FastLevels.Length);
             if (cap < 1) return stop(AdaptiveSearch.Budget, false);
 
             Action<int?[]> applyBatch = targets6 => {
                 tx.SetWb2Batch(targets6);
                 for (int k = 0; k < 6; k++) if (targets6[k].HasValue) state[k] = targets6[k].Value;
             };
-            var optimizer = new JointWb2(C, guards, axes, FastWb2ProbeLevels, run, Stop,
+            var optimizer = new JointWb2(C, guards, axes, sched.FastLevels, run, Stop,
                 null, null, null, null, initialNative, true, null, null, applyBatch);
             bool selected = optimizer.Search(cap, name => {
                 if (name.StartsWith("Prova", StringComparison.Ordinal)) Trials++;
                 var delta = run.Trials.Count > 0 ? run.Trials.Last().Delta : null;
-                var scan = ReadWb2Levels(label, name, axes, delta, FastWb2ProbeLevels, stage, stages, run, tx);
+                var scan = ReadWb2Levels(label, name, axes, delta, sched.FastLevels, stage, stages, run, tx);
                 if (Log != null) Log(label + " · " + name + " · " +
                     string.Join(", ", scan.State.Select(kv => kv.Key + "=" + kv.Value)));
                 return scan;
@@ -274,7 +318,7 @@ namespace D65Cal {
 
         bool RunMultiScaleRecenter(IControls tv, Transaction tx, CalibrationOptions opts, int[] state,
             int[] initialNative, string context, int limit, int stage, int stages, List<JointRun> history,
-            Wb22Step step) {
+            Wb22Step step, Wb2Schedule sched) {
             string label = "ADIO · " + step.Phase;
             var guards = (opts.AdioGuards ?? AdioGuards.PreRegisteredSdrV1()).Copy();
             guards.MaxPhysicalMoves = limit - Trials;
@@ -310,16 +354,16 @@ namespace D65Cal {
             tx.VerifyCurrent();
             if (axes.Any(a => a.Center != run.Baseline.State[a.Id]))
                 throw new IOException("Centro di ricentraggio diverso dalla misura confermata.");
-            if (guards.MaxPhysicalMoves < 1 || guards.MaxPatchReads < FastWb2ProbeLevels.Length)
+            if (guards.MaxPhysicalMoves < 1 || guards.MaxPatchReads < sched.FastLevels.Length)
                 return stop(AdaptiveSearch.Budget, false);
 
-            var slopeSrc = history.Last(h => h.FittedSlopes != null && h.FittedSlopes.Length == FastWb2ProbeLevels.Length);
+            var slopeSrc = history.Last(h => h.FittedSlopes != null && h.FittedSlopes.Length == sched.FastLevels.Length);
             var priorBest = history.LastOrDefault(h => h.Selected);
             Action<int?[]> applyBatch = targets6 => {
                 tx.SetWb2Batch(targets6);
                 for (int k = 0; k < 6; k++) if (targets6[k].HasValue) state[k] = targets6[k].Value;
             };
-            var optimizer = new JointWb2(C, guards, axes, FastWb2ProbeLevels, run, Stop,
+            var optimizer = new JointWb2(C, guards, axes, sched.FastLevels, run, Stop,
                 priorBest == null ? null : priorBest.Trials.Last().Measurement,
                 slopeSrc.FittedSlopes, slopeSrc.MinusSlopes, slopeSrc.PlusSlopes,
                 initialNative, true, priorPosVerified, priorPosCeiling, applyBatch);
@@ -328,13 +372,13 @@ namespace D65Cal {
                     optimizer.Exclude(axes.Select(a => earlier.Baseline.State[a.Id]).ToArray());
 
             int cap = Math.Min(2, Math.Min(opts.Iterations.Candidates, limit - Trials));
-            cap = Math.Min(cap, (guards.MaxPatchReads - run.DecisionReads) / FastWb2ProbeLevels.Length);
+            cap = Math.Min(cap, (guards.MaxPatchReads - run.DecisionReads) / sched.FastLevels.Length);
             if (cap < 1) return stop(AdaptiveSearch.Budget, false);
 
             bool selected = optimizer.Search(cap, name => {
                 if (name.StartsWith("Prova", StringComparison.Ordinal)) Trials++;
                 var delta = run.Trials.Count > 0 ? run.Trials.Last().Delta : null;
-                var scan = ReadWb2Levels(label, name, axes, delta, FastWb2ProbeLevels, stage, stages, run, tx);
+                var scan = ReadWb2Levels(label, name, axes, delta, sched.FastLevels, stage, stages, run, tx);
                 if (Log != null) Log(label + " · " + name + " · " +
                     string.Join(", ", scan.State.Select(kv => kv.Key + "=" + kv.Value)));
                 return scan;
@@ -347,7 +391,7 @@ namespace D65Cal {
 
         bool RunMultiScalePolish(IControls tv, Transaction tx, CalibrationOptions opts, int[] state,
             int[] initialNative, string context, int limit, int stage, int stages, List<JointRun> history,
-            Wb22Step step, ResponseScan initial6Scan) {
+            Wb22Step step, Wb2Schedule sched, ResponseScan initial6Scan) {
             string label = "ADIO · " + step.Phase;
             var guards = (opts.AdioGuards ?? AdioGuards.PreRegisteredSdrV1()).Copy();
             guards.MaxPhysicalMoves = limit - Trials;
@@ -386,36 +430,36 @@ namespace D65Cal {
                 state.Take(6).SequenceEqual(initialNative)) {
                 chk6 = initial6Scan;
             } else if (latestSelected != null &&
-                       latestSelected.Trials.Last().Measurement.Points.Count == FastWb2ProbeLevels.Length &&
+                       latestSelected.Trials.Last().Measurement.Points.Count == sched.FastLevels.Length &&
                        axes.All(a => latestSelected.Trials.Last().Measurement.State[a.Id] == a.Center)) {
                 var known3 = latestSelected.Trials.Last().Measurement;
-                var extra3 = ReadWb2Levels(label, "Checkpoint 6 livelli", axes, null, new[] { 20, 50, 90 }, stage, stages, run, tx);
+                var extra3 = ReadWb2Levels(label, "Checkpoint 6 livelli", axes, null, sched.ExtraCheckpoint, stage, stages, run, tx);
                 chk6 = new ResponseScan { Name = "Checkpoint 6 livelli", State = axes.ToDictionary(a => a.Id, a => a.Center) };
-                foreach (int lvl in FullWb2EvalLevels) {
+                foreach (int lvl in sched.FullLevels) {
                     var pt = known3.Points.FirstOrDefault(p => p.Level == lvl) ?? extra3.At(lvl);
                     chk6.Points.Add(pt);
                 }
             } else {
-                chk6 = ReadWb2Levels(label, "Checkpoint 6 livelli", axes, null, FullWb2EvalLevels, stage, stages, run, tx);
+                chk6 = ReadWb2Levels(label, "Checkpoint 6 livelli", axes, null, sched.FullLevels, stage, stages, run, tx);
             }
             run.Baseline = chk6;
 
-            if (Is6LevelAtTarget(chk6, guards)) {
+            if (Is6LevelAtTarget(chk6, sched, guards)) {
                 run.AtTarget = true;
                 return stop(AdaptiveSearch.Target, false);
             }
-            if (limit - Trials < 1 || guards.MaxPatchReads - run.DecisionReads < FullWb2EvalLevels.Length)
+            if (limit - Trials < 1 || guards.MaxPatchReads - run.DecisionReads < sched.FullLevels.Length)
                 return stop(AdaptiveSearch.Budget, false);
 
-            // 2. Conditional local refresh on {30, 80, 100%} ONLY if coarse moved > 3 ticks or model drifted
+            // 2. Conditional local refresh on sched.FastLevels ONLY if coarse moved > 3 ticks or model drifted
             int maxTravel = Enumerable.Range(0, 6).Max(k => Math.Abs(state[k] - initialNative[k]));
             var slopeSrc = history.Take(history.Count - 1)
-                .LastOrDefault(h => h.FittedSlopes != null && h.FittedSlopes.Length == FastWb2ProbeLevels.Length);
+                .LastOrDefault(h => h.FittedSlopes != null && h.FittedSlopes.Length == sched.FastLevels.Length);
             bool needRefresh = slopeSrc == null || maxTravel > 3 || history.Take(history.Count - 1).Any(h => h.Unreliable);
 
             V[][] sym3, min3, plus3;
             if (needRefresh && limit - Trials >= axes.Count(a => a.Min < a.Max) + 2) {
-                int[] signs = PreferredProbeSigns(C, chk6, state, tv.IsRealHardware, initialNative, priorPosCeiling);
+                int[] signs = PreferredProbeSigns(C, sched, chk6, state, tv.IsRealHardware, initialNative, priorPosCeiling);
                 AcquireDirectionalResponse(run.Profile, tx, axes,
                     (idx, prior) => {
                         int s = signs[idx < signs.Length ? idx : 0];
@@ -426,28 +470,28 @@ namespace D65Cal {
                         }
                         return (idx < 3 ? 2 : 3) * s;
                     },
-                    FastWb2ProbeLevels, chk6);
+                    sched.FastLevels, chk6);
                 int probeMoves = Math.Max(1, run.Profile.Scans.Count - 2);
                 Trials += probeMoves;
                 run.MappingTrials = probeMoves;
-                if (!step.Usable(run.Profile, FastWb2ProbeLevels)) return stop("Mappa di rifinitura non affidabile", true);
+                if (!step.Usable(run.Profile, sched.FastLevels)) return stop("Mappa di rifinitura non affidabile", true);
                 if (step.Warning != null && Log != null) Log(label + " · " + step.Warning);
 
-                // Merge refreshed {30, 80, 100%} return points into chk6
+                // Merge refreshed fast return points into chk6
                 var ret3 = run.Profile.Scans.Last();
                 var merged = new ResponseScan { Name = chk6.Name, State = chk6.State };
-                foreach (int lvl in FullWb2EvalLevels) {
+                foreach (int lvl in sched.FullLevels) {
                     var fresh = ret3.Points.FirstOrDefault(p => p.Level == lvl);
                     merged.Points.Add(fresh ?? chk6.At(lvl));
                 }
                 run.Baseline = chk6 = merged;
 
-                sym3 = FastWb2ProbeLevels.Select(l => new V[axes.Length]).ToArray();
-                min3 = FastWb2ProbeLevels.Select(l => new V[axes.Length]).ToArray();
-                plus3 = FastWb2ProbeLevels.Select(l => new V[axes.Length]).ToArray();
-                for (int i = 0; i < FastWb2ProbeLevels.Length; i++) {
+                sym3 = sched.FastLevels.Select(l => new V[axes.Length]).ToArray();
+                min3 = sched.FastLevels.Select(l => new V[axes.Length]).ToArray();
+                plus3 = sched.FastLevels.Select(l => new V[axes.Length]).ToArray();
+                for (int i = 0; i < sched.FastLevels.Length; i++) {
                     for (int j = 0; j < axes.Length; j++) {
-                        var col = run.Profile.Jacobian.Single(x => x.Control == axes[j].Id && x.Level == FastWb2ProbeLevels[i]);
+                        var col = run.Profile.Jacobian.Single(x => x.Control == axes[j].Id && x.Level == sched.FastLevels[i]);
                         sym3[i][j] = col.Unresolved ? new V() : new V(col.DX, col.DY, col.DZ);
                         min3[i][j] = col.ForDelta(-1);
                         plus3[i][j] = col.ForDelta(1);
@@ -463,22 +507,22 @@ namespace D65Cal {
             }
 
             V[][] sym6, min6, plus6;
-            ProjectSlopesTo6Levels(chk6, sym3, min3, plus3, axes.Length, out sym6, out min6, out plus6);
+            ProjectSlopesTo6Levels(C, sched, chk6, sym3, min3, plus3, axes.Length, out sym6, out min6, out plus6);
 
             int cap = Math.Min(2, Math.Min(opts.Iterations.Candidates, limit - Trials));
-            cap = Math.Min(cap, (guards.MaxPatchReads - run.DecisionReads) / FullWb2EvalLevels.Length);
+            cap = Math.Min(cap, (guards.MaxPatchReads - run.DecisionReads) / sched.FullLevels.Length);
             if (cap < 1) return stop(AdaptiveSearch.Budget, false);
 
             Action<int?[]> applyBatch = targets6 => {
                 tx.SetWb2Batch(targets6);
                 for (int k = 0; k < 6; k++) if (targets6[k].HasValue) state[k] = targets6[k].Value;
             };
-            var optimizer = new JointWb2(C, guards, axes, FullWb2EvalLevels, run, Stop,
+            var optimizer = new JointWb2(C, guards, axes, sched.FullLevels, run, Stop,
                 null, sym6, min6, plus6, initialNative, true, priorPosVerified, priorPosCeiling, applyBatch);
             bool selected = optimizer.Search(cap, name => {
                 if (name.StartsWith("Prova", StringComparison.Ordinal)) Trials++;
                 var delta = run.Trials.Count > 0 ? run.Trials.Last().Delta : null;
-                var scan = ReadWb2Levels(label, name, axes, delta, FullWb2EvalLevels, stage, stages, run, tx);
+                var scan = ReadWb2Levels(label, name, axes, delta, sched.FullLevels, stage, stages, run, tx);
                 if (Log != null) Log(label + " · " + name + " · " +
                     string.Join(", ", scan.State.Select(kv => kv.Key + "=" + kv.Value)));
                 return scan;

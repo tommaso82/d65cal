@@ -46,6 +46,7 @@ namespace D65Cal {
         internal const int MaxPositiveGainAllowance = 6;
 
         readonly Setup setup;
+        readonly Wb2Schedule sched;
         readonly AdioGuards guards;
         readonly ResponseAxis[] axes;
         readonly int[] levels;
@@ -97,7 +98,7 @@ namespace D65Cal {
             int trust = trace.Experimental != null ? trace.Experimental.TrustRadius : 0;
             multiScale = trust > 0;
             allowDirect = allowDirectSelection;
-            setup = cfg; guards = limits; axes = controls; levels = grid; run = trace; stop = token;
+            setup = cfg; sched = Wb2Schedule.For(cfg); guards = limits; axes = controls; levels = grid; run = trace; stop = token;
             run.TrustRadius = trust;
             initialNative = initialState;
             for (int k = 0; k < 3; k++) {
@@ -129,7 +130,7 @@ namespace D65Cal {
             }
             run.PositiveVerified = (bool[])positiveVerified.Clone();
             run.PositiveCeiling = (int[])positiveCeiling.Clone();
-            whiteIndex = Array.IndexOf(levels, 100);
+            whiteIndex = Array.IndexOf(levels, sched.HighAnchorLevel);
             if (whiteIndex < 0) whiteIndex = levels.Length - 1;
             actual = new int[axes.Length];
             lo = new int[axes.Length];
@@ -280,6 +281,109 @@ namespace D65Cal {
         // No independent verification samples enter the local objective.
         Score Evaluate(V[] values, int[] delta, ResponseScan scan = null) {
             var s = new Score { Allowed = true };
+            if (setup.IsHlg) {
+                double wh = values[whiteIndex].Y, startH = origin[whiteIndex].Y;
+                if (!(wh > 5) || Math.Abs(wh / startH - 1) > 0.15) return new Score();
+                double dwH = 100.0 * (wh / setup.EffectiveHlgWhite - 1.0);
+                if (multiScale) {
+                    bool passiveH = IsPassiveGain(delta, dwH, scan);
+                    double minWH = passiveH ? -9.8 : -4.8;
+                    if (dwH < minWH || dwH > 4.5) return new Score();
+                }
+                double gPost = setup.HlgAutoGamma ? Science.HlgSystemGamma(wh) : setup.EffectiveHlgGamma;
+                double gStart = setup.HlgAutoGamma ? Science.HlgSystemGamma(startH) : setup.EffectiveHlgGamma;
+                double lb = setup.EffectiveHlgBlack;
+                double de2H = 0.0, uv2H = 0.0;
+                for (int i = 0; i < levels.Length; i++) {
+                    V v = values[i];
+                    if (!Reading.ValidXYZ(v) || !(v.Y > 0) || v.Y >= setup.Ceiling) return new Score();
+                    double sig = setup.Signal(Patterns.GrayHlg(setup, levels[i]).Codes.Y);
+                    double yTgtPost = Science.HlgEotf(sig, wh, lb, gPost);
+                    double yTgtStart = Science.HlgEotf(sig, startH, lb, gStart);
+                    V tgtPost = Science.D65 * yTgtPost;
+                    double err = 100.0 * (v.Y / yTgtPost - 1.0);
+                    double pre = 100.0 * (origin[i].Y / yTgtStart - 1.0);
+                    double drift = 100.0 * ((v.Y / yTgtPost) / (origin[i].Y / yTgtStart) - 1.0);
+                    bool pass = true;
+                    if (levels[i] == sched.LowLevel || levels[i] == sched.MidHighLevel) {
+                        bool high = levels[i] == sched.MidHighLevel;
+                        double limit = high ? guards.MaxLocalY80DriftPct : guards.MaxLocalY30DriftPct;
+                        double pad = scan == null ? 0 : NoisePadPct(scan.At(levels[i]));
+                        pass = guards.EvaluateLocalPhotometry(err, drift, pre, limit, high, true, pad).StrictAcceptable;
+                    } else if (levels[i] != sched.HighAnchorLevel) {
+                        pass = Math.Abs(err) <= Math.Abs(pre) + 1.5;
+                    }
+                    if (!pass) {
+                        if (!restricted || multiScale) s.Allowed = false;
+                        if (scan != null) s.Detail = (s.Detail == null || (!restricted && !multiScale) ? "" : s.Detail + " · ") +
+                            string.Format(CultureInfo.InvariantCulture,
+                                "{0}% · errore Y {1:+0.00;-0.00;0}% → {2:+0.00;-0.00;0}% · deriva {3:+0.00;-0.00;0}%",
+                                levels[i], pre, err, drift);
+                    }
+                    double de = Science.ITP(v, tgtPost);
+                    double uv = 1000.0 * (Science.UV(v) - Science.UV(tgtPost)).Norm;
+                    double uvWeight = (multiScale && levels[i] <= 20) ? 0.12 : 0.25;
+                    de2H += de * de;
+                    uv2H += (uvWeight / 0.25) * uv * uv;
+                }
+                s.De = Math.Sqrt(de2H / levels.Length);
+                s.Uv = Math.Sqrt(uv2H / levels.Length);
+                double whiteRegH = multiScale ? (0.020 * Math.Abs(dwH) + 0.035 * Math.Max(0.0, dwH)) : 0.0;
+                s.Loss = Math.Sqrt((de2H / (1.3 * 1.3) + 0.25 * uv2H) / levels.Length) + whiteRegH;
+                return s;
+            }
+            if (setup.IsHdr10) {
+                double wP = values[whiteIndex].Y, startP = origin[whiteIndex].Y, tAnchor = targets[whiteIndex].Y;
+                if (!(wP > 5) || Math.Abs(wP / startP - 1) > 0.15) return new Score();
+                double dwP = 100.0 * (wP / startP - 1.0);
+                if (multiScale) {
+                    bool passiveP = IsPassiveGain(delta, dwP, scan);
+                    double minWP = passiveP ? -9.8 : -4.8;
+                    if (dwP < minWP || dwP > 4.5) return new Score();
+                }
+                double deC2 = 0.0, deIShape2 = 0.0, uv2P = 0.0;
+                for (int i = 0; i < levels.Length; i++) {
+                    V v = values[i];
+                    if (!Reading.ValidXYZ(v) || !(v.Y > 0) || v.Y >= setup.Ceiling) return new Score();
+                    V vShape = v * (tAnchor / wP);
+                    V bShape = origin[i] * (tAnchor / startP);
+                    double err = 100.0 * (vShape.Y / targets[i].Y - 1.0);
+                    double pre = 100.0 * (bShape.Y / targets[i].Y - 1.0);
+                    double drift = 100.0 * (vShape.Y / bShape.Y - 1.0);
+                    bool pass = true;
+                    if (levels[i] == sched.LowLevel || levels[i] == sched.MidHighLevel) {
+                        bool high = levels[i] == sched.MidHighLevel;
+                        double limit = high ? guards.MaxLocalY80DriftPct : guards.MaxLocalY30DriftPct;
+                        double pad = scan == null ? 0 : NoisePadPct(scan.At(levels[i]));
+                        pass = guards.EvaluateLocalPhotometry(err, drift, pre, limit, high, true, pad).StrictAcceptable;
+                    } else if (levels[i] != sched.HighAnchorLevel) {
+                        pass = Math.Abs(err) <= Math.Abs(pre) + 1.5;
+                    }
+                    if (!pass) {
+                        if (!restricted || multiScale) s.Allowed = false;
+                        if (scan != null) s.Detail = (s.Detail == null || (!restricted && !multiScale) ? "" : s.Detail + " · ") +
+                            string.Format(CultureInfo.InvariantCulture,
+                                "{0} nit · errore Y {1:+0.00;-0.00;0}% → {2:+0.00;-0.00;0}% · deriva {3:+0.00;-0.00;0}%",
+                                levels[i], pre, err, drift);
+                    }
+                    double deI, deC, deIShape, unusedC;
+                    Science.ItpComponents(v, targets[i], out deI, out deC);
+                    Science.ItpComponents(vShape, targets[i], out deIShape, out unusedC);
+                    double uv = 1000.0 * (Science.UV(v) - Science.UV(targets[i])).Norm;
+                    double uvWeight = (multiScale && levels[i] < sched.LowLevel) ? 0.12 : 0.25;
+                    deC2 += deC * deC;
+                    deIShape2 += deIShape * deIShape;
+                    uv2P += (uvWeight / 0.25) * uv * uv;
+                }
+                s.De = Math.Sqrt(deC2 / levels.Length);
+                s.Uv = Math.Sqrt(uv2P / levels.Length);
+                double rmsDiShape = Math.Sqrt(deIShape2 / levels.Length);
+                double effDe = Math.Sqrt(s.De * s.De + 0.25 * rmsDiShape * rmsDiShape);
+                double absAnchorErrPct = Math.Abs(100.0 * (wP / tAnchor - 1.0));
+                double lumPen = multiScale ? (0.04 * absAnchorErrPct + 0.08 * Math.Max(0.0, -dwP) + 0.12 * Math.Max(0.0, dwP)) : 0.0;
+                s.Loss = Math.Sqrt((effDe * effDe / (1.25 * 1.25)) + (0.25 * uv2P) / levels.Length) + lumPen;
+                return s;
+            }
             double de2 = 0, uv2 = 0;
             double w = values[whiteIndex].Y, start = origin[whiteIndex].Y;
             if (!(w > 5) || Math.Abs(w / start - 1) > 0.15) return new Score();
@@ -411,15 +515,27 @@ namespace D65Cal {
                 if (seen.Add(Key(cl))) seeds.Add(cl);
             };
 
-            double wRatio = origin[whiteIndex].Y / setup.EffectiveWhite;
-            foreach (double cScale in new[] { 1.00, 0.98, 0.96, 0.94, 0.92, 0.905 }) {
+            double wRatio = setup.IsHdr10
+                ? (origin[whiteIndex].Y / targets[whiteIndex].Y)
+                : (origin[whiteIndex].Y / setup.EffectiveWhite);
+            var scaleList = new List<double> { 1.00, 0.98, 0.96, 0.94, 0.92, 0.905 };
+            if (setup.IsHdr10 && wRatio > 1.02) scaleList.Insert(0, 1.0 / wRatio);
+            foreach (double cScale in scaleList) {
                 foreach (double damp in new[] { 0.015, 0.20 }) {
                     var ATA = new double[n, n];
                     var ATb = new double[n];
                     for (int j = 0; j < n; j++) ATA[j, j] = damp;
                     for (int i = 0; i < levels.Length; i++) {
-                        V tgt = targets[i] * (wRatio * cScale);
-                        double ws = (levels[i] == 100 ? 1.5 : 1.0) / Math.Max(0.5, tgt.Y);
+                        V tgt;
+                        if (setup.IsHlg) {
+                            double wSeed = origin[whiteIndex].Y * cScale;
+                            double gSeed = setup.HlgAutoGamma ? Science.HlgSystemGamma(wSeed) : setup.EffectiveHlgGamma;
+                            double sigSeed = setup.Signal(Patterns.GrayHlg(setup, levels[i]).Codes.Y);
+                            tgt = Science.D65 * Science.HlgEotf(sigSeed, wSeed, setup.EffectiveHlgBlack, gSeed);
+                        } else {
+                            tgt = targets[i] * (wRatio * cScale);
+                        }
+                        double ws = (levels[i] == sched.HighAnchorLevel ? 1.5 : 1.0) / Math.Max(0.5, tgt.Y);
                         double[] diff = { (tgt.X - origin[i].X) * ws, (tgt.Y - origin[i].Y) * ws, (tgt.Z - origin[i].Z) * ws };
                         for (int c = 0; c < 3; c++) {
                             for (int j = 0; j < n; j++) {
@@ -674,11 +790,18 @@ namespace D65Cal {
 
         internal bool AtTarget(ResponseScan scan) {
             var s = Evaluate(levels.Select(l => scan.At(l).Vector()).ToArray(), null, scan);
-            if (!s.Allowed || s.De > 1) return false;
+            if (!s.Allowed || s.De > sched.DeAtTargetLimit) return false;
             for (int i = 0; i < levels.Length; i++) {
                 V v = scan.At(levels[i]).Vector();
-                double tolerance = levels[i] <= 30 ? guards.TargetUv30Milli : guards.TargetUv80Milli;
-                if (1000 * (Science.UV(v) - Science.UV(targets[i])).Norm > tolerance) return false;
+                V tgt = targets[i];
+                if (setup.IsHlg) {
+                    double wh = scan.At(sched.HighAnchorLevel).Y;
+                    double gPost = setup.HlgAutoGamma ? Science.HlgSystemGamma(wh) : setup.EffectiveHlgGamma;
+                    double sig = setup.Signal(Patterns.GrayHlg(setup, levels[i]).Codes.Y);
+                    tgt = Science.D65 * Science.HlgEotf(sig, wh, setup.EffectiveHlgBlack, gPost);
+                }
+                double tolerance = levels[i] <= sched.LowLevel ? guards.TargetUv30Milli : guards.TargetUv80Milli;
+                if (1000 * (Science.UV(v) - Science.UV(tgt)).Norm > tolerance) return false;
             }
             return true;
         }
